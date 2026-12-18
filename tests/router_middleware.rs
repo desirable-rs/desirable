@@ -185,3 +185,40 @@ async fn router_error_handler_is_isolated_per_router() {
   assert_eq!(res.text(), "internal server error");
   server_b.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn registration_methods_chain_on_a_mutable_router() {
+  let mut app = Router::new();
+  app
+    .with(RequireKey)
+    .get("/ping", |_| async { "pong" })
+    .fallback(|_: Request| async { (hyper::StatusCode::NOT_FOUND, "custom 404") })
+    .method_not_allowed(|_: Request| async {
+      (hyper::StatusCode::METHOD_NOT_ALLOWED, "custom 405")
+    });
+
+  let server = TestServer::spawn(app).await;
+
+  let res = server.get("/ping").await;
+  assert_eq!(res.status(), hyper::StatusCode::UNAUTHORIZED);
+
+  let res = server
+    .request_with("GET", "/ping", &[("x-api-key", "secret")], None)
+    .await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.text(), "pong");
+
+  let res = server
+    .request_with("GET", "/missing", &[("x-api-key", "secret")], None)
+    .await;
+  assert_eq!(res.status(), hyper::StatusCode::NOT_FOUND);
+  assert_eq!(res.text(), "custom 404");
+
+  let res = server
+    .request_with("POST", "/ping", &[("x-api-key", "secret")], None)
+    .await;
+  assert_eq!(res.status(), hyper::StatusCode::METHOD_NOT_ALLOWED);
+  assert_eq!(res.text(), "custom 405");
+
+  server.shutdown().await.unwrap();
+}

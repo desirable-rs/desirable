@@ -54,7 +54,43 @@ pub enum Body {
 
 /// The sending half of a [`Body::channel`] pair.
 ///
-/// Dropping the sender ends the body gracefully.
+/// # Send semantics and lifecycle
+///
+/// - **Backpressure:** [`BodySender::send`] awaits capacity when the bounded
+///   channel is full, so a slow client slows the producer instead of growing
+///   memory unboundedly.
+/// - **Cancellation-safe:** dropping a pending `send` future does not enqueue
+///   a partial chunk; the channel is left unchanged.
+/// - **Client disconnect:** dropping the response body (for example when the
+///   client closes the connection or the body stream is dropped) drops the
+///   channel receiver. Subsequent `send` calls then return `Err`, which is the
+///   signal to stop producing and drop the sender.
+/// - **Graceful shutdown:** combine with [`Request::shutdown`](crate::Request::shutdown)
+///   (`tokio::select!`) or use [`Sse`](crate::Sse), whose send helpers return
+///   `false` once shutdown starts.
+/// - **End of stream:** dropping the sender ends the body gracefully.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let (sender, body) = desirable::Body::channel(16);
+/// let shutdown = req.shutdown();
+/// tokio::spawn(async move {
+///   for i in 0.. {
+///     let send = sender.send(format!("data: {i}\n\n"));
+///     let sent = match &shutdown {
+///       Some(token) => tokio::select! {
+///         result = send => result.is_ok(),
+///         _ = token.cancelled() => false,
+///       },
+///       None => send.await.is_ok(),
+///     };
+///     if !sent {
+///       break; // client disconnected or server is shutting down
+///     }
+///   }
+/// });
+/// ```
 pub struct BodySender {
   tx: tokio::sync::mpsc::Sender<Result<Bytes, BoxError>>,
 }
@@ -62,7 +98,11 @@ pub struct BodySender {
 impl BodySender {
   /// Enqueues one chunk into the body.
   ///
-  /// Returns `Err` when the receiving body has been dropped.
+  /// Awaits channel capacity when the buffer is full (backpressure) and is
+  /// cancellation-safe: dropping the returned future leaves the channel
+  /// unchanged. Returns `Err` when the receiving body has been dropped —
+  /// typically because the client disconnected — so the producer should stop
+  /// and drop the sender.
   pub async fn send(
     &self,
     chunk: impl Into<Bytes>,
@@ -132,7 +172,10 @@ impl Body {
 
   /// Creates a channel-backed streaming body, plus its sender.
   ///
-  /// The body ends when the sender is dropped.
+  /// `capacity` bounds the number of queued chunks (backpressure); passing
+  /// `0` panics like `tokio::sync::mpsc::channel(0)`. The body ends when the
+  /// sender is dropped or when the receiver is dropped (client disconnect).
+  /// See [`BodySender`] for send/disconnect/cancellation semantics.
   pub fn channel(capacity: usize) -> (BodySender, Body) {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, BoxError>>(capacity);
     let body = Body::Streaming(BoxBody::new(ChannelBody { rx }));

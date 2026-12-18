@@ -20,6 +20,48 @@
 //!   assert_eq!(res.text(), "hi");
 //! }
 //! ```
+//!
+//! # Example: middleware, auth headers, and server configuration
+//!
+//! ```rust,ignore
+//! use desirable::{Middleware, Next, Request, Response, Result, Router, test::TestServer};
+//!
+//! struct RequireApiKey;
+//!
+//! #[async_trait::async_trait]
+//! impl Middleware for RequireApiKey {
+//!   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
+//!     if req.header("x-api-key").and_then(|v| v.to_str().ok()) == Some("secret") {
+//!       next.run(req).await
+//!     } else {
+//!       Ok(Response::builder()
+//!         .status(hyper::StatusCode::UNAUTHORIZED)
+//!         .text("unauthorized")?)
+//!     }
+//!   }
+//! }
+//!
+//! #[tokio::test]
+//! async fn protected_route() {
+//!   let mut app = Router::new();
+//!   app.with(RequireApiKey).get("/api/me", |_| async { "me" });
+//!
+//!   // `spawn_with` configures the Server before it binds.
+//!   let server = TestServer::spawn_with(app, |s| s.body_limit(64 * 1024)).await;
+//!
+//!   let res = server.get("/api/me").await;
+//!   assert_eq!(res.status(), hyper::StatusCode::UNAUTHORIZED);
+//!
+//!   // `request_with` sends extra request headers (cookies, auth, ...).
+//!   let res = server
+//!     .request_with("GET", "/api/me", &[("x-api-key", "secret")], None)
+//!     .await;
+//!   assert_eq!(res.status(), hyper::StatusCode::OK);
+//!   assert_eq!(res.text(), "me");
+//!
+//!   server.shutdown().await.unwrap();
+//! }
+//! ```
 
 use crate::Router;
 use bytes::Bytes;

@@ -108,10 +108,27 @@ app.get("/assets/*file",
     desirable::ServeDir::new(dist.join("assets"))
         .cache_control("public, max-age=31536000, immutable"));
 app.get("/static/*file",
-    desirable::ServeDir::new(dist.clone()).precompressed(true));
+    desirable::ServeDir::new(dist.clone())
+        .precompressed(true)
+        .cache_control("no-cache")
+        .cache_control_for("assets/*", "public, max-age=31536000, immutable"));
 // All unmatched paths resolve from dist; missing files serve index.html.
-app.fallback(desirable::ServeDir::new(dist).fallback("index.html"));
+app.fallback(
+    desirable::ServeDir::new(dist)
+        .fallback("index.html")
+        .cache_control("no-cache")
+        .cache_control_for("index.html", "no-cache, no-store, must-revalidate"),
+);
 ```
+
+`ServeDir::cache_control_for(pattern, value)` matches the **actual served
+relative path** — SPA fallback serving `index.html` uses the `index.html`
+rule, directory indexes use `docs/index.html` rules, and precompressed
+siblings use the logical `.js`/`.css` path. Exact patterns beat wildcards;
+more literal characters win among wildcards; ties go to the later rule.
+`immutable_assets()` is the common `assets/*` immutable-forever shortcut.
+Fallback `ServeDir`s under a prefixed router resolve relative to that prefix
+(`Router::new().prefix("/app").fallback(...)` maps `/app/x` to `<dist>/x`).
 
 **Streaming bodies & SSE** — buffered or streamed, one body type. `Sse`
 wraps `Body::channel` with the standard `text/event-stream` / `no-cache` /
@@ -308,20 +325,40 @@ app.get("/metrics", move |_| {
 ```
 
 **Testing** — `desirable::test` spawns your router on an ephemeral port and
-speaks real HTTP to it; zero extra dependencies:
+speaks real HTTP to it; zero extra dependencies. `spawn_with` configures the
+`Server` before binding, and `request_with` sends headers for auth/cookie
+tests:
 
 ```rust,ignore
 #[tokio::test]
-async fn hello_world() {
+async fn protected_route() {
     let mut app = desirable::Router::new();
-    app.get("/hello", |_| async { "hi" });
+    app.with(RequireApiKey)                  // any Middleware
+       .get("/api/me", |_| async { "me" });
 
-    let server = desirable::test::TestServer::spawn(app).await;
-    let res = server.get("/hello").await;
+    let server = desirable::test::TestServer::spawn_with(
+        app,
+        |s| s.body_limit(64 * 1024),
+    )
+    .await;
+
+    let res = server.get("/api/me").await;
+    assert_eq!(res.status(), desirable::http::StatusCode::UNAUTHORIZED);
+
+    let res = server
+        .request_with("GET", "/api/me", &[("x-api-key", "secret")], None)
+        .await;
     assert_eq!(res.status(), desirable::http::StatusCode::OK);
-    assert_eq!(res.text(), "hi");
+    assert_eq!(res.text(), "me");
+
+    server.shutdown().await.unwrap();
 }
 ```
+
+Router registration and middleware methods return `&mut Self`, so a mutable
+router chains naturally (`app.with(Auth).get("/", home).fallback(not_found)`).
+Configuration builders (`prefix`, `with_state`, `error_handler`) consume and
+return `Self`.
 
 ## Install
 

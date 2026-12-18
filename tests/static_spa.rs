@@ -188,3 +188,167 @@ async fn head_and_traversal_for_static_serving() {
 fn fallback_rejects_traversal_at_construction() {
   let _ = ServeDir::new(std::env::temp_dir()).fallback("../index.html");
 }
+
+#[tokio::test]
+async fn cache_control_for_selects_most_specific_rule_and_preserves_304() {
+  let fixture = Fixture::new("cache-rules");
+  let mut app = Router::new();
+  app.get(
+    "/files/*file",
+    ServeDir::new(fixture.dist.clone())
+      .cache_control("no-cache")
+      .cache_control_for("assets/*", "public, max-age=31536000, immutable")
+      .cache_control_for("docs/*", "public, max-age=120"),
+  );
+  let server = TestServer::spawn(app).await;
+
+  let res = server.get("/files/index.html").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.header("cache-control").unwrap(), "no-cache");
+
+  let res = server.get("/files/assets/app.js").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(
+    res.header("cache-control").unwrap(),
+    "public, max-age=31536000, immutable"
+  );
+  let etag = res.header("etag").unwrap().to_str().unwrap().to_string();
+
+  let res = server
+    .request_with(
+      "GET",
+      "/files/assets/app.js",
+      &[("If-None-Match", &etag)],
+      None,
+    )
+    .await;
+  assert_eq!(res.status(), hyper::StatusCode::NOT_MODIFIED);
+  assert_eq!(
+    res.header("cache-control").unwrap(),
+    "public, max-age=31536000, immutable"
+  );
+
+  let res = server.get("/files/docs/index.html").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.header("cache-control").unwrap(), "public, max-age=120");
+
+  server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_policy_follows_spa_fallback_and_directory_index() {
+  let fixture = Fixture::new("cache-fallback");
+  let mut app = Router::new();
+  app.fallback(
+    ServeDir::new(fixture.dist.clone())
+      .cache_control("no-cache")
+      .cache_control_for("index.html", "no-cache, no-store, must-revalidate")
+      .cache_control_for("docs/index.html", "public, max-age=180")
+      .fallback("index.html"),
+  );
+  let server = TestServer::spawn(app).await;
+
+  // SPA route falls back to index.html: the index.html rule applies.
+  let res = server.get("/dashboard/settings").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(
+    res.header("cache-control").unwrap(),
+    "no-cache, no-store, must-revalidate"
+  );
+
+  // Directory index resolution lands on docs/index.html: that rule applies.
+  let res = server.get("/docs/").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.header("cache-control").unwrap(), "public, max-age=180");
+
+  // Existing file without a matching rule uses the default policy.
+  let res = server.get("/site.webmanifest").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.header("cache-control").unwrap(), "no-cache");
+
+  server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn immutable_assets_and_precompressed_siblings_use_logical_path() {
+  let fixture = Fixture::new("cache-precompressed");
+  std::fs::write(fixture.dist.join("assets/app.js.br"), b"fake-br").unwrap();
+
+  let mut app = Router::new();
+  app.get(
+    "/cdn/*file",
+    ServeDir::new(fixture.dist.clone())
+      .cache_control("no-cache")
+      .cache_control_for("assets/app.js", "public, max-age=31536000, immutable")
+      .precompressed(true),
+  );
+  app.get(
+    "/immutable/*file",
+    ServeDir::new(fixture.dist.clone()).immutable_assets(),
+  );
+  let server = TestServer::spawn(app).await;
+
+  // Exact rule matches the logical path even when the .br sibling is served.
+  let res = server
+    .request_with(
+      "GET",
+      "/cdn/assets/app.js",
+      &[("Accept-Encoding", "br")],
+      None,
+    )
+    .await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.header("content-encoding").unwrap(), "br");
+  assert_eq!(
+    res.header("cache-control").unwrap(),
+    "public, max-age=31536000, immutable"
+  );
+
+  // `immutable_assets()` sugar applies to assets/* only.
+  let res = server.get("/immutable/assets/app.js").await;
+  assert_eq!(
+    res.header("cache-control").unwrap(),
+    "public, max-age=31536000, immutable"
+  );
+  let res = server.get("/immutable/index.html").await;
+  assert!(res.header("cache-control").is_none());
+
+  server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prefixed_router_fallback_resolves_paths_relative_to_prefix() {
+  let fixture = Fixture::new("prefixed-fallback");
+  std::fs::write(fixture.dist.join("application"), "literal application").unwrap();
+  std::fs::write(fixture.root.join("secret.txt"), "top secret").unwrap();
+
+  let mut app = Router::new().prefix("/app");
+  app.fallback(ServeDir::new(fixture.dist.clone()).fallback("index.html"));
+  let server = TestServer::spawn(app).await;
+
+  // Existing file under the prefix strips `/app` before resolving in dist.
+  let res = server.get("/app/site.webmanifest").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.text(), "{\"name\":\"app\"}");
+
+  // Client route under the prefix falls back to dist/index.html.
+  let res = server.get("/app/dashboard").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.text(), "<h1>spa shell</h1>");
+
+  // A path that merely shares the textual prefix is not stripped.
+  let res = server.get("/application").await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(res.text(), "literal application");
+
+  // Traversal under the prefix is rejected.
+  let res = desirable::test::raw_request(
+    server.addr(),
+    "GET /app/../secret.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  assert!(res.starts_with("HTTP/1.1 403"), "got: {res}");
+  assert!(!res.contains("top secret"));
+
+  server.shutdown().await.unwrap();
+}

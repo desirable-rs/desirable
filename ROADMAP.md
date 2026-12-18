@@ -44,6 +44,7 @@ arrives.
 | 3.6.0 | Production security suite | `Csrf` middleware (double-submit cookie, constant-time compare), `SecurityHeaders` middleware (nosniff/frame-options/HSTS/CSP, pre-parsed), session-fixation defense (store-mode `regenerate_id` auto-revokes the pre-login entry) |
 | 3.7.0 | Observability | Request span completed with `http.status`/`http.duration_ms` (zero-config full record); zero-dep `Metrics` middleware (status-class counters, in-flight gauge, duration sum) with snapshot API + Prometheus text output |
 | 3.8.0 | Middleware + shutdown + SPA | `Router::with` back to router-wide semantics (all routes + 404/405, merge scopes preserved) + explicit `route_layer` + `fallback`/`method_not_allowed` setters + per-router `error_handler`; connection-error classification + `Server::shutdown_token()`/`Request::shutdown()`/`on_connection_error`; `ServeDir::fallback` SPA hosting + `Router::fallback` root resolution + public `resolve_within` + MIME completion; `Sse`/`Response::event_stream` helper |
+| 3.9.0 | Static policy + DX polish | `ServeDir::cache_control_for` per-path/wildcard cache rules + `immutable_assets()`; prefix-aware fallback static resolution; chainable Router registration methods; `BodySender`/`TestServer`/README docs and cache/prefix/chaining tests |
 
 ## Roadmap: 2.x → 3.0
 

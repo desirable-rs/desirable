@@ -22,6 +22,12 @@ pub struct ClientIp(pub IpAddr);
 #[derive(Debug, Clone)]
 pub(crate) struct ShutdownSignal(pub(crate) tokio_util::sync::CancellationToken);
 
+/// Extension carrying the matched router prefix length for fallback
+/// handlers, so root/fallback static services can resolve paths relative to
+/// the prefixed router.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RouterPrefixLen(pub(crate) usize);
+
 /// The HTTP request type for the desirable framework.
 ///
 /// Contains the underlying hyper request, route parameters, and remote address.

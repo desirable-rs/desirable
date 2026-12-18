@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.9.0] - 2026-12-18
+
+### Added
+
+- **Per-path `Cache-Control` rules for `ServeDir`** —
+  `cache_control_for(pattern, value)` matches the actually served relative
+  file path (directory-index resolution and SPA fallback included), with `*`
+  wildcards (any sequence, including `/`). Precedence: exact patterns beat
+  wildcards, more literal characters win among wildcards, later registration
+  breaks ties, and `cache_control` remains the default. Rules apply uniformly
+  to `200`, `206`, `304`, `412`, and `416`; precompressed siblings use the
+  logical file path. `immutable_assets()` adds the conventional
+  `assets/* → public, max-age=31536000, immutable` shortcut.
+- **Prefix-aware fallback static serving** — when a router with `prefix`
+  routes a request to its fallback, `ServeDir` root/fallback mode resolves
+  paths relative to that prefix: `Router::new().prefix("/app").fallback(
+  ServeDir::new(dist).fallback("index.html"))` maps `/app/dashboard` to
+  `dist/index.html` and `/app/app.js` to `dist/app.js`, while traversal still
+  returns `403` and `/application` is not mis-stripped.
+
+### Changed
+
+- **Router registration methods are chainable** — `at`, `get`, `post`,
+  `delete`, `patch`, `put`, `options`, `head`, `trace`, `connect`,
+  `websocket`, `with`, `route_layer`, `fallback`, and `method_not_allowed`
+  now return `&mut Self` instead of `()`. Existing statement-style callers
+  are unaffected; configuration builders (`prefix`, `with_state`,
+  `error_handler`) remain consuming `Self -> Self` builders.
+
+### Documentation
+
+- Expanded `BodySender` docs: backpressure/capacity, cancellation safety,
+  `Err` on client disconnect, graceful shutdown guidance with
+  `Request::shutdown()` / `Sse`.
+- Expanded `TestServer` docs with middleware/auth/header examples using
+  `spawn_with` and `request_with`.
+- README updated for cache rules, prefix-aware SPA fallback, and Router
+  chaining.
+
+### Tests
+
+- Cache policy unit/e2e coverage: rule matching/precedence, invalid pattern
+  rejection, SPA fallback and directory-index rule selection, `304` header
+  preservation, precompressed logical-path selection, `immutable_assets()`.
+- Prefix-aware fallback SPA coverage including traversal and prefix-boundary
+  cases.
+- Router fluent registration chain integration test.
+
+---
+
 ## [3.8.0] - 2026-12-18
 
 > **Behavior change, read before upgrading:** `Router::with` is router-wide

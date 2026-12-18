@@ -9,6 +9,24 @@ use std::sync::Arc;
 /// Routes incoming requests to handlers based on HTTP method and path.
 /// Supports path parameters, middleware, and nested routers.
 ///
+/// Configuration builders ([`Router::prefix`], [`Router::with_state`],
+/// [`Router::error_handler`]) consume and return `Self`. Registration and
+/// middleware methods ([`Router::with`], [`Router::get`],
+/// [`Router::fallback`], ...) borrow `&mut self` and return `&mut Self`, so
+/// they can be chained on a mutable router:
+///
+/// ```rust,ignore
+/// let mut app = Router::new().with_state(state);
+/// app
+///     .with(Logger)
+///     .get("/", |_| async { "Home" })
+///     .get("/users/:id", |req| async {
+///       let id: i32 = req.param("id").unwrap();
+///       format!("User {}", id)
+///     })
+///     .fallback(|_| async { (StatusCode::NOT_FOUND, "not found") });
+/// ```
+///
 /// # Example
 ///
 /// ```rust,ignore
@@ -259,7 +277,7 @@ impl Router {
   /// ```rust,ignore
   /// router.at(hyper::Method::GET, "/test", |_| async { "test" });
   /// ```
-  pub fn at(&mut self, method: hyper::Method, route: &str, dest: impl Endpoint) {
+  pub fn at(&mut self, method: hyper::Method, route: &str, dest: impl Endpoint) -> &mut Self {
     let path = match &self.prefix {
       Some(prefix) => format!("{}{}", prefix, route),
       None => route.to_string(),
@@ -271,6 +289,7 @@ impl Router {
       path,
       endpoint,
     });
+    self
   }
 
   /// Wraps an endpoint in the explicit registration-order middleware chain
@@ -341,8 +360,8 @@ impl Router {
   ///   format!("User {}", req.param::<i32>("id").unwrap())
   /// });
   /// ```
-  pub fn get(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::GET, route, dest);
+  pub fn get(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::GET, route, dest)
   }
 
   /// Adds a POST route.
@@ -351,8 +370,8 @@ impl Router {
   ///
   /// * `route` - The route path
   /// * `dest` - The endpoint handler
-  pub fn post(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::POST, route, dest);
+  pub fn post(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::POST, route, dest)
   }
 
   /// Adds a DELETE route.
@@ -361,8 +380,8 @@ impl Router {
   ///
   /// * `route` - The route path
   /// * `dest` - The endpoint handler
-  pub fn delete(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::DELETE, route, dest);
+  pub fn delete(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::DELETE, route, dest)
   }
 
   /// Adds a PATCH route.
@@ -371,8 +390,8 @@ impl Router {
   ///
   /// * `route` - The route path
   /// * `dest` - The endpoint handler
-  pub fn patch(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::PATCH, route, dest);
+  pub fn patch(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::PATCH, route, dest)
   }
 
   /// Adds a PUT route.
@@ -381,8 +400,8 @@ impl Router {
   ///
   /// * `route` - The route path
   /// * `dest` - The endpoint handler
-  pub fn put(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::PUT, route, dest);
+  pub fn put(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::PUT, route, dest)
   }
 
   /// Adds an OPTIONS route.
@@ -391,8 +410,8 @@ impl Router {
   ///
   /// * `route` - The route path
   /// * `dest` - The endpoint handler
-  pub fn options(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::OPTIONS, route, dest);
+  pub fn options(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::OPTIONS, route, dest)
   }
 
   /// Adds a HEAD route.
@@ -401,8 +420,8 @@ impl Router {
   ///
   /// * `route` - The route path
   /// * `dest` - The endpoint handler
-  pub fn head(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::HEAD, route, dest);
+  pub fn head(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::HEAD, route, dest)
   }
 
   /// Adds a TRACE route.
@@ -411,8 +430,8 @@ impl Router {
   ///
   /// * `route` - The route path
   /// * `dest` - The endpoint handler
-  pub fn trace(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::TRACE, route, dest);
+  pub fn trace(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::TRACE, route, dest)
   }
 
   /// Adds a CONNECT route.
@@ -421,8 +440,8 @@ impl Router {
   ///
   /// * `route` - The route path
   /// * `dest` - The endpoint handler
-  pub fn connect(&mut self, route: &str, dest: impl Endpoint) {
-    self.at(hyper::Method::CONNECT, route, dest);
+  pub fn connect(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.at(hyper::Method::CONNECT, route, dest)
   }
 
   /// Registers a WebSocket route (feature `websocket`).
@@ -447,7 +466,7 @@ impl Router {
   /// });
   /// ```
   #[cfg(feature = "websocket")]
-  pub fn websocket<F, Fut>(&mut self, route: &str, callback: F)
+  pub fn websocket<F, Fut>(&mut self, route: &str, callback: F) -> &mut Self
   where
     F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -462,6 +481,7 @@ impl Router {
         }
       }
     });
+    self
   }
 
   /// Adds router-wide middleware.
@@ -496,8 +516,9 @@ impl Router {
   /// router.get("/", |_| async { "logged" });
   /// router.with(Logger); // covers "/" even though it was registered first
   /// ```
-  pub fn with(&mut self, middleware: impl Middleware) {
+  pub fn with(&mut self, middleware: impl Middleware) -> &mut Self {
     self.middlewares.push(Arc::new(middleware));
+    self
   }
 
   /// Adds middleware to routes registered **after** this call (explicit,
@@ -517,9 +538,10 @@ impl Router {
   /// api.get("/users", list_users);
   /// app.merge(api);
   /// ```
-  pub fn route_layer(&mut self, middleware: impl Middleware) {
+  pub fn route_layer(&mut self, middleware: impl Middleware) -> &mut Self {
     self.route_middlewares.push(Arc::new(middleware));
     self.route_middlewares_arc = Arc::new(self.route_middlewares.clone());
+    self
   }
 
   /// Sets the handler for unmatched routes (404 fallback).
@@ -533,15 +555,17 @@ impl Router {
   /// ```rust,ignore
   /// app.fallback(ServeDir::new("dist".into()).fallback("index.html"));
   /// ```
-  pub fn fallback(&mut self, handler: impl Endpoint) {
+  pub fn fallback(&mut self, handler: impl Endpoint) -> &mut Self {
     self.not_found_handler = Box::new(handler);
+    self
   }
 
   /// Sets the handler for paths that exist under other HTTP methods (405
   /// fallback). Router-wide middleware installed with [`Router::with`] wraps
   /// it too.
-  pub fn method_not_allowed(&mut self, handler: impl Endpoint) {
+  pub fn method_not_allowed(&mut self, handler: impl Endpoint) -> &mut Self {
     self.method_not_allowed_handler = Box::new(handler);
+    self
   }
 
   /// Merges another router's routes into this router.
@@ -626,10 +650,12 @@ impl Router {
       }
     };
 
+    let mut used_fallback = false;
     let endpoint: &DynEndpoint = if let Some((handler, matched_params)) = matched {
       matched_params.clone_into(&mut params);
       handler
     } else {
+      used_fallback = true;
       // No route for this method. If the path exists under other methods,
       // respond 405 Method Not Allowed; otherwise fall back to 404.
       let methods = {
@@ -643,6 +669,23 @@ impl Router {
         not_allowed
       }
     };
+
+    // Fallback endpoints (e.g. ServeDir mounted with Router::fallback) resolve
+    // root-relative paths; when this router has a prefix, expose the stripped
+    // path offset so `/app/dashboard` maps to `<dist>/dashboard`, not
+    // `<dist>/app/dashboard`.
+    if used_fallback && let Some(prefix) = &self.prefix {
+      let path = req.uri().path();
+      let matches_prefix = path == prefix
+        || path
+          .strip_prefix(prefix.as_str())
+          .is_some_and(|rest| rest.starts_with('/'));
+      if matches_prefix {
+        req
+          .extensions_mut()
+          .insert(crate::request::RouterPrefixLen(prefix.len()));
+      }
+    }
 
     req.params = params;
     req.remote_addr = remote_addr;

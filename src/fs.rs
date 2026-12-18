@@ -184,6 +184,89 @@ fn parse_cache_control(value: &str) -> header::HeaderValue {
     .unwrap_or_else(|_| panic!("invalid Cache-Control value: {value:?}"))
 }
 
+/// One path-pattern-scoped `Cache-Control` override for [`ServeDir`].
+#[derive(Clone, Debug)]
+struct CacheRule {
+  /// Normalized relative pattern (`assets/*`, `index.html`, ...).
+  pattern: String,
+  /// True when the pattern has no `*` wildcard (wins over wildcard rules).
+  exact: bool,
+  /// Number of literal (non-`*`) characters, used as specificity.
+  literal_chars: usize,
+  cache_control: header::HeaderValue,
+}
+
+impl CacheRule {
+  fn new(pattern: &str, value: &str) -> Self {
+    let normalized = normalize_cache_pattern(pattern);
+    let exact = !normalized.contains('*');
+    let literal_chars = normalized.chars().filter(|c| *c != '*').count();
+    Self {
+      pattern: normalized,
+      exact,
+      literal_chars,
+      cache_control: parse_cache_control(value),
+    }
+  }
+
+  fn matches(&self, relative: &str) -> bool {
+    wildcard_match(&self.pattern, relative)
+  }
+}
+
+/// Normalizes a relative cache pattern: trims surrounding whitespace and a
+/// leading `/`, uses `/` separators, and rejects empty patterns or `..`.
+fn normalize_cache_pattern(pattern: &str) -> String {
+  let normalized = pattern.trim().trim_start_matches('/').replace('\\', "/");
+  assert!(
+    !normalized.is_empty() && !normalized.split('/').any(|segment| segment == ".."),
+    "invalid Cache-Control pattern: {pattern:?}"
+  );
+  normalized
+}
+
+/// Matches `text` against `pattern`, where `*` matches any sequence of
+/// characters (including `/`). Iterative with star backtracking: no regex,
+/// no allocation.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+  let p = pattern.as_bytes();
+  let t = text.as_bytes();
+  let (mut pi, mut ti) = (0usize, 0usize);
+  let mut star: Option<usize> = None;
+  let mut star_ti = 0usize;
+
+  while ti < t.len() {
+    if pi < p.len() && p[pi] == b'*' {
+      star = Some(pi);
+      star_ti = ti;
+      pi += 1;
+    } else if pi < p.len() && p[pi] == t[ti] {
+      pi += 1;
+      ti += 1;
+    } else if let Some(star_pi) = star {
+      pi = star_pi + 1;
+      star_ti += 1;
+      ti = star_ti;
+    } else {
+      return false;
+    }
+  }
+  while pi < p.len() && p[pi] == b'*' {
+    pi += 1;
+  }
+  pi == p.len()
+}
+
+/// Relative path as a forward-slash string for pattern matching. Borrows on
+/// Unix/UTF-8 (the common case); only a non-UTF-8 or Windows path allocates.
+fn relative_match_key(relative: &Path) -> std::borrow::Cow<'_, str> {
+  match relative.to_str() {
+    Some(s) if cfg!(windows) => std::borrow::Cow::Owned(s.replace('\\', "/")),
+    Some(s) => std::borrow::Cow::Borrowed(s),
+    None => std::borrow::Cow::Owned(relative.to_string_lossy().replace('\\', "/")),
+  }
+}
+
 #[async_trait::async_trait]
 impl Endpoint for ServeFile {
   /// Serves the file content.
@@ -317,12 +400,13 @@ fn common_headers(
   etag: &str,
   last_modified: &str,
   options: &ServeOptions,
+  cache_control: Option<&header::HeaderValue>,
   encoding: Option<&'static str>,
 ) -> hyper::http::response::Builder {
   builder = builder
     .header(header::ETAG, etag)
     .header(header::LAST_MODIFIED, last_modified);
-  if let Some(cache_control) = &options.cache_control {
+  if let Some(cache_control) = cache_control {
     builder = builder.header(header::CACHE_CONTROL, cache_control.clone());
   }
   if let Some(enc) = encoding {
@@ -397,18 +481,45 @@ async fn strong_etag_for(
   Ok(tag)
 }
 
+/// Where to resolve the effective `Cache-Control` header for a served file.
+enum CacheSource<'a> {
+  /// Default-only (`ServeFile`, or a `ServeDir` without per-path rules).
+  Default,
+  /// Pattern rules evaluated against the actual served relative path.
+  Dir {
+    dir: &'a ServeDir,
+    relative: &'a Path,
+  },
+}
+
 /// Serves a file, returning `None` when it does not exist (or is an
 /// unservable symlink) so callers such as [`ServeDir`] can apply a fallback.
 async fn try_serve_file_with_cache(
   req: &Request,
   path: &Path,
   options: &ServeOptions,
+  cache_source: CacheSource<'_>,
 ) -> Result<Option<Response>> {
   // A missing file is a client-visible 404, not a server error.
   let (mut file, meta, index_fallback) = match open_for_serve(path).await {
     Ok(opened) => opened,
     Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
     Err(err) => return Err(err.into()),
+  };
+
+  // Resolve cache policy from the actual served relative path: directory
+  // index resolution appends index.html; SPA fallback passes the fallback
+  // path in as `relative`. Precompressed siblings keep the logical path.
+  let cache_control = match cache_source {
+    CacheSource::Default => options.cache_control.as_ref(),
+    CacheSource::Dir { dir, relative } => {
+      let served_relative = if index_fallback {
+        std::borrow::Cow::Owned(relative.join("index.html"))
+      } else {
+        std::borrow::Cow::Borrowed(relative)
+      };
+      dir.select_cache_control(&served_relative)
+    }
   };
   let modified = meta.modified()?;
   let mtime_secs = modified
@@ -455,6 +566,7 @@ async fn try_serve_file_with_cache(
       etag.as_str(),
       &last_modified,
       options,
+      cache_control,
       encoding,
     )
     .body(Body::empty())?;
@@ -467,6 +579,7 @@ async fn try_serve_file_with_cache(
       etag.as_str(),
       &last_modified,
       options,
+      cache_control,
       encoding,
     )
     .body(Body::empty())?;
@@ -509,6 +622,7 @@ async fn try_serve_file_with_cache(
       etag.as_str(),
       &last_modified,
       options,
+      cache_control,
       encoding,
     )
     .header(header::CONTENT_RANGE, format!("bytes */{}", served_len))
@@ -547,6 +661,7 @@ async fn try_serve_file_with_cache(
     etag.as_str(),
     &last_modified,
     options,
+    cache_control,
     encoding,
   )
   .header(header::CONTENT_TYPE, mime);
@@ -559,7 +674,7 @@ async fn try_serve_file_with_cache(
 
 /// Serves a file, rendering a plain 404 when it is missing.
 async fn serve_file_with_cache(req: &Request, path: &Path, options: &ServeOptions) -> Result {
-  match try_serve_file_with_cache(req, path, options).await? {
+  match try_serve_file_with_cache(req, path, options, CacheSource::Default).await? {
     Some(response) => Ok(response),
     None => Ok(Response::static_text(
       hyper::StatusCode::NOT_FOUND,
@@ -702,6 +817,8 @@ pub struct ServeDir {
   /// required to canonicalize into this base.
   canonical_base: std::sync::OnceLock<PathBuf>,
   options: ServeOptions,
+  /// Pattern-scoped `Cache-Control` overrides (see [`ServeDir::cache_control_for`]).
+  cache_rules: Vec<CacheRule>,
   /// File (relative to `dir`) served when the requested path does not exist
   /// — the SPA index fallback.
   fallback: Option<PathBuf>,
@@ -729,6 +846,7 @@ impl ServeDir {
       dir,
       canonical_base,
       options: ServeOptions::default(),
+      cache_rules: Vec::new(),
       fallback: None,
     }
   }
@@ -744,6 +862,71 @@ impl ServeDir {
   pub fn cache_control(mut self, value: &str) -> Self {
     self.options.cache_control = Some(parse_cache_control(value));
     self
+  }
+
+  /// Adds a path-pattern-scoped `Cache-Control` override.
+  ///
+  /// `pattern` is relative to this directory's root (a leading `/` is
+  /// accepted and trimmed); `*` matches any sequence, including `/`. Rules
+  /// are matched against the **actual served file path** — directory
+  /// `index.html` resolution and [`ServeDir::fallback`] paths included — so
+  /// a SPA route falling back to `index.html` uses the `index.html` rule.
+  ///
+  /// Precedence: exact patterns beat wildcards; among wildcards the rule
+  /// with more literal characters wins; ties go to the later registration;
+  /// [`ServeDir::cache_control`] is the default when nothing matches.
+  ///
+  /// # Example
+  ///
+  /// ```rust,ignore
+  /// ServeDir::new(dist)
+  ///     .cache_control("no-cache")
+  ///     .cache_control_for("assets/*", "public, max-age=31536000, immutable")
+  ///     .cache_control_for("index.html", "no-cache, no-store, must-revalidate")
+  /// ```
+  ///
+  /// # Panics
+  ///
+  /// Panics if `pattern` is empty or contains `..`, or if `value` is not a
+  /// valid header value.
+  #[must_use]
+  pub fn cache_control_for(mut self, pattern: &str, value: &str) -> Self {
+    self.cache_rules.push(CacheRule::new(pattern, value));
+    self
+  }
+
+  /// Adds the conventional immutable caching rule for `assets/*`
+  /// (`public, max-age=31536000, immutable`).
+  ///
+  /// Equivalent to
+  /// `.cache_control_for("assets/*", "public, max-age=31536000, immutable")`.
+  #[must_use]
+  pub fn immutable_assets(self) -> Self {
+    self.cache_control_for("assets/*", "public, max-age=31536000, immutable")
+  }
+
+  /// Selects the most specific matching `Cache-Control` rule for
+  /// `relative` (falling back to [`ServeDir::cache_control`]).
+  fn select_cache_control(&self, relative: &Path) -> Option<&header::HeaderValue> {
+    let key = relative_match_key(relative);
+    let mut best: Option<(&CacheRule, bool, usize)> = None;
+    for rule in &self.cache_rules {
+      if !rule.matches(&key) {
+        continue;
+      }
+      let better = match best {
+        None => true,
+        Some((_, best_exact, best_literal)) => {
+          (rule.exact, rule.literal_chars) >= (best_exact, best_literal)
+        }
+      };
+      if better {
+        best = Some((rule, rule.exact, rule.literal_chars));
+      }
+    }
+    best
+      .map(|(rule, _, _)| &rule.cache_control)
+      .or(self.options.cache_control.as_ref())
   }
 
   /// Serves precompressed `.gz`/`.br` siblings when the client accepts
@@ -837,7 +1020,16 @@ impl ServeDir {
       }
     }
 
-    try_serve_file_with_cache(req, &resolved, &self.options).await
+    try_serve_file_with_cache(
+      req,
+      &resolved,
+      &self.options,
+      CacheSource::Dir {
+        dir: self,
+        relative,
+      },
+    )
+    .await
   }
 }
 
@@ -862,10 +1054,17 @@ impl Endpoint for ServeDir {
   /// an error if a file cannot be read.
   async fn call(&self, req: Request) -> Result {
     // Route-mounted mode (`/assets/*file`) resolves the matched `file`
-    // parameter; root/fallback mode resolves the request path itself.
+    // parameter; root/fallback mode resolves the request path itself. In a
+    // prefixed router's fallback, the prefix is stripped first.
     let relative = match req.param_str("file") {
       Ok(file) => PathBuf::from(file),
-      Err(_) => PathBuf::from(req.path().trim_start_matches('/')),
+      Err(_) => {
+        let path = match req.extensions().get::<crate::request::RouterPrefixLen>() {
+          Some(prefix) if prefix.0 <= req.path().len() => &req.path()[prefix.0..],
+          _ => req.path(),
+        };
+        PathBuf::from(path.trim_start_matches('/'))
+      }
     };
 
     if let Some(response) = self.serve_relative(&req, &relative).await? {
@@ -947,6 +1146,41 @@ mod tests {
       mime_for_path(Path::new("README.md")),
       "text/markdown; charset=utf-8"
     );
+  }
+
+  #[test]
+  fn test_wildcard_match_and_cache_rule_precedence() {
+    assert!(wildcard_match("assets/*", "assets/app.js"));
+    assert!(wildcard_match("assets/*", "assets/js/app.js"));
+    assert!(!wildcard_match("assets/*", "static/app.js"));
+    assert!(wildcard_match("*.js", "app.js"));
+    assert!(!wildcard_match("*.js", "app.css"));
+    assert!(wildcard_match("index.html", "index.html"));
+
+    let dir = ServeDir::new(PathBuf::from("/tmp"))
+      .cache_control("no-cache")
+      .cache_control_for("assets/*", "public, max-age=31536000, immutable")
+      .cache_control_for("assets/logo.svg", "public, max-age=60")
+      .cache_control_for("*.js", "public, max-age=30");
+    let cc = |path: &str| {
+      dir
+        .select_cache_control(Path::new(path))
+        .map(|v| v.to_str().unwrap())
+    };
+    assert_eq!(cc("index.html"), Some("no-cache"));
+    assert_eq!(
+      cc("assets/app.js"),
+      Some("public, max-age=31536000, immutable")
+    );
+    // Exact rule beats wildcard even though the wildcard has more literals.
+    assert_eq!(cc("assets/logo.svg"), Some("public, max-age=60"));
+    assert_eq!(cc("app.js"), Some("public, max-age=30"));
+  }
+
+  #[test]
+  #[should_panic(expected = "invalid Cache-Control pattern")]
+  fn test_cache_rule_rejects_traversal_pattern() {
+    let _ = ServeDir::new(PathBuf::from("/tmp")).cache_control_for("../secret", "no-cache");
   }
 
   #[test]
