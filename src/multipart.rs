@@ -1,6 +1,6 @@
 //! Streaming `multipart/form-data` parsing (feature `multipart`).
 //!
-//! Enabled by the `multipart` cargo feature (the [`multer`](multer) crate).
+//! Enabled by the `multipart` cargo feature (the [`multer`] crate).
 //!
 //! [`Request::multipart`](crate::Request::multipart) returns a [`Multipart`]
 //! iterator over the request's fields; file fields expose

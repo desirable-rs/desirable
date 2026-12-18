@@ -5,7 +5,7 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use desirable::{Router, WebSocketConn};
 //! use desirable::websocket::Message;
 //!

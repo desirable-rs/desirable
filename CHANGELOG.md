@@ -7,6 +7,165 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.11.0] - 2026-12-19
+
+> **Behavior changes, read before upgrading:**
+> - **`Error::Any` now displays the inner error's message** (`{0}`) instead of
+>   its debug representation: `err.to_string()` is the message for
+>   `Error::with_status` errors and a readable message for anyhow errors.
+> - **`Error::is_server_error()` covers every 5xx**, so a custom 5xx from
+>   `Error::with_status` keeps the generic `internal server error` body (still
+>   with its own status) and is logged like any server error.
+> - **`Router::merge` returns `&mut Self`** (statement-position callers are
+>   unaffected) and no longer discards the target's state: types the parent
+>   does not define become available; the parent's value wins on a conflict.
+> - **`Router::with_state` keeps states of different types.** It used to be one
+>   slot (`with_state(a).with_state(b)` lost `a`); now both resolve via
+>   `req.state::<A>()` / `req.state::<B>()`. Same-type calls still replace.
+> - `TestServer` behavior is unchanged unless `cookie_jar()` is enabled.
+
+### Added
+
+- **`Router::nest(prefix, router)` — sub-applications.** Mounts a child
+  router whole at a path prefix: its routes, middleware, 404/405 handlers,
+  error renderer, and state all apply inside the prefix, while the parent's
+  own routes win for a matching method and the parent's fallbacks handle
+  everything outside every mount. The mount prefix is stripped from the
+  request path before the child sees it (`req.path()` is mount-relative, the
+  query is preserved, `/app-a` and `/app-a/` reach the child's `/`); the
+  child's own `prefix` applies on top. Matching is segment-based
+  (`/application` is not under `/app`). Prefixes may contain `:param`
+  segments: `nest("/tenants/:id", tenants)` serves `/tenants/42/users` from
+  the child's `/users` route with `req.param("id") == "42"`; captures reach
+  the child's handlers, middleware, and 404/405 fallbacks, and a child route
+  parameter of the same name wins. Among matching mounts the longest prefix
+  (most segments) wins; at equal length literal segments beat `:param`
+  segments; ties keep the first registered; `*wildcard` has no special
+  meaning in a mount prefix. Parent middleware wraps nested requests (seeing
+  the original path), a mount registered after `route_layer` is wrapped by
+  it, child errors and panics render through the child's error renderer at
+  the child boundary, and the parent's state types stay visible inside the
+  child (the child's value wins for the same type).
+- **`Router::any(route, handler)`** — registers one handler for all nine
+  standard methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`,
+  `OPTIONS`, `TRACE`, `CONNECT`), so the route never produces a `405`; the
+  router's `prefix` and `:param`/`*wildcard` segments apply as with `at`.
+- **Typed state per type** — several `with_state` calls of different types
+  coexist on one router and `Request::state::<T>()` resolves by type. State
+  merges across `Router::merge` (parent wins on a type conflict) and layers
+  across `Router::nest` (child overrides the parent for the same type; the
+  parent's other types stay visible). The public `Router::state` slot still
+  holds the most recent value and keeps working when assigned directly.
+- **Status-carrying errors** — `Error::with_status(status, message)` raises a
+  domain error through `?` with the status it deserves.
+  `Error::status()` reads it back; the default renderer sends a non-5xx
+  status with `message` as the body (not logged as an error) and a 5xx status
+  with the generic `internal server error` body (logged, never leaking
+  `message`). Custom renderers (`set_error_handler`, `Router::error_handler`)
+  receive it like any other error. The status travels inside `Error::Any`
+  (no new enum variant in 3.x; 4.0 promotes it to a first-class variant).
+- **Proxy-aware request helpers** — `Request::scheme()` (`"http"`/`"https"`)
+  and `Request::host()` (`host[:port]`): `X-Forwarded-Proto` /
+  `X-Forwarded-Host` are honored (leftmost value) only when the immediate
+  peer is a trusted proxy; otherwise they fall back to the absolute-form URI
+  scheme / the `Host` header / the URI authority. `Request::bearer_token()`
+  and `Request::basic_auth()` parse the `Authorization` header (scheme
+  case-insensitive; basic auth accepts padded or unpadded base64 and splits
+  at the first `:`; parsing only, policy stays in middleware).
+- **`test::TestClient`** — an in-memory test client: no socket, no port;
+  `TestClient::new(router)` is synchronous and speaks HTTP/1.1 over an
+  in-process duplex pipe into the same `Svc → server::dispatch →
+  Router::dispatch` path `TestServer` uses (body limit, extensions, span,
+  panic containment included). It mirrors `TestServer`'s `get`/`post`/
+  `request`/`request_with` surface and is `Clone`: clones share the router and
+  the cookie jar. It presents the loopback peer `127.0.0.1` (so
+  `Request::client_ip()` resolves) and carries per-client server knobs:
+  `body_limit(n)`, `no_body_limit()`, and `trusted_proxies([..])`.
+- **Cookie jar for test clients** — opt-in `cookie_jar()` on `TestServer`
+  and `TestClient`: stores the first `name=value` of every `Set-Cookie`
+  response header, replays them as one `Cookie` request header unless the
+  request carries an explicit `Cookie` header, and honors expiry — `Max-Age`
+  wins over `Expires`, a non-positive `Max-Age` or a past `Expires` (or an
+  empty value) deletes the cookie, and expired entries are dropped lazily;
+  `cookie(name)` and `clear_cookies()` inspect it. One origin: `Domain` and
+  `Path` are not interpreted.
+- **Streaming request bodies in tests** — `request_stream(method, path,
+  headers, Body)` on both clients: a `Body::channel(..)` (or
+  `Body::stream(..)`) goes out chunked as it is produced.
+- **`examples/composition`** — a runnable demo with a `TestClient` test: two
+  nested SPAs at `/app-a` and `/app-b`, an API sub-router nested at `/api`
+  with its own state and JSON `error_handler`, a `:id` mount parameter, a
+  merged router carrying `MergedState`, and `Error::with_status` raising 404
+  and 409 through `?`.
+- **Compile-checked documentation: every example.** The 62 remaining
+  `rust,ignore` rustdoc blocks under `src/` were converted to compiled
+  doctests (`rust` or `rust,no_run`), so `src/` has zero ignored examples and
+  the `tests/doc_ratchet.rs` budget is 0 (142 docs pass with default
+  features, 148 with `--all-features`; the 9 feature-gated README snippets
+  remain ignored). Several stale snippets were fixed while converting: the
+  session module example was missing `.await` on `read_session`,
+  `state()`'s `Option` was treated as a `Result`, a multipart example had a
+  borrow conflict, `Response::json` result shapes were wrong, and the
+  `Server::run` snippet lacked `mut router`.
+
+### Changed
+
+- `Router::merge` is chainable, carries the target's state types, and carries
+  the target's nested mounts (still wrapped in the target's middleware scope;
+  the target's 404/405 handlers and error renderer remain discarded).
+- `Router::with_state` keeps states of different types (same-type replaces).
+- `Error::Any` displays the inner error's message (`{0}`) instead of its debug
+  form; `Error::is_server_error()` is any 5xx, and the default renderer keeps
+  the carried 5xx status with the generic body.
+- `Request::state::<T>()` walks typed state layers (inner to outer) before
+  falling back to the legacy single-slot extension.
+- README updated for composition, typed state, `Error::with_status`, request
+  helpers, and the new test tools.
+
+### Fixed
+
+- `Router::merge` no longer discards the target router's state.
+- `Router::with_state` no longer drops a state of another type.
+- The default error renderer keeps a custom 5xx status from
+  `Error::with_status` instead of flattening it to `500`.
+- Feature-gated rustdoc links (`WebSocketLimits` in `router.rs`, `multer` in
+  `multipart.rs`) now resolve; the CI `docs` job documents with
+  `--all-features` so feature-gated documentation is checked too.
+- The connection-limit test (`tests/server_limits.rs`) waits for the accept
+  loop's permit state instead of fixed sleeps, so a loaded parallel test run
+  cannot race it.
+
+### Tests
+
+- `tests/composition.rs` (25, plus a `websocket`-gated nested-upgrade test):
+  nest boundaries, trailing slash, query preservation (including on the exact
+  mount path), nested-in-nested, root mount, prefix normalization,
+  longest-prefix selection, parameterized mounts (`:param` captures in child
+  handlers and fallbacks, child-route override, longest/literal/first
+  specificity, empty segment rejected), two nested SPAs, child
+  middleware/404/405/error renderer/panics (handler, middleware, WebSocket
+  upgrade inside a mount), parent route precedence, `route_layer` over a
+  mount, HEAD fallback inside a child, `any` across the standard methods,
+  typed state coexistence/replacement/merge/nest rules, legacy state slot,
+  `merge` carrying nested mounts with their middleware scope.
+- `tests/error_status.rs` (4) and `tests/error_status_global.rs` (1):
+  default renderer 4xx/5xx behavior, router and process-wide renderers,
+  `Error::Any` display, `?` propagation.
+- `tests/request_helpers.rs` (4): untrusted vs trusted forwarded
+  proto/host, leftmost-value and fallback rules, bearer/basic parsing edge
+  cases.
+- `tests/test_client.rs` (12): in-memory client requests, middleware, state,
+  panic containment, the server body limit (413) through the in-memory path,
+  `body_limit`/`no_body_limit`/`trusted_proxies` knobs and `client_ip`, cookie
+  jar store/replay/override/delete/clear on both clients (including
+  `Expires` and `Max-Age`), jar off by default, shared jar across cloned
+  clients, streamed uploads on both clients.
+- Unit tests: `Router::any` registers every standard method; mount pattern
+  parsing, captures, and specificity; mount lookup path boundaries; the
+  cookie jar's `Expires`/`Max-Age` precedence and lazy expiry purge.
+
+---
+
 ## [3.10.0] - 2026-12-19
 
 > **Behavior changes, read before upgrading:**
@@ -1171,3 +1330,4 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[3.11.0]: https://github.com/desirable-rs/desirable/compare/v3.10.0...v3.11.0

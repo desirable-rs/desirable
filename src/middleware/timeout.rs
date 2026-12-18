@@ -9,7 +9,8 @@ use std::time::Duration;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Router;
 /// use desirable::Timeout;
 /// use std::time::Duration;
 ///

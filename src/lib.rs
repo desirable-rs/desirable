@@ -46,8 +46,10 @@ pub mod router;
 pub mod server;
 pub mod session;
 pub mod sse;
-/// Testing helpers: [`TestServer`](test::TestServer) spawns a router on an
-/// ephemeral port and speaks real HTTP to it, with zero extra dependencies.
+/// Testing helpers: [`TestServer`](test::TestServer) runs a router on an
+/// ephemeral port and [`TestClient`](test::TestClient) talks to one in memory
+/// without a socket — a shared request API, an opt-in cookie jar, and
+/// streamed request bodies, with zero extra dependencies.
 pub mod test;
 #[cfg(feature = "tls")]
 pub mod tls;

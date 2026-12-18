@@ -28,7 +28,7 @@ use std::borrow::Cow;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
 /// use desirable::IntoResponse;
 ///
 /// async fn handler() -> impl IntoResponse {

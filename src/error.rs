@@ -1,4 +1,5 @@
 use crate::Response;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use thiserror::Error;
@@ -18,7 +19,7 @@ static ERROR_RENDERER: OnceLock<ErrorRenderer> = OnceLock::new();
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
 /// use desirable::{set_error_handler, Response};
 ///
 /// set_error_handler(|err| {
@@ -71,12 +72,18 @@ fn default_render_error(err: &Error) -> Response {
 }
 
 /// The default 4xx/5xx policy: client errors keep their message, server
-/// errors get a generic body.
+/// errors get a generic body (still with their own 5xx status when
+/// [`Error::with_status`] set one).
 fn default_error_response(err: &Error) -> Response {
   use hyper::StatusCode;
 
   if err.is_server_error() {
-    Response::static_text(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    let status = err.status();
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+      Response::static_text(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    } else {
+      Response::with_status_code(status, "internal server error".to_string())
+    }
   } else {
     Response::with_status_code(err.status(), err.to_string())
   }
@@ -89,7 +96,7 @@ fn default_error_response(err: &Error) -> Response {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
 /// use desirable::Error;
 ///
 /// async fn handler() -> Result<String, Error> {
@@ -113,7 +120,7 @@ pub enum Error {
   #[error("IO error {0:?}")]
   IO(#[from] std::io::Error),
   /// Generic error wrapped in anyhow
-  #[error("any error {0:?}")]
+  #[error("{0}")]
   Any(#[from] anyhow::Error),
   /// URL query string parsing error
   #[error("query error {0:?}")]
@@ -156,10 +163,49 @@ pub enum Error {
 }
 
 impl Error {
+  /// Creates an error that renders with `status` and `message`.
+  ///
+  /// Use it with `?` for domain errors that deserve a specific HTTP status:
+  ///
+  /// ```rust
+  /// # use desirable::http::StatusCode;
+  /// # use desirable::{Error, Request, Response, Router, test::TestServer};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.post("/users", |_req: Request| async {
+  ///   Err::<Response, Error>(Error::with_status(StatusCode::CONFLICT, "email taken"))
+  /// });
+  /// # let server = TestServer::spawn(app).await;
+  /// # let res = server.post("/users", "{}").await;
+  /// # assert_eq!(res.status(), StatusCode::CONFLICT);
+  /// # assert_eq!(res.text(), "email taken");
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  ///
+  /// Under the default renderer a non-5xx status sends `message` as the
+  /// response body and is not logged as an error; a 5xx status keeps the
+  /// generic `internal server error` body and is logged like any other server
+  /// error, so `message` never reaches the client. A custom renderer
+  /// ([`set_error_handler`] or
+  /// [`Router::error_handler`](crate::Router::error_handler)) receives the
+  /// error like any other and reads [`Error::status`] and its `Display`.
+  ///
+  /// The status travels inside [`Error::Any`]; 4.0 promotes it to a
+  /// first-class variant (adding a variant in 3.x would be semver-major).
+  pub fn with_status(status: hyper::StatusCode, message: impl Into<String>) -> Self {
+    Error::Any(anyhow::Error::new(StatusError {
+      status,
+      message: message.into(),
+    }))
+  }
+
   /// Returns the HTTP status code that best represents this error.
   ///
   /// Client errors (bad parameters, malformed payloads, oversized bodies)
-  /// map to `4xx`; everything else maps to `500 Internal Server Error`.
+  /// map to `4xx`; an error created with [`Error::with_status`] returns the
+  /// status it carries; everything else maps to `500 Internal Server Error`.
   pub fn status(&self) -> hyper::StatusCode {
     use hyper::StatusCode;
     match self {
@@ -171,16 +217,37 @@ impl Error {
       Error::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
       #[cfg(feature = "multipart")]
       Error::Multipart(_) => StatusCode::BAD_REQUEST,
+      Error::Any(err) => err
+        .downcast_ref::<StatusError>()
+        .map_or(StatusCode::INTERNAL_SERVER_ERROR, |err| err.status),
       _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
   }
 
   /// Returns `true` for server-side errors whose details should not be
-  /// leaked to clients.
+  /// leaked to clients (every `5xx` status, including custom ones created
+  /// with [`Error::with_status`]).
   pub fn is_server_error(&self) -> bool {
-    self.status() == hyper::StatusCode::INTERNAL_SERVER_ERROR
+    self.status().is_server_error()
   }
 }
+
+/// Error payload behind [`Error::with_status`]: a status plus the message
+/// meant for clients. Private, and carried inside [`Error::Any`], so no
+/// public enum variant is added in 3.x.
+#[derive(Debug)]
+struct StatusError {
+  status: hyper::StatusCode,
+  message: String,
+}
+
+impl fmt::Display for StatusError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+
+impl std::error::Error for StatusError {}
 
 /// Creates a `MissingParam` error.
 ///
@@ -194,8 +261,11 @@ impl Error {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::missing_param;
+/// # fn example() -> Result<(), desirable::Error> {
 /// Err(missing_param("user_id"))
+/// # }
 /// ```
 pub fn missing_param(name: &str) -> Error {
   Error::MissingParam {
@@ -215,8 +285,11 @@ pub fn missing_param(name: &str) -> Error {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::error_msg;
+/// # fn example() -> Result<(), desirable::Error> {
 /// Err(error_msg("Custom error occurred"))
+/// # }
 /// ```
 pub fn error_msg(msg: &str) -> Error {
   Error::Message {
@@ -238,8 +311,12 @@ pub fn error_msg(msg: &str) -> Error {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::invalid_param;
+/// # fn example() -> Result<(), desirable::Error> {
+/// # let e = "x".parse::<i32>().unwrap_err();
 /// Err(invalid_param("id", "i32", e))
+/// # }
 /// ```
 pub fn invalid_param(
   name: impl ToString,

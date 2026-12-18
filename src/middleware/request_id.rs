@@ -15,8 +15,12 @@ fn request_header_name() -> &'static hyper::header::HeaderName {
 ///
 /// Downstream handlers and middleware can read it with:
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::{Request, RequestIdValue};
+/// # fn handler(req: Request) {
 /// let id = req.extensions().get::<RequestIdValue>().unwrap().0.clone();
+/// # let _ = id;
+/// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct RequestIdValue(pub String);
@@ -31,7 +35,8 @@ pub struct RequestIdValue(pub String);
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Router;
 /// use desirable::RequestId;
 ///
 /// let mut router = Router::new();

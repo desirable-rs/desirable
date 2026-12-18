@@ -33,7 +33,10 @@ where
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Body;
+/// # #[tokio::main]
+/// # async fn main() {
 /// // Buffered:
 /// let body = Body::full("Hello, World!");
 ///
@@ -41,9 +44,11 @@ where
 /// let (mut sender, body) = Body::channel(16);
 /// tokio::spawn(async move {
 ///   for i in 0..10 {
-///     sender.send(format!("data: {i}\n\n").into()).await.unwrap();
+///     sender.send(format!("data: {i}\n\n")).await.unwrap();
 ///   }
 /// });
+/// # let _ = body;
+/// # }
 /// ```
 pub enum Body {
   /// A fully buffered body.
@@ -72,7 +77,9 @@ pub enum Body {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::{Request, Result};
+/// # async fn handler(req: Request) -> Result {
 /// let (sender, body) = desirable::Body::channel(16);
 /// let shutdown = req.shutdown();
 /// tokio::spawn(async move {
@@ -90,6 +97,9 @@ pub enum Body {
 ///     }
 ///   }
 /// });
+/// # let _ = body;
+/// # Ok("".into())
+/// # }
 /// ```
 pub struct BodySender {
   tx: tokio::sync::mpsc::Sender<Result<Bytes, BoxError>>,
@@ -148,8 +158,14 @@ impl Body {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust,no_run
+  /// # use desirable::Body;
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let file = tokio::fs::File::open("Cargo.toml").await.unwrap();
   /// let body = Body::stream(tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024));
+  /// # let _ = body;
+  /// # }
   /// ```
   pub fn stream<S, T, E>(stream: S) -> Self
   where

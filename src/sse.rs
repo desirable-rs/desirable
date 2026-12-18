@@ -8,7 +8,7 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use desirable::{Request, Response, Router, Sse};
 //!
 //! let mut app = Router::new();

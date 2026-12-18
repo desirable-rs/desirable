@@ -126,6 +126,28 @@ impl Service<HyperRequest> for Svc {
   }
 }
 
+impl Svc {
+  /// A service for in-memory test dispatch (see `test::TestClient`): the
+  /// given peer address, trusted proxy networks, and body limit, with fresh
+  /// never-cancelled shutdown and readiness tokens.
+  pub(crate) fn for_test(
+    router: Arc<Router>,
+    remote_addr: Option<Arc<SocketAddr>>,
+    trusted_proxies: Arc<Vec<IpNet>>,
+    body_limit: Option<usize>,
+  ) -> Self {
+    Self {
+      router,
+      remote_addr,
+      trusted_proxies,
+      tracker: Arc::new(TaskTracker::new()),
+      body_limit,
+      shutdown: CancellationToken::new(),
+      ready: CancellationToken::new(),
+    }
+  }
+}
+
 /// Creates the per-request tracing span that wraps request handling, so any
 /// `tracing` log emitted by handlers and middleware carries the request's
 /// method, path, and (when the client or `RequestId` provides one) request
@@ -201,9 +223,15 @@ async fn dispatch(
   }
   if let Some(addr) = &remote_addr {
     let client_ip = resolve_client_ip(addr.ip(), req.headers(), &trusted_proxies);
+    let trusted_peer = trusted_proxies.iter().any(|net| net.contains(&addr.ip()));
     req
       .extensions_mut()
       .insert(crate::request::ClientIp(client_ip));
+    // Marks the peer for `Request::scheme` / `Request::host`: forwarded
+    // proto/host headers are honored only when this peer is a trusted proxy.
+    req
+      .extensions_mut()
+      .insert(crate::request::TrustedPeer(trusted_peer));
   }
   let span = request_span(
     req.method(),
@@ -250,8 +278,11 @@ async fn dispatch(
 ///
 /// std has no `catch_unwind` for futures (`futures-util` has, but it is an
 /// optional dependency here), so every poll is wrapped by hand: no extra
-/// allocation, no extra task.
-async fn catch_panic<F: Future>(fut: F) -> std::result::Result<F::Output, Box<dyn Any + Send>> {
+/// allocation, no extra task. Shared with nested routers, which catch at
+/// their own boundary so the child's error renderer applies.
+pub(crate) async fn catch_panic<F: Future>(
+  fut: F,
+) -> std::result::Result<F::Output, Box<dyn Any + Send>> {
   // Pinned into this async function's own state, so it stays put across polls.
   let mut fut = std::pin::pin!(fut);
   std::future::poll_fn(move |cx| {
@@ -268,7 +299,7 @@ async fn catch_panic<F: Future>(fut: F) -> std::result::Result<F::Output, Box<dy
 
 /// Extracts the message carried by a panic payload: `&'static str` or
 /// `String` as-is, a placeholder for anything else.
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
   if let Some(msg) = payload.downcast_ref::<&'static str>() {
     msg
   } else if let Some(msg) = payload.downcast_ref::<String>() {
@@ -336,12 +367,12 @@ type ConnectionErrorHandler = Arc<ConnectionErrorObserver>;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
 /// use desirable::{Router, Result};
 ///
 /// #[tokio::main]
 /// async fn main() -> Result<()> {
-///   let router = Router::new();
+///   let mut router = Router::new();
 ///   router.get("/", |_| async { "Hello!" });
 ///
 ///   let server = desirable::new("127.0.0.1:8080");
@@ -683,11 +714,18 @@ impl Server {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust,no_run
+  /// # use desirable::{Router, Server};
+  /// # #[tokio::main]
+  /// # async fn main() -> desirable::Result<()> {
+  /// # let router = Router::new();
+  /// # let server = Server::try_bind("127.0.0.1:0")?;
   /// let (tx, rx) = tokio::sync::oneshot::channel::<()>();
   /// server.run_with_shutdown(router, async move {
   ///   let _ = rx.await;
   /// }).await?;
+  /// # Ok(())
+  /// # }
   /// ```
   pub async fn run_with_shutdown(
     &self,
@@ -961,7 +999,7 @@ fn accepted_to_served(io: AcceptedIo) -> AnyStream {
   }
 }
 
-fn parse_trusted_proxies<I, S>(proxies: I) -> Vec<IpNet>
+pub(crate) fn parse_trusted_proxies<I, S>(proxies: I) -> Vec<IpNet>
 where
   I: IntoIterator<Item = S>,
   S: AsRef<str>,

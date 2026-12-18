@@ -34,7 +34,8 @@ struct Bucket {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Router;
 /// use desirable::RateLimit;
 ///
 /// let mut router = Router::new();

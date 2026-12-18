@@ -26,7 +26,8 @@ const DEFAULT_COOKIE_NAME: &str = "csrf_token";
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Router;
 /// use desirable::Csrf;
 ///
 /// let mut app = Router::new();

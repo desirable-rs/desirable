@@ -6,7 +6,13 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # use desirable::Router;
+//! # #[tokio::main]
+//! # async fn main() -> desirable::Result<()> {
+//! # let router = Router::new();
+//! # let cert_pem: Vec<u8> = Vec::new();
+//! # let key_pem: Vec<u8> = Vec::new();
 //! use std::sync::Arc;
 //!
 //! let config = desirable::tls::server_config_from_pem(&cert_pem, &key_pem)?;
@@ -14,6 +20,8 @@
 //!     .tls_config(Arc::new(config))
 //!     .run(router)
 //!     .await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use std::io::Cursor;

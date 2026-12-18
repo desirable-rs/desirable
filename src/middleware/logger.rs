@@ -8,7 +8,8 @@ use tracing::info;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Router;
 /// use desirable::middleware::Logger;
 ///
 /// let mut router = Router::new();

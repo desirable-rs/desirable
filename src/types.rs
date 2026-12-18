@@ -13,7 +13,7 @@ use hyper::body::Incoming;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
 /// use desirable::AnyResult;
 ///
 /// async fn parse_json() -> AnyResult<serde_json::Value> {
@@ -34,7 +34,7 @@ pub type AnyResult<T> = anyhow::Result<T, anyhow::Error>;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
 /// use desirable::{Request, Result};
 ///
 /// async fn handler(req: Request) -> Result {

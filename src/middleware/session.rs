@@ -10,9 +10,14 @@ use tracing::debug;
 /// `SessionHandle` dereferences to [`Mutex<Session>`], so all [`Session`]
 /// methods are available after `lock()`:
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::{Request, Result};
+/// # async fn handler(req: Request) -> Result {
 /// req.session().lock().unwrap().insert("user_id", 42)?;
 /// let uid: Option<i32> = req.session().lock().unwrap().get("user_id")?;
+/// # let _ = uid;
+/// # Ok("".into())
+/// # }
 /// ```
 #[derive(Clone)]
 pub struct SessionHandle(Arc<Mutex<Session>>);
@@ -52,16 +57,20 @@ impl Deref for SessionHandle {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::{Request, Router};
+/// # #[tokio::main]
+/// # async fn main() {
 /// use desirable::{SessionConfig, SessionLayer, SessionManager};
 ///
-/// let manager = SessionManager::new(SessionConfig::new(b"your-32-byte-secret-key!!!!"));
+/// let manager = SessionManager::new(SessionConfig::new(b"your-32-byte-secret-key-here!!!!"));
 /// let mut app = Router::new();
 /// app.with(SessionLayer::new(manager));
 /// app.post("/login", |req: Request| async move {
-///   req.session().lock().insert("user_id", 42)?;
-///   Ok(desirable::Response::builder().text("logged in"))
+///   req.session().lock().unwrap().insert("user_id", 42)?;
+///   Ok::<_, desirable::Error>(desirable::Response::builder().text("logged in")?)
 /// });
+/// # }
 /// ```
 #[derive(Clone, Debug)]
 pub struct SessionLayer {

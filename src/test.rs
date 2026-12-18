@@ -4,26 +4,39 @@
 //! The module lives behind nothing: it uses machinery the framework already
 //! depends on (tokio, hyper, hyper-util), so it costs nothing until used.
 //!
+//! Two clients share one request surface (`get`, `post`, `request`,
+//! `request_with`, `request_stream`, plus an opt-in cookie jar through
+//! `cookie_jar`):
+//!
+//! - [`TestServer`](crate::test::TestServer) runs the real server on an
+//!   ephemeral TCP port — use it for raw malformed input
+//!   ([`raw_request`](crate::test::raw_request)) and WebSocket upgrades.
+//! - [`TestClient`](crate::test::TestClient) speaks HTTP/1.1 over an
+//!   in-process duplex pipe with no socket and no port, through the same
+//!   dispatch path the server uses.
+//!
 //! # Example
 //!
-//! ```rust,ignore
-//! use desirable::{Router, test::TestServer};
+//! ```rust
+//! # use desirable::{Router, test::TestServer};
+//! # #[tokio::main]
+//! # async fn main() {
+//! let mut app = Router::new();
+//! app.get("/hello", |_| async { "hi" });
 //!
-//! #[tokio::test]
-//! async fn hello_world() {
-//!   let mut app = Router::new();
-//!   app.get("/hello", |_| async { "hi" });
-//!
-//!   let server = TestServer::spawn(app).await;
-//!   let res = server.get("/hello").await;
-//!   assert_eq!(res.status(), hyper::StatusCode::OK);
-//!   assert_eq!(res.text(), "hi");
-//! }
+//! let server = TestServer::spawn(app).await;
+//! let res = server.get("/hello").await;
+//! assert_eq!(res.status(), hyper::StatusCode::OK);
+//! assert_eq!(res.text(), "hi");
+//! # server.shutdown().await.unwrap();
+//! # }
 //! ```
 //!
 //! # Example: middleware, auth headers, and server configuration
 //!
-//! ```rust,ignore
+//! ```rust
+//! # #[tokio::main]
+//! # async fn main() {
 //! use desirable::{Middleware, Next, Request, Response, Result, Router, test::TestServer};
 //!
 //! struct RequireApiKey;
@@ -41,33 +54,34 @@
 //!   }
 //! }
 //!
-//! #[tokio::test]
-//! async fn protected_route() {
-//!   let mut app = Router::new();
-//!   app.with(RequireApiKey).get("/api/me", |_| async { "me" });
+//! let mut app = Router::new();
+//! app.with(RequireApiKey).get("/api/me", |_| async { "me" });
 //!
-//!   // `spawn_with` configures the Server before it binds.
-//!   let server = TestServer::spawn_with(app, |s| s.body_limit(64 * 1024)).await;
+//! // `spawn_with` configures the Server before it binds.
+//! let server = TestServer::spawn_with(app, |s| s.body_limit(64 * 1024)).await;
 //!
-//!   let res = server.get("/api/me").await;
-//!   assert_eq!(res.status(), hyper::StatusCode::UNAUTHORIZED);
+//! let res = server.get("/api/me").await;
+//! assert_eq!(res.status(), hyper::StatusCode::UNAUTHORIZED);
 //!
-//!   // `request_with` sends extra request headers (cookies, auth, ...).
-//!   let res = server
-//!     .request_with("GET", "/api/me", &[("x-api-key", "secret")], None)
-//!     .await;
-//!   assert_eq!(res.status(), hyper::StatusCode::OK);
-//!   assert_eq!(res.text(), "me");
+//! // `request_with` sends extra request headers (cookies, auth, ...).
+//! let res = server
+//!   .request_with("GET", "/api/me", &[("x-api-key", "secret")], None)
+//!   .await;
+//! assert_eq!(res.status(), hyper::StatusCode::OK);
+//! assert_eq!(res.text(), "me");
 //!
-//!   server.shutdown().await.unwrap();
-//! }
+//! server.shutdown().await.unwrap();
+//! # }
 //! ```
 
 use crate::Router;
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::BodyExt as _;
 use hyper_util::rt::TokioIo;
+use ipnet::IpNet;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 /// A running server on an ephemeral port, for integration tests.
@@ -78,6 +92,7 @@ pub struct TestServer {
   addr: SocketAddr,
   shutdown: CancellationToken,
   task: tokio::task::JoinHandle<crate::Result<()>>,
+  cookies: Mutex<Jar>,
 }
 
 impl TestServer {
@@ -117,6 +132,7 @@ impl TestServer {
           addr,
           shutdown,
           task,
+          cookies: Mutex::new(Jar::default()),
         };
       }
       tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -127,6 +143,71 @@ impl TestServer {
   /// The address the server is listening on.
   pub fn addr(&self) -> SocketAddr {
     self.addr
+  }
+
+  /// Enables the cookie jar: every `Set-Cookie` response header is stored and
+  /// replayed as a `Cookie` request header on later requests that do not
+  /// carry an explicit `Cookie` header. Off by default. Returns `self`, so
+  /// it chains after [`TestServer::spawn`].
+  ///
+  /// A response removes a cookie by clearing it (an empty value, a
+  /// non-positive `Max-Age`, or an `Expires` in the past); `Max-Age` wins
+  /// over `Expires` when both are present, and stored cookies whose expiry
+  /// passes are dropped lazily. A test client is one origin: `Domain` and
+  /// `Path` are not interpreted.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::http::header::{HeaderValue, SET_COOKIE};
+  /// # use desirable::{Response, Router, test::TestServer};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// # app.get("/login", |_| async {
+  /// #   let mut response = Response::builder().text("ok").unwrap();
+  /// #   response.append_header(SET_COOKIE, HeaderValue::from_static("session=abc; HttpOnly"));
+  /// #   response
+  /// # });
+  /// # app.get("/me", |req: desirable::Request| async move {
+  /// #   req.cookie("session")
+  /// #     .map(|cookie| cookie.value().to_string())
+  /// #     .unwrap_or_default()
+  /// # });
+  /// let server = TestServer::spawn(app).await.cookie_jar();
+  /// server.get("/login").await;
+  /// assert_eq!(server.cookie("session").as_deref(), Some("abc"));
+  /// assert_eq!(server.get("/me").await.text(), "abc"); // sent automatically
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  #[must_use]
+  pub fn cookie_jar(mut self) -> Self {
+    self
+      .cookies
+      .get_mut()
+      .expect("cookie jar lock cannot be poisoned before sharing")
+      .enabled = true;
+    self
+  }
+
+  /// The value stored in the cookie jar for `name`, if any.
+  pub fn cookie(&self, name: &str) -> Option<String> {
+    self
+      .cookies
+      .lock()
+      .expect("cookie jar lock poisoned")
+      .get(name)
+  }
+
+  /// Drops every cookie stored in the jar.
+  pub fn clear_cookies(&self) {
+    self
+      .cookies
+      .lock()
+      .expect("cookie jar lock poisoned")
+      .entries
+      .clear();
   }
 
   /// Absolute URL for `path` on this server.
@@ -152,7 +233,8 @@ impl TestServer {
   }
 
   /// Like [`TestServer::request`], but sends extra headers — cookies,
-  /// authorization, content types, and so on.
+  /// authorization, content types, and so on. When the cookie jar is enabled
+  /// and `headers` carries no `Cookie` header, the stored cookies are sent.
   pub async fn request_with(
     &self,
     method: &str,
@@ -160,8 +242,77 @@ impl TestServer {
     headers: &[(&str, &str)],
     body: Option<Bytes>,
   ) -> TestResponse {
-    use http_body_util::BodyExt as _;
+    let has_body = body.is_some();
+    self
+      .exchange(
+        method,
+        path,
+        headers,
+        crate::Body::full(body.unwrap_or_default()),
+        has_body,
+      )
+      .await
+  }
 
+  /// Like [`TestServer::request_with`], but with a streamed request body.
+  ///
+  /// `body` is written as it is produced: each chunk becomes a chunked
+  /// transfer-encoding frame as soon as it is available, with no
+  /// `Content-Length`. Build one with [`Body::channel`](crate::Body::channel)
+  /// (send from a spawned producer) or [`Body::stream`](crate::Body::stream).
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Body, Request, Router, test::TestServer};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let path = std::env::temp_dir().join(format!("desirable-doc-stream-{}.txt", std::process::id()));
+  /// # let upload_path = path.clone();
+  /// let mut app = Router::new();
+  /// app.post("/upload", move |mut req: Request| {
+  ///   let path = upload_path.clone();
+  ///   async move {
+  ///     let written = req.save_body_to(&path).await?;
+  ///     Ok::<_, desirable::Error>(format!("{written} bytes"))
+  ///   }
+  /// });
+  ///
+  /// let server = TestServer::spawn(app).await;
+  /// let (sender, body) = Body::channel(4);
+  /// tokio::spawn(async move {
+  ///   for chunk in ["hello ", "streamed ", "world"] {
+  ///     if sender.send(chunk).await.is_err() {
+  ///       break;
+  ///     }
+  ///   }
+  /// });
+  /// let res = server.request_stream("POST", "/upload", &[], body).await;
+  /// # assert_eq!(res.status(), 200u16);
+  /// # assert_eq!(res.text(), "20 bytes");
+  /// # assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello streamed world");
+  /// # std::fs::remove_file(&path).unwrap();
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  pub async fn request_stream(
+    &self,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: crate::Body,
+  ) -> TestResponse {
+    self.exchange(method, path, headers, body, true).await
+  }
+
+  async fn exchange(
+    &self,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: crate::Body,
+    has_body: bool,
+  ) -> TestResponse {
     let stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
       .await
@@ -169,37 +320,15 @@ impl TestServer {
     tokio::spawn(async move {
       let _ = conn.await;
     });
-
-    let mut builder = hyper::Request::builder()
-      .method(method)
-      .uri(self.url(path))
-      .header(hyper::header::CONNECTION, "close");
-    for (name, value) in headers {
-      builder = builder.header(*name, *value);
-    }
-    if body.is_some()
-      && !headers
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
-    {
-      builder = builder.header(hyper::header::CONTENT_TYPE, "application/octet-stream");
-    }
-    let req = builder
-      .body(Full::new(body.unwrap_or_default()))
-      .expect("static test request cannot fail to build");
-
-    let res = sender
-      .send_request(req)
-      .await
-      .expect("in-process test server always answers");
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = res.into_body().collect().await.unwrap().to_bytes();
-    TestResponse {
-      status,
+    let req = build_request(
+      self.url(path),
+      method,
       headers,
       body,
-    }
+      has_body,
+      &self.cookies,
+    );
+    send_and_collect(&mut sender, req, &self.cookies).await
   }
 
   /// Triggers graceful shutdown and waits for the server task to finish.
@@ -212,7 +341,419 @@ impl TestServer {
   }
 }
 
-/// A response from a [`TestServer`].
+/// An in-memory test client for a [`Router`]: no socket, no port.
+///
+/// It speaks HTTP/1.1 over an in-process duplex pipe into the same server
+/// service the accept loop uses, so requests take the full dispatch path
+/// ([`Server`](crate::Server) body limits, extensions, request span, panic
+/// containment) without binding anything. Because nothing is bound,
+/// [`TestClient::new`] is synchronous and needs no `await`.
+///
+/// It speaks HTTP/1.1 only and presents the loopback peer `127.0.0.1` (so
+/// `Request::client_ip()` resolves and [`TestClient::trusted_proxies`] can
+/// mark that peer as a proxy). The server defaults apply — 2 MiB body limit,
+/// no trusted proxies — and can be changed per client with
+/// [`TestClient::body_limit`], [`TestClient::no_body_limit`], and
+/// [`TestClient::trusted_proxies`]. For malformed-request tests or WebSocket
+/// upgrades use [`TestServer`]; `TestClient` does not expose the raw
+/// connection. Cloning a `TestClient` shares the router, the cookie jar, and
+/// the configuration, so one client can be handed to several tasks.
+///
+/// # Example
+///
+/// ```rust
+/// # use desirable::{Router, test::TestClient};
+/// # #[tokio::main]
+/// # async fn main() {
+/// let mut app = Router::new();
+/// app.get("/hello", |_| async { "hi" });
+///
+/// let client = TestClient::new(app);
+/// let res = client.get("/hello").await;
+/// assert_eq!(res.status(), 200u16);
+/// assert_eq!(res.text(), "hi");
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct TestClient {
+  router: Arc<Router>,
+  cookies: Arc<Mutex<Jar>>,
+  peer: Arc<SocketAddr>,
+  trusted_proxies: Arc<Vec<IpNet>>,
+  body_limit: Option<usize>,
+}
+
+impl TestClient {
+  /// Creates a client for `router`. Synchronous: there is nothing to bind.
+  ///
+  /// Defaults: loopback peer `127.0.0.1`, the server's 2 MiB body limit, no
+  /// trusted proxies, cookie jar off.
+  pub fn new(router: Router) -> Self {
+    Self {
+      router: Arc::new(router),
+      cookies: Arc::new(Mutex::new(Jar::default())),
+      peer: Arc::new(SocketAddr::from(([127, 0, 0, 1], 0))),
+      trusted_proxies: Arc::new(Vec::new()),
+      body_limit: Some(crate::server::DEFAULT_BODY_LIMIT),
+    }
+  }
+
+  /// Sets the request-body limit the in-memory server path enforces
+  /// (default: 2 MiB, the server default).
+  #[must_use]
+  pub fn body_limit(mut self, max_bytes: usize) -> Self {
+    self.body_limit = Some(max_bytes);
+    self
+  }
+
+  /// Removes the request-body limit for this client.
+  #[must_use]
+  pub fn no_body_limit(mut self) -> Self {
+    self.body_limit = None;
+    self
+  }
+
+  /// Marks peers matching `proxies` (CIDR networks or bare IP addresses) as
+  /// trusted proxies for this client, exactly like
+  /// [`Server::trusted_proxies`](crate::Server::trusted_proxies): the
+  /// client presents the loopback peer `127.0.0.1`, so `127.0.0.0/8` makes
+  /// `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` count.
+  ///
+  /// # Panics
+  ///
+  /// Panics on an entry that is neither an IP network nor an IP address
+  /// (the same contract as `Server::trusted_proxies`).
+  #[must_use]
+  pub fn trusted_proxies<I, S>(mut self, proxies: I) -> Self
+  where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+  {
+    self.trusted_proxies = Arc::new(crate::server::parse_trusted_proxies(proxies));
+    self
+  }
+
+  /// Enables the cookie jar: every `Set-Cookie` response header is stored and
+  /// replayed as a `Cookie` request header on later requests that do not
+  /// carry an explicit `Cookie` header. Off by default; see
+  /// [`TestServer::cookie_jar`].
+  #[must_use]
+  pub fn cookie_jar(self) -> Self {
+    self
+      .cookies
+      .lock()
+      .expect("cookie jar lock poisoned")
+      .enabled = true;
+    self
+  }
+
+  /// The value stored in the cookie jar for `name`, if any.
+  pub fn cookie(&self, name: &str) -> Option<String> {
+    self
+      .cookies
+      .lock()
+      .expect("cookie jar lock poisoned")
+      .get(name)
+  }
+
+  /// Drops every cookie stored in the jar.
+  pub fn clear_cookies(&self) {
+    self
+      .cookies
+      .lock()
+      .expect("cookie jar lock poisoned")
+      .entries
+      .clear();
+  }
+
+  /// Sends a GET and returns the response.
+  pub async fn get(&self, path: &str) -> TestResponse {
+    self.request("GET", path, None).await
+  }
+
+  /// Sends a POST with a body and returns the response.
+  pub async fn post(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+    self.request("POST", path, Some(body.into())).await
+  }
+
+  /// Sends `method` to `path` with an optional body and returns the
+  /// response. Each call opens its own in-memory connection.
+  pub async fn request(&self, method: &str, path: &str, body: Option<Bytes>) -> TestResponse {
+    self.request_with(method, path, &[], body).await
+  }
+
+  /// Like [`TestClient::request`], but sends extra headers. When the cookie
+  /// jar is enabled and `headers` carries no `Cookie` header, the stored
+  /// cookies are sent.
+  pub async fn request_with(
+    &self,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Bytes>,
+  ) -> TestResponse {
+    let has_body = body.is_some();
+    self
+      .exchange(
+        method,
+        path,
+        headers,
+        crate::Body::full(body.unwrap_or_default()),
+        has_body,
+      )
+      .await
+  }
+
+  /// Like [`TestClient::request_with`], but with a streamed request body;
+  /// see [`TestServer::request_stream`].
+  pub async fn request_stream(
+    &self,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: crate::Body,
+  ) -> TestResponse {
+    self.exchange(method, path, headers, body, true).await
+  }
+
+  async fn exchange(
+    &self,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: crate::Body,
+    has_body: bool,
+  ) -> TestResponse {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let svc = crate::server::Svc::for_test(
+      Arc::clone(&self.router),
+      Some(Arc::clone(&self.peer)),
+      Arc::clone(&self.trusted_proxies),
+      self.body_limit,
+    );
+    tokio::spawn(async move {
+      let builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+      let conn = builder.serve_connection_with_upgrades(TokioIo::new(server_io), svc);
+      let _ = conn.await;
+    });
+    let (mut sender, conn) =
+      hyper::client::conn::http1::handshake::<_, crate::Body>(TokioIo::new(client_io))
+        .await
+        .expect("in-memory client handshake cannot fail on a fresh duplex");
+    tokio::spawn(async move {
+      let _ = conn.await;
+    });
+    let req = build_request(
+      format!("http://localhost{path}"),
+      method,
+      headers,
+      body,
+      has_body,
+      &self.cookies,
+    );
+    send_and_collect(&mut sender, req, &self.cookies).await
+  }
+}
+
+/// The cookie jar behind [`TestServer::cookie_jar`] and
+/// [`TestClient::cookie_jar`]: the first `name=value` pair of every
+/// `Set-Cookie` response header, replayed as one `Cookie` request header. A
+/// test client is one origin, so `Domain` and `Path` are ignored. Expiry is
+/// honored: `Max-Age` wins over `Expires`, a non-positive `Max-Age` or a past
+/// `Expires` deletes the cookie, and expired entries are dropped lazily.
+#[derive(Default)]
+struct Jar {
+  enabled: bool,
+  entries: Vec<JarEntry>,
+}
+
+struct JarEntry {
+  name: String,
+  value: String,
+  /// `None` for a session cookie (no `Max-Age`/`Expires` attribute).
+  expires: Option<SystemTime>,
+}
+
+impl Jar {
+  /// Stores (or deletes) the cookies a response set.
+  fn record(&mut self, headers: &hyper::HeaderMap) {
+    self.record_at(headers, SystemTime::now());
+  }
+
+  fn record_at(&mut self, headers: &hyper::HeaderMap, now: SystemTime) {
+    if !self.enabled {
+      return;
+    }
+    for value in headers.get_all(hyper::header::SET_COOKIE) {
+      let Ok(text) = value.to_str() else { continue };
+      let mut parts = text.split(';');
+      let Some((name, value)) = parts.next().and_then(|pair| pair.split_once('=')) else {
+        continue;
+      };
+      let name = name.trim();
+      let value = value.trim();
+      if name.is_empty() {
+        continue;
+      }
+      // RFC 6265: `Max-Age` wins over `Expires` when both are present.
+      let mut max_age: Option<i64> = None;
+      let mut expires: Option<SystemTime> = None;
+      for attribute in parts {
+        let Some((key, val)) = attribute.split_once('=') else {
+          continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("max-age")
+          && let Ok(seconds) = val.parse::<i64>()
+        {
+          max_age = Some(seconds);
+        } else if key.eq_ignore_ascii_case("expires")
+          && let Ok(at) = httpdate::parse_http_date(val)
+        {
+          expires = Some(at);
+        }
+      }
+      let expiry = match max_age {
+        Some(seconds) if seconds <= 0 => {
+          self.remove(name);
+          continue;
+        }
+        Some(seconds) => now
+          .checked_add(Duration::from_secs(seconds.unsigned_abs()))
+          .or(expires),
+        None => expires,
+      };
+      if value.is_empty() || expiry.is_some_and(|at| at <= now) {
+        self.remove(name);
+        continue;
+      }
+      if let Some(slot) = self.entries.iter_mut().find(|entry| entry.name == name) {
+        slot.value = value.to_string();
+        slot.expires = expiry;
+      } else {
+        self.entries.push(JarEntry {
+          name: name.to_string(),
+          value: value.to_string(),
+          expires: expiry,
+        });
+      }
+    }
+  }
+
+  fn remove(&mut self, name: &str) {
+    self.entries.retain(|entry| entry.name != name);
+  }
+
+  fn purge(&mut self, now: SystemTime) {
+    self
+      .entries
+      .retain(|entry| entry.expires.is_none_or(|at| at > now));
+  }
+
+  fn header_value(&mut self) -> Option<String> {
+    self.header_value_at(SystemTime::now())
+  }
+
+  fn header_value_at(&mut self, now: SystemTime) -> Option<String> {
+    if !self.enabled {
+      return None;
+    }
+    self.purge(now);
+    if self.entries.is_empty() {
+      return None;
+    }
+    let mut header = String::new();
+    for (index, entry) in self.entries.iter().enumerate() {
+      if index > 0 {
+        header.push_str("; ");
+      }
+      header.push_str(&entry.name);
+      header.push('=');
+      header.push_str(&entry.value);
+    }
+    Some(header)
+  }
+
+  fn get(&mut self, name: &str) -> Option<String> {
+    self.get_at(name, SystemTime::now())
+  }
+
+  fn get_at(&mut self, name: &str, now: SystemTime) -> Option<String> {
+    self.purge(now);
+    self
+      .entries
+      .iter()
+      .find(|entry| entry.name == name)
+      .map(|entry| entry.value.clone())
+  }
+}
+
+/// Builds a test request: method, absolute `url`, caller headers, jar cookies
+/// (unless the caller passed a `Cookie` header), and the default
+/// `application/octet-stream` content type when a body is present.
+fn build_request(
+  url: String,
+  method: &str,
+  headers: &[(&str, &str)],
+  body: crate::Body,
+  has_body: bool,
+  cookies: &Mutex<Jar>,
+) -> hyper::Request<crate::Body> {
+  let mut builder = hyper::Request::builder()
+    .method(method)
+    .uri(url)
+    .header(hyper::header::CONNECTION, "close");
+  for (name, value) in headers {
+    builder = builder.header(*name, *value);
+  }
+  let has_header = |wanted: &str| {
+    headers
+      .iter()
+      .any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+  };
+  if !has_header("cookie")
+    && let Some(cookie) = cookies
+      .lock()
+      .expect("cookie jar lock poisoned")
+      .header_value()
+  {
+    builder = builder.header(hyper::header::COOKIE, cookie);
+  }
+  if has_body && !has_header("content-type") {
+    builder = builder.header(hyper::header::CONTENT_TYPE, "application/octet-stream");
+  }
+  builder
+    .body(body)
+    .expect("static test request cannot fail to build")
+}
+
+/// Sends `req`, collects the response, and records its cookies in the jar.
+async fn send_and_collect(
+  sender: &mut hyper::client::conn::http1::SendRequest<crate::Body>,
+  req: hyper::Request<crate::Body>,
+  cookies: &Mutex<Jar>,
+) -> TestResponse {
+  let res = sender
+    .send_request(req)
+    .await
+    .expect("in-process test server always answers");
+  let status = res.status();
+  let headers = res.headers().clone();
+  let body = res.into_body().collect().await.unwrap().to_bytes();
+  cookies
+    .lock()
+    .expect("cookie jar lock poisoned")
+    .record(&headers);
+  TestResponse {
+    status,
+    headers,
+    body,
+  }
+}
+
+/// A response from a [`TestServer`] or [`TestClient`].
 pub struct TestResponse {
   status: hyper::StatusCode,
   headers: hyper::HeaderMap,
@@ -316,5 +857,64 @@ mod tests {
     let res = server.get("/nope").await;
     assert_eq!(res.status(), hyper::StatusCode::NOT_FOUND);
     server.shutdown().await.unwrap();
+  }
+
+  #[test]
+  fn jar_honors_expires_max_age_precedence_and_purges_expired() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let mut jar = Jar {
+      enabled: true,
+      entries: Vec::new(),
+    };
+    let record = |jar: &mut Jar, cookie: &str| {
+      let mut headers = hyper::HeaderMap::new();
+      headers.insert(hyper::header::SET_COOKIE, cookie.parse().unwrap());
+      jar.record_at(&headers, now);
+    };
+    let past = httpdate::fmt_http_date(now - Duration::from_secs(60));
+    let future = httpdate::fmt_http_date(now + Duration::from_secs(3600));
+
+    // A session cookie is stored without an expiry.
+    record(&mut jar, "session=abc; Path=/");
+    // A past Expires on a fresh cookie deletes instead of storing.
+    record(
+      &mut jar,
+      "theme=dark; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    );
+    assert_eq!(jar.get_at("theme", now), None);
+    // A future Expires stores.
+    record(&mut jar, &format!("theme=dark; Expires={future}"));
+    // Max-Age wins over a conflicting Expires in either direction.
+    record(&mut jar, &format!("prefs=ig; Max-Age=30; Expires={past}"));
+    record(&mut jar, &format!("early=1; Max-Age=5; Expires={future}"));
+
+    assert_eq!(jar.get_at("session", now).as_deref(), Some("abc"));
+    assert_eq!(jar.get_at("theme", now).as_deref(), Some("dark"));
+    assert_eq!(jar.get_at("prefs", now).as_deref(), Some("ig"));
+    assert_eq!(
+      jar.header_value_at(now).as_deref(),
+      Some("session=abc; theme=dark; prefs=ig; early=1")
+    );
+
+    // Expired entries disappear lazily on the next read.
+    assert_eq!(
+      jar
+        .header_value_at(now + Duration::from_secs(11))
+        .as_deref(),
+      Some("session=abc; theme=dark; prefs=ig")
+    );
+    assert_eq!(
+      jar
+        .header_value_at(now + Duration::from_secs(31))
+        .as_deref(),
+      Some("session=abc; theme=dark")
+    );
+
+    // A past Expires removes a live cookie too.
+    record(&mut jar, &format!("theme=; Expires={past}"));
+    assert_eq!(jar.get_at("theme", now + Duration::from_secs(31)), None);
+    // A non-positive Max-Age likewise.
+    record(&mut jar, "session=gone; Max-Age=-1");
+    assert_eq!(jar.get_at("session", now + Duration::from_secs(31)), None);
   }
 }

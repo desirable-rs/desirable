@@ -80,31 +80,65 @@ async fn max_connections_rejects_overflow_and_recovers() {
 
   // Two idle connections occupy both permits (they are accepted and then
   // wait for a request).
+  use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
   let mut holders = Vec::new();
   for _ in 0..2 {
     holders.push(tokio::net::TcpStream::connect(server.addr()).await.unwrap());
   }
-  tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-  // Third connection is rejected: the server closes it without a response.
-  // The reset may surface on write or on read depending on timing; either
-  // way the client must not receive a single response byte.
-  use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-  let mut third = tokio::net::TcpStream::connect(server.addr()).await.unwrap();
-  let _ = third.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
-  let mut buf = Vec::new();
-  let _ = third.read_to_end(&mut buf).await;
+  // Wait until both holders are counted: once both permits are taken, a
+  // probe connection is rejected — the server closes it without a single
+  // response byte. Retry instead of sleeping, so a loaded test runner cannot
+  // race the accept loop. A probe that is not rejected yet is dropped before
+  // the next attempt (freeing whatever permit it briefly held).
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+  let mut rejected = false;
+  while tokio::time::Instant::now() < deadline {
+    let mut probe = tokio::net::TcpStream::connect(server.addr()).await.unwrap();
+    let _ = probe.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(
+      std::time::Duration::from_millis(200),
+      probe.read_to_end(&mut buf),
+    )
+    .await;
+    // A rejected connection ends with EOF or a reset depending on whether
+    // our write raced the close; either way the read finishes (is_ok) and not
+    // a single response byte arrives. A probe that was accepted instead gets
+    // a response (buffer non-empty), and one that is merely slow hits the
+    // timeout (Err), so both retry.
+    if read.is_ok() && buf.is_empty() {
+      rejected = true;
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+  }
   assert!(
-    buf.is_empty(),
-    "overflow connection must be closed with no response, got: {buf:?}"
+    rejected,
+    "overflow connection must be closed with no response"
   );
 
-  // Dropping the holders frees the permits; the server serves again.
+  // Dropping the holders frees the permits; wait until the server answers
+  // normally again.
   drop(holders);
-  tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-  let res = server.get("/").await;
-  assert_eq!(res.status(), hyper::StatusCode::OK);
-  assert_eq!(res.text(), "ok");
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+  let mut served = false;
+  while tokio::time::Instant::now() < deadline {
+    let Ok(mut stream) = tokio::net::TcpStream::connect(server.addr()).await else {
+      continue;
+    };
+    let _ = stream
+      .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      .await;
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw).await;
+    if raw.starts_with("HTTP/1.1 200") && raw.ends_with("ok") {
+      served = true;
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+  }
+  assert!(served, "the server must serve again once permits are freed");
   server.shutdown().await.unwrap();
 }
 

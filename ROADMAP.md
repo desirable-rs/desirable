@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-19, against 3.10.0.
+Last updated 2026-12-19, against 3.11.0.
 
 ## Released
 
@@ -48,28 +48,29 @@ Last updated 2026-12-19, against 3.10.0.
 | 3.8.0 | Middleware + shutdown + SPA | `Router::with` back to router-wide semantics (all routes + 404/405, merge scopes preserved) + explicit `route_layer` + `fallback`/`method_not_allowed` setters + per-router `error_handler`; connection-error classification + `Server::shutdown_token()`/`Request::shutdown()`/`on_connection_error`; `ServeDir::fallback` SPA hosting + `Router::fallback` root resolution + public `resolve_within` + MIME completion; `Sse`/`Response::event_stream` helper |
 | 3.9.0 | Static policy + DX polish | `ServeDir::cache_control_for` per-path/wildcard cache rules + `immutable_assets()`; prefix-aware fallback static resolution; chainable Router registration methods; `BodySender`/`TestServer`/README docs and cache/prefix/chaining tests |
 | 3.10.0 | Failure containment & protocol hardening | Always-on panic containment (500 + keep-alive connection survives, span status/duration recorded, `Metrics` in-flight drop guard); `anyhow::Error` through the error pipeline; streaming gzip (bounded-chunk `GzipBody`, `Vary: Accept-Encoding`, `206`/SSE skips, strong ETag weakened, `Compression::builder().streaming(false)` opt-out); `http2_keep_alive`/`http2_max_concurrent_streams`/`http1_keep_alive`; `WebSocketLimits` + `Router::websocket_with` + `1009` close on overflow; `Health::live()`/`Health::ready()`, `Request::is_ready()`, `Server::drain_notice`; CI gates (msrv/docs/examples/semver-checks/audit) + dependabot; 24 core doctest conversions, README doctests, ignored-doc ratchet; unused `mime` dependency removed |
+| 3.11.0 | App composition & error ergonomics | `Router::nest(prefix, router)` mounts sub-apps whole (routes, middleware, 404/405, error renderer, state; mount-relative paths, query preserved, `:param` mount captures, longest/most-specific prefix wins); chainable `Router::merge` carrying target state and nested mounts; `Router::any` across the nine standard methods; per-type state (`with_state` × N coexisting, `state::<T>()` by type, inner-wins layers); `Error::with_status(status, msg)` through `?` inside `Error::Any` (+ `Error::Any` shows the inner message, `is_server_error()` covers all 5xx); `Request::scheme()`/`host()` trust-gated on trusted proxies, `bearer_token()`/`basic_auth()`; `TestClient` in-memory over a duplex pipe with loopback peer + `body_limit`/`no_body_limit`/`trusted_proxies`, opt-in cookie jar on both test clients (`Max-Age`/`Expires`), `request_stream` chunked uploads; `examples/composition`; all 62 remaining `src/` doc blocks converted (ignored-doc budget 0) |
 
-## Where 3.10 leaves us
+## Where 3.11 leaves us
 
-3.10.0 closed the failure-containment and protocol gaps identified against
-the 3.9.0 tree. The table below re-measures the tree; it is the evidence base
+3.11.0 closed the app-composition and error-ergonomics gaps identified against
+the 3.10.0 tree. The table below re-measures the tree; it is the evidence base
 for the milestones that follow, not a wish list.
 
-| Area | Shipped through 3.10.0 | Verified gap |
+| Area | Shipped through 3.11.0 | Verified gap |
 |------|-------------------------|--------------|
 | Failure containment | Panics become `500` through the error pipeline; keep-alive connections stay usable; `anyhow::Error` flows through the renderer; `Metrics` in-flight gauge is panic-safe | Guard-rendered `500`s are not counted in `Metrics` (3.12); `panic = "abort"` builds cannot unwind |
 | Compression | gzip for buffered and streamed bodies (`compression`), `Vary`, `206`/SSE skips, ETag weakening, opt-out | No brotli/zstd; no negotiation beyond `Accept-Encoding` presence |
 | Protocol tuning | `http1_header_read_timeout`, `http1_keep_alive`, `http2_keep_alive`, `http2_max_concurrent_streams` | No HTTP/2 idle-connection pings (hyper-util has no `keep_alive_while_idle`); knobs are server-wide only |
 | WebSocket | HTTP/1.1 upgrade + `WebSocketConn` (`websocket`), per-route `WebSocketLimits`, `1009` close frame on overflow | HTTP/1.1 only; no `split()` for concurrent send/receive |
-| Errors | Typed `Error` → status mapping; panic and `anyhow` through the pipeline | No way to raise a custom 4xx/5xx through `?` (`Error::Message` is fixed to 500) |
-| App composition | `prefix` + `merge` scopes, router-wide `with`, `route_layer`, per-router `error_handler` | `merge` is not chainable, discards the child's 404/405 handlers and its state; one state slot per router; no app-in-app mounting |
+| Errors | Typed `Error` → status mapping; panic and `anyhow` through the pipeline; `Error::with_status(status, msg)` carries a custom status through `?` inside `Error::Any`; default renderer keeps 4xx messages and masks 5xx | Custom statuses stay inside `Error::Any` until 4.0 promotes `Error::Status`; `Error::Message` is still fixed to 500 |
+| App composition | `Router::nest(prefix, router)` mounts sub-apps whole (routes, middleware, 404/405, error renderer, state; mount-relative paths, longest/most-specific prefix wins, `:param` captures); chainable `merge` carrying state and nested mounts; `Router::any`; per-type state (`with_state` × N coexisting, `state::<T>()` by type, inner layers win) | `merge` still discards the target's 404/405 handlers and error renderer (use `nest` for those); `*wildcard` has no special meaning in mount prefixes; state is router-scoped, not request-scoped |
 | Sessions | Cookie + server-side stores, fixation defense | Absolute expiry only; the store has no TTL and no sweep; `chrono` (unmaintained) is in the public `SessionData.created` field |
 | Rate limiting | Per-IP token buckets | Process-local, keyed on client IP only |
 | Metrics | Counters, panic-safe in-flight gauge, duration sum | No route labels, no histogram, no trace-context propagation |
 | CORS / CSRF / headers | Baseline set | CORS allows a single origin; CSRF is token-only with no exemptions; no `Permissions-Policy`/COOP/COEP |
 | Static hosting | Conditional GET, single range, precompressed, SPA fallback, cache rules | No `Accept-Ranges`, no `If-Match`/`If-Unmodified-Since`, directory index hard-coded to `index.html` |
-| Testing | `TestServer` over real TCP (`spawn_with`, `request_with`) | No cookie jar, no in-memory dispatch, no WebSocket/TLS helpers |
-| Docs & CI | CI: build/test/clippy/fmt, msrv (1.88), docs `-D warnings`, examples check + clippy, semver-checks, advisory audit, dependabot; README + 24 core rustdoc blocks compile as doctests; ratchet budget 62 | 62 `rust,ignore` examples remain under `src/` (`request.rs` 17, `response.rs` 11, `error.rs` 5, …); the 9 feature-gated README snippets are still unchecked |
+| Testing | `TestServer` over real TCP (`spawn_with`, `request_with`); `TestClient` in memory (duplex pipe, no socket; loopback peer, `body_limit`/`no_body_limit`/`trusted_proxies`); opt-in cookie jar on both (`Max-Age`/`Expires`); `request_stream` chunked uploads | No WebSocket/TLS helpers beyond raw sockets; `TestClient` speaks HTTP/1.1 only and covers no accept-loop knobs (timeouts, connection caps — `TestServer`'s domain) |
+| Docs & CI | CI: build/test/clippy/fmt, msrv (1.88), docs `-D warnings` (all features), examples check + clippy, semver-checks, advisory audit, dependabot; every `src/` rustdoc example and the README's main snippets compile as doctests; ignored-doc budget 0 | The 9 feature-gated README snippets are still `rust,ignore` (one block per optional feature); nothing else is ignored under `src/` |
 
 ## Roadmap: 3.10 → 4.0
 
@@ -90,9 +91,9 @@ How to read it:
 - **Robustness before features.** The order follows what fails or hurts in
   production: a dropped connection or a leaked error body costs more than any
   missing convenience.
-- **Near-term is scoped, far-term is themed.** 3.11 is next and detailed
-  enough to start a design doc. 3.12–3.14 are candidate pools that get
-  re-prioritized after each downstream integration report (3.8, 3.9, and 3.10
+- **Near-term is scoped, far-term is themed.** 3.12 is next and detailed
+  enough to start a design doc. 3.13–3.14 are candidate pools that get
+  re-prioritized after each downstream integration report (3.8 through 3.11
   came out of one).
 - **Evidence before implementation.** Each milestone is finalized in a design
   doc under `docs/superpowers/specs/` before coding starts. API names below
@@ -122,41 +123,30 @@ recorded so later releases do not re-derive them:
 - **`Compression` streams by default**; `Compression::builder().streaming(
   false).build()` is the opt-out, as planned.
 
-### v3.11 — App composition & error ergonomics
+### v3.11 — shipped (2026-12-19)
 
 Theme: *structure a real application without fighting the router.*
+Design: [2026-12-19-desirable-v3.11-design.md](docs/superpowers/specs/2026-12-19-desirable-v3.11-design.md).
+Delivered in full; the 3.11.0 CHANGELOG entry is the API reference. A follow-up pass in the same release added parameterized mount prefixes
+(`:param` segments), `TestClient` configuration knobs (`body_limit`,
+`no_body_limit`, `trusted_proxies`), cookie-jar `Expires`/`Max-Age` handling,
+`examples/composition`, and converted the last 62 `rust,ignore` doc blocks
+(ignored-doc budget 0). Three implementation notes, recorded so later
+releases do not re-derive them:
 
-- **`Router::nest(prefix, router)` — mount a sub-application.** `merge`
-  flattens routes into one app; `nest` keeps the child whole. Its routes live
-  under the prefix *and* its own 404/405 handlers, middleware, error
-  renderer, and state apply inside it. This unlocks two SPAs at `/app-a` and
-  `/app-b` with one `index.html` each, a versioned API sub-router, and
-  reusable features shipped as a `Router`. It generalizes the prefix-relative
-  fallback resolution added in 3.9.
-- **Router consistency.** `merge` returns `&mut Self` like the other
-  registration methods; `Router::any(path, handler)` registers every method.
-- **Typed state per type.** Several `with_state` calls of different types
-  coexist, and `req.state::<T>()` resolves by type. Today a router holds one
-  slot and `merge` silently drops the child's state, so merged handlers see
-  `None` at runtime.
-- **Status-carrying errors.** Raise a domain error through `?` with the
-  status it deserves — for example a conflict reported as `409`:
-  `Err(Error::status(StatusCode::CONFLICT, "email taken"))`. Shipped in 3.x
-  without adding an enum variant (which is semver-major): the status rides
-  inside `Error::Any` and `Error::status()` reads it back. 4.0 promotes it to
-  a first-class variant.
-- **Proxy-aware request helpers.** `Request::scheme()` / `Request::host()`
-  honor `X-Forwarded-Proto` / `X-Forwarded-Host` only when the peer is a
-  trusted proxy; `Request::bearer_token()` / `Request::basic_auth()` parse
-  credentials. Parsing only — policy stays in user middleware.
-- **`TestServer` upgrades.** A cookie jar that stores and resends
-  `Set-Cookie`; in-memory dispatch through `Router::dispatch` for
-  handler-level tests with no socket; a streaming request-body helper.
-
-Acceptance: a nested SPA under `/app-a` serves its own `index.html` for
-unknown paths while the parent's fallback still handles everything else; a
-merged sub-router's state is visible to its handlers; `Err(Error::status(..))`
-produces that status under both the default and a custom error renderer.
+- **The status-error constructor is `Error::with_status(status, message)`** —
+  the roadmap's working name `Error::status(code, msg)` collides with the
+  existing `Error::status(&self)` accessor. The status rides inside
+  `Error::Any`; 4.0 promotes it to a first-class variant.
+- **`hyper::body::Incoming` has no public constructor**, so "in-memory
+  dispatch through `Router::dispatch`" cannot synthesize a `Request`. The
+  in-memory `TestClient` instead speaks HTTP/1.1 over a `tokio::io::duplex`
+  pipe into the same `Svc → server::dispatch → Router::dispatch` path the
+  accept loop uses — no socket, no port, full server semantics.
+- **Nested apps render their own errors and panics** at the child boundary
+  through the child's error renderer; parent middleware sees the rendered
+  response. Parent routes win for a matching method; the longest literal
+  mount prefix wins regardless of registration order.
 
 ### v3.12 — Observability that scales
 
@@ -264,14 +254,21 @@ evidence.
 - **`Router::with` is router-wide** (3.8). It applies to every route and the
   404/405 fallbacks regardless of registration order. Order-dependent scopes
   are always explicit: `route_layer`, or a sub-router joined with `merge`.
+- **Mounts: literal and `:param` segments, most-specific-first,
+  parent-routes-first** (3.11). A path under a mount prefix that does not
+  match a parent route for the method belongs to the nested app (including
+  its 404). Longest prefix (most segments) wins; at equal length literal
+  segments beat `:param`; ties keep the first registered; `*wildcard` is
+  literal in mount prefixes. `merge` remains the flattening option and still
+  discards the target's fallbacks.
 - **MSRV 1.88 / edition 2024**, floored by the let-chains used throughout.
 - **WebSocket upgrades are HTTP/1.1 only.** HTTP/2 needs the extended-CONNECT
   flow (RFC 8441); revisited under v3.14.
 
 ## Dependency policy (3.x and beyond)
 
-Default builds stay dependency-light: 25 direct dependencies at 3.10.0
-(the unused `mime` dependency was removed in 3.10.0). New capabilities ship
+Default builds stay dependency-light: 25 direct dependencies at 3.11.0
+(unchanged since the unused `mime` dependency was removed in 3.10.0). New capabilities ship
 behind cargo features (`compression`, `websocket`, `tls`, `multipart` today;
 `mime-guess` proposed). An ungated addition must already be in the dependency
 tree or be justified in the release's design doc, and every gated dependency
@@ -290,7 +287,7 @@ the public `SessionData.created` field, so its move to `time` waits for 4.0.
 |------|--------|
 | Function-parameter extractors (axum-style) | Declined at 3.0 — permanent, see Settled decisions |
 | Handler / route macros | Declined — plain functions and closures |
-| Built-in authentication (login flows, OAuth, JWT) | Declined — parsing helpers (3.11) and recipes only; policy belongs in user middleware |
+| Built-in authentication (login flows, OAuth, JWT) | Declined — parsing helpers (`bearer_token`/`basic_auth`, 3.11) and recipes only; policy belongs in user middleware |
 | Templates, ORM, configuration loading | Out of scope for an HTTP framework |
 | HTTP/3 (QUIC) | Deferred — large `quinn`/`h3` subtree; demand-gated |
 | Tower `Layer` / `Service` interop | Deferred — optional feature at most, never a default dependency |

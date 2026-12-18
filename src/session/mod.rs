@@ -7,7 +7,9 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
+//! # #[tokio::main]
+//! # async fn main() {
 //! use desirable::{SessionManager, SessionConfig};
 //!
 //! // Create a session manager with a signing key (must be at least 32 bytes)
@@ -24,13 +26,15 @@
 //! let cookie_value = manager.write_session(&session);
 //!
 //! // Later, read the session from a cookie value
-//! if let Some(loaded_session) = manager.read_session(&cookie_value).unwrap() {
+//! if let Some(loaded_session) = manager.read_session(&cookie_value).await.unwrap() {
 //!     let user_id: Option<i32> = loaded_session.get("user_id").unwrap();
 //!     println!("User ID: {:?}", user_id);
 //! }
 //!
 //! // To destroy a session, use the deletion cookie
 //! let deletion_cookie = manager.make_deletion_cookie();
+//! # let _ = deletion_cookie;
+//! # }
 //! ```
 //!
 //! # Security
@@ -151,8 +155,8 @@ impl Session {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
-  /// use desirable::{Session, SessionData};
+  /// ```rust
+  /// use desirable::{Session, session::SessionData};
   ///
   /// let data = SessionData::new();
   /// let session = Session::new(data);
@@ -339,8 +343,12 @@ impl Session {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
+  /// # async fn handler(req: Request) -> Result {
   /// req.session().lock().unwrap().destroy(); // logout
+  /// # Ok("".into())
+  /// # }
   /// ```
   pub fn destroy(&mut self) {
     self.inner.data.clear();

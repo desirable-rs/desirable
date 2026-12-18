@@ -54,7 +54,11 @@ impl Drop for InFlight {
 /// status class (`2xx`/`3xx`/`4xx`/`5xx`), in-flight gauge, and cumulative
 /// handler duration. Read them from any clone of the handle:
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::{Metrics, Router};
+/// # #[tokio::main]
+/// # async fn main() {
+/// # let mut app = Router::new();
 /// let metrics = Metrics::new();
 /// app.with(metrics.clone());
 ///
@@ -63,6 +67,7 @@ impl Drop for InFlight {
 ///     let metrics = metrics.clone();
 ///     async move { desirable::Response::builder().text(metrics.render_prometheus()) }
 /// });
+/// # }
 /// ```
 ///
 /// This is intentionally *not* a full metrics ecosystem — no histograms,

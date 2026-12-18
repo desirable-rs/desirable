@@ -6,7 +6,8 @@ use bytes::Bytes;
 use http_body::Body as _;
 use hyper::http::Extensions;
 use route_recognizer::Params;
-use std::any::Any;
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,6 +34,22 @@ pub(crate) struct ReadinessSignal(pub(crate) tokio_util::sync::CancellationToken
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RouterPrefixLen(pub(crate) usize);
 
+/// Extension carrying a router's typed state map, chained to any outer layer
+/// already on the request (a parent router's, when nested). Read by
+/// [`Request::state`].
+#[derive(Clone)]
+pub(crate) struct StateLayer {
+  pub(crate) states: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+  pub(crate) outer: Option<Arc<StateLayer>>,
+}
+
+/// Extension marking whether the immediate peer is a trusted proxy (the
+/// server inserts it when the peer address matches
+/// [`Server::trusted_proxies`](crate::Server::trusted_proxies)). Requests
+/// built by hand and Unix-socket peers are untrusted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrustedPeer(pub(crate) bool);
+
 /// The HTTP request type for the desirable framework.
 ///
 /// Contains the underlying hyper request, route parameters, and remote address.
@@ -40,7 +57,7 @@ pub(crate) struct RouterPrefixLen(pub(crate) usize);
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
 /// use desirable::{Request, Result};
 ///
 /// async fn handler(req: Request) -> Result {
@@ -89,8 +106,12 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Request;
+  /// # fn handler(req: Request) {
   /// let path = req.path(); // "/users/123"
+  /// # let _ = path;
+  /// # }
   /// ```
   pub fn path(&self) -> &str {
     self.inner.uri().path()
@@ -132,7 +153,8 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
   /// #[derive(serde::Deserialize)]
   /// struct User {
   ///   name: String,
@@ -208,15 +230,17 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Response, Result};
+  /// # use tokio::io::AsyncWriteExt as _;
   /// async fn upload(mut req: Request) -> Result {
-  ///   use futures_util::StreamExt as _;
+  ///   use futures_core::Stream as _;
   ///   let mut file = tokio::fs::File::create("/tmp/upload.bin").await?;
-  ///   let mut stream = req.body_stream();
-  ///   while let Some(chunk) = stream.next().await {
+  ///   let mut stream = std::pin::pin!(req.body_stream());
+  ///   while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
   ///     file.write_all(&chunk?).await?;
   ///   }
-  ///   Ok(Response::builder().text("saved"))
+  ///   Ok(Response::builder().text("saved")?)
   /// }
   /// ```
   pub fn body_stream(&mut self) -> RequestBodyStream<'_> {
@@ -242,10 +266,11 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Response, Result};
   /// async fn upload(mut req: Request) -> Result {
   ///   let written = req.save_body_to("/tmp/upload.bin").await?;
-  ///   Ok(Response::builder().text(format!("{written} bytes saved")))
+  ///   Ok(Response::builder().text(format!("{written} bytes saved"))?)
   /// }
   /// ```
   pub async fn save_body_to(&mut self, path: impl AsRef<std::path::Path>) -> Result<u64> {
@@ -288,20 +313,21 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Response, Result};
   /// use tokio::io::AsyncWriteExt as _;
   ///
   /// async fn upload(mut req: Request) -> Result {
   ///   let mut mp = req.multipart()?;
   ///   while let Some(mut field) = mp.next_field().await? {
-  ///     if let Some(filename) = field.file_name() {
+  ///     if let Some(filename) = field.file_name().map(str::to_string) {
   ///       let mut file = tokio::fs::File::create(filename).await?;
   ///       while let Some(chunk) = field.chunk().await? {
   ///         file.write_all(&chunk).await?;
   ///       }
   ///     }
   ///   }
-  ///   Ok(Response::builder().text("uploaded"))
+  ///   Ok(Response::builder().text("uploaded")?)
   /// }
   /// ```
   #[cfg(feature = "multipart")]
@@ -346,7 +372,8 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
   /// #[derive(serde::Deserialize)]
   /// struct Pagination {
   ///   page: u32,
@@ -356,6 +383,7 @@ impl Request {
   /// async fn list_items(mut req: Request) -> Result {
   ///   if let Some(pagination) = req.query::<Pagination>()? {
   ///     // Use pagination.page and pagination.limit
+  ///     let _ = (pagination.page, pagination.limit);
   ///   }
   ///   Ok("ok".into())
   /// }
@@ -389,7 +417,8 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
   /// // Route: /users/:id
   /// async fn get_user(mut req: Request) -> Result {
   ///   let id: i32 = req.param("id")?;
@@ -419,7 +448,8 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
   /// // Route: /files/:filename
   /// async fn get_file(req: Request) -> Result {
   ///   let filename = req.param_str("filename")?;
@@ -442,7 +472,8 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
   /// #[derive(serde::Deserialize, Default)]
   /// struct Pagination {
   ///   page: u32,  // defaults to 0
@@ -452,6 +483,7 @@ impl Request {
   /// async fn list_items(req: Request) -> Result {
   ///   let pagination = req.query_or_default::<Pagination>()?;
   ///   // Always has a value — no Option handling needed
+  ///   Ok(format!("page {}", pagination.page).into())
   /// }
   /// ```
   pub fn query_or_default<T>(&self) -> Result<T>
@@ -475,7 +507,8 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
   /// #[derive(serde::Deserialize)]
   /// struct Login {
   ///   username: String,
@@ -511,7 +544,8 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
   /// #[derive(serde::Deserialize)]
   /// struct Login {
   ///   username: String,
@@ -541,8 +575,12 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Request;
+  /// # fn handler(req: Request) {
   /// let auth = req.header("Authorization");
+  /// # let _ = auth;
+  /// # }
   /// ```
   pub fn header(&self, name: &str) -> Option<&hyper::header::HeaderValue> {
     self.inner.headers().get(name)
@@ -560,10 +598,13 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Request;
+  /// # fn handler(req: Request) {
   /// if let Some(theme) = req.cookie("theme") {
   ///   println!("theme = {}", theme.value());
   /// }
+  /// # }
   /// ```
   pub fn cookie(&self, name: &str) -> Option<cookie::Cookie<'static>> {
     let header = self.inner.headers().get(hyper::header::COOKIE)?;
@@ -584,6 +625,174 @@ impl Request {
     Some(self.remote_addr.as_deref()?.ip())
   }
 
+  /// Whether the immediate peer is a trusted proxy (marked by the server when
+  /// the peer matches [`Server::trusted_proxies`](crate::Server::trusted_proxies)).
+  fn via_trusted_proxy(&self) -> bool {
+    self
+      .inner
+      .extensions()
+      .get::<TrustedPeer>()
+      .is_some_and(|peer| peer.0)
+  }
+
+  /// Returns the request's URL scheme: `"http"` or `"https"`.
+  ///
+  /// `X-Forwarded-Proto` is honored only when the immediate peer is a trusted
+  /// proxy (see [`Server::trusted_proxies`](crate::Server::trusted_proxies));
+  /// the first (leftmost) comma-separated value wins, and only `http` or
+  /// `https` (case-insensitive) are accepted — anything else falls through.
+  /// A direct client's header is ignored. Without a forwarded scheme, an
+  /// absolute-form request URI's scheme is used if present, else `"http"`.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Router, test::TestServer};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.get("/whoami", |req: Request| async move { req.scheme() });
+  /// # let server = TestServer::spawn(app).await;
+  /// # assert_eq!(server.get("/whoami").await.text(), "http");
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  pub fn scheme(&self) -> &'static str {
+    if self.via_trusted_proxy()
+      && let Some(proto) = first_header_token(self, "x-forwarded-proto")
+    {
+      if proto.eq_ignore_ascii_case("https") {
+        return "https";
+      }
+      if proto.eq_ignore_ascii_case("http") {
+        return "http";
+      }
+    }
+    if self
+      .uri()
+      .scheme_str()
+      .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+    {
+      "https"
+    } else {
+      "http"
+    }
+  }
+
+  /// Returns the request's host (`host[:port]`).
+  ///
+  /// `X-Forwarded-Host` is honored only when the immediate peer is a trusted
+  /// proxy; the first (leftmost) comma-separated value wins. Otherwise this
+  /// is the `Host` header, then the request URI's authority.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Router, test::TestServer};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.get("/host", |req: Request| async move {
+  ///   req.host().unwrap_or("unknown").to_string()
+  /// });
+  /// # let server = TestServer::spawn(app).await;
+  /// # let host = server.get("/host").await.text();
+  /// # assert!(host.starts_with("127.0.0.1:"), "got: {host}");
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  pub fn host(&self) -> Option<&str> {
+    if self.via_trusted_proxy()
+      && let Some(host) = first_header_token(self, "x-forwarded-host")
+    {
+      return Some(host);
+    }
+    first_header_token(self, hyper::header::HOST.as_str())
+      .or_else(|| self.uri().authority().map(|authority| authority.as_str()))
+  }
+
+  /// Returns the token from an `Authorization: Bearer <token>` header.
+  ///
+  /// The scheme is matched case-insensitively and the token is trimmed;
+  /// `None` when the header is absent, uses another scheme, or the token is
+  /// empty. Parsing only — validating the token is the handler's job.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Router, test::TestServer};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.get("/me", |req: Request| async move {
+  ///   match req.bearer_token() {
+  ///     Some("secret") => "welcome".to_string(),
+  ///     _ => "denied".to_string(),
+  ///   }
+  /// });
+  /// # let server = TestServer::spawn(app).await;
+  /// # assert_eq!(server.get("/me").await.text(), "denied");
+  /// # let res = server
+  /// #   .request_with("GET", "/me", &[("authorization", "Bearer secret")], None)
+  /// #   .await;
+  /// # assert_eq!(res.text(), "welcome");
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  pub fn bearer_token(&self) -> Option<&str> {
+    let (scheme, token) = authorization_parts(self)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+      return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+  }
+
+  /// Returns the `(username, password)` pair from an
+  /// `Authorization: Basic <base64>` header.
+  ///
+  /// The scheme is matched case-insensitively; the credentials are decoded as
+  /// standard base64 (padded or unpadded) UTF-8 and split at the first `:`,
+  /// so an empty password is allowed (`user:` yields `("user", "")`). Returns
+  /// `None` when the header is absent, uses another scheme, fails to decode,
+  /// or has no `:`. Parsing only — policy stays in middleware.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Router, test::TestServer};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.get("/whoami", |req: Request| async move {
+  ///   let (user, _password) = req.basic_auth().unwrap_or_default();
+  ///   format!("user={user}")
+  /// });
+  /// # let server = TestServer::spawn(app).await;
+  /// # // base64("alice:secret")
+  /// # let res = server
+  /// #   .request_with(
+  /// #     "GET",
+  /// #     "/whoami",
+  /// #     &[("authorization", "Basic YWxpY2U6c2VjcmV0")],
+  /// #     None,
+  /// #   )
+  /// #   .await;
+  /// # assert_eq!(res.text(), "user=alice");
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  pub fn basic_auth(&self) -> Option<(String, String)> {
+    let (scheme, credentials) = authorization_parts(self)?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+      return None;
+    }
+    let decoded = decode_base64(credentials.trim())?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (user, password) = decoded.split_once(':')?;
+    Some((user.to_string(), password.to_string()))
+  }
+
   /// Returns the server's drain token, when the request is being served by a
   /// [`Server`](crate::Server).
   ///
@@ -601,14 +810,22 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Router};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// # async fn wait_for_event() -> &'static str {
+  /// #   "event"
+  /// # }
   /// app.get("/api/events", |req: Request| async move {
   ///   let shutdown = req.shutdown().expect("served by Server");
   ///   tokio::select! {
-  ///     _ = shutdown.cancelled() => Ok(desirable::Response::body("")?),
-  ///     _ = wait_for_event() => Ok(desirable::Response::body("event")?),
+  ///     _ = shutdown.cancelled() => Ok::<_, desirable::Error>(desirable::Response::body("")?),
+  ///     _ = wait_for_event() => Ok::<_, desirable::Error>(desirable::Response::body("event")?),
   ///   }
   /// });
+  /// # }
   /// ```
   pub fn shutdown(&self) -> Option<tokio_util::sync::CancellationToken> {
     self
@@ -635,21 +852,47 @@ impl Request {
       .is_none_or(|signal| !signal.0.is_cancelled())
   }
 
-  /// Returns the shared application state set via
+  /// Returns the shared application state of type `T`, set via
   /// [`Router::with_state`](crate::Router::with_state).
+  ///
+  /// State resolves by type: several `with_state` calls with different types
+  /// coexist on one router, and each is looked up by the `T` requested here.
+  /// Inside a [`Router::nest`](crate::Router::nest)ed router the child's
+  /// value wins for the same type while the parent's other types stay
+  /// visible.
   ///
   /// # Type Parameters
   ///
-  /// * `T` - The concrete state type (must match the type passed to
+  /// * `T` - The concrete state type (must match a type passed to
   ///   `with_state`)
   ///
   /// # Example
   ///
-  /// ```rust,ignore
-  /// let db = req.state::<DbPool>()?;
-  /// db.query(...).await;
+  /// ```rust
+  /// # use desirable::{Request, Result};
+  /// # struct DbPool;
+  /// # impl DbPool {
+  /// #   async fn query(&self, sql: &str) -> std::result::Result<&'static str, desirable::Error> {
+  /// #     let _ = sql;
+  /// #     Ok("rows")
+  /// #   }
+  /// # }
+  /// # async fn handler(req: Request) -> Result {
+  /// let db = req.state::<DbPool>().ok_or_else(|| desirable::error_msg("missing DbPool"))?;
+  /// db.query("select 1").await?;
+  /// # Ok("".into())
+  /// # }
   /// ```
   pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    let mut layer = self.inner.extensions().get::<StateLayer>();
+    while let Some(current) = layer {
+      if let Some(value) = current.states.get(&TypeId::of::<T>()) {
+        return Arc::clone(value).downcast::<T>().ok();
+      }
+      layer = current.outer.as_deref();
+    }
+    // Legacy single-slot state: a value assigned directly to
+    // `Router::state` (or inserted as a bare `Arc<dyn Any>` extension).
     let state = self
       .inner
       .extensions()
@@ -670,9 +913,14 @@ impl Request {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Request, Result};
+  /// # async fn handler(req: Request) -> Result {
   /// req.session().lock().unwrap().insert("user_id", 42)?;
   /// let uid: Option<i32> = req.session().lock().unwrap().get("user_id")?;
+  /// # let _ = uid;
+  /// # Ok("".into())
+  /// # }
   /// ```
   pub fn session(&self) -> crate::middleware::session::SessionHandle {
     use crate::middleware::session::SessionHandle;
@@ -685,6 +933,37 @@ impl Request {
       SessionHandle::new(Session::new(SessionData::new()))
     }
   }
+}
+
+/// Splits an `Authorization` header value into its scheme and the rest.
+fn authorization_parts(req: &Request) -> Option<(&str, &str)> {
+  let value = req
+    .header(hyper::header::AUTHORIZATION.as_str())?
+    .to_str()
+    .ok()?;
+  value.split_once(' ')
+}
+
+/// The first comma-separated token of a request header, trimmed; `None` when
+/// the header is absent, not visible ASCII, or the token is empty.
+fn first_header_token<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
+  req
+    .header(name)?
+    .to_str()
+    .ok()?
+    .split(',')
+    .next()
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+}
+
+/// Decodes standard base64 credentials, accepting padded or unpadded input.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+  use base64::Engine as _;
+  base64::engine::general_purpose::STANDARD
+    .decode(input)
+    .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(input))
+    .ok()
 }
 
 impl From<HyperRequest> for Request {

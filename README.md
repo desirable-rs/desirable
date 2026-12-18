@@ -102,6 +102,44 @@ app.head("/health", handler);          // explicit HEAD; HEAD /users → GET's h
 # }
 ```
 
+**Composition** — `Router::nest(prefix, router)` mounts a sub-application
+whole: its routes live under the prefix, its request path is stripped to be
+mount-relative, and its own 404/405 handlers, middleware, error renderer, and
+state apply inside it — two SPAs can each own an `index.html` while the
+parent's fallback handles everything else. Mount prefixes may contain
+`:param` segments (`nest("/tenants/:id", app)` captures `id` for the child's
+handlers and fallbacks; the longest, most literal prefix wins).
+`Router::merge` flattens another router's routes (carrying its state types
+and nested mounts); `Router::any` registers one handler for all nine standard
+HTTP methods:
+
+```rust
+# use desirable::{Request, Router, test::TestClient};
+# #[tokio::main]
+# async fn main() {
+let mut admin = Router::new();
+admin.get("/users", |_| async { "admin users" });
+admin.fallback(|_| async { "admin: not found" });
+
+let mut tenants = Router::new();
+tenants.get("/", |req: Request| async move {
+    format!("tenant {}", req.param::<String>("id").unwrap())
+});
+
+let mut app = Router::new();
+app.get("/", |_| async { "home" });
+app.nest("/admin", admin);
+app.nest("/tenants/:id", tenants);
+app.any("/webhook", |req: Request| async move { req.method().to_string() });
+
+let client = TestClient::new(app);
+assert_eq!(client.get("/admin/users").await.text(), "admin users");
+assert_eq!(client.get("/admin/nope").await.text(), "admin: not found");
+assert_eq!(client.get("/tenants/acme").await.text(), "tenant acme");
+assert_eq!(client.post("/webhook", "x").await.text(), "POST");
+# }
+```
+
 **Built-in middleware** — one line each (gzip compression behind the
 optional `compression` feature; everything else dependency-free):
 
@@ -136,7 +174,11 @@ touches `206` or `text/event-stream`, and weakens a strong `ETag` on encoded
 responses. Keep streamed responses byte-exact with
 `Compression::builder().streaming(false).build()`.
 
-**Typed state** — share DB pools and config without generics:
+**Typed state** — share DB pools and config without generics. States resolve
+by type: `with_state` calls with different types coexist, same-type calls
+replace, `merge` carries the target's types (the parent wins on a conflict),
+and a `nest`ed app sees the parent's types with its own value winning for the
+same type:
 
 ```rust
 # use desirable::{Request, Router};
@@ -146,16 +188,22 @@ responses. Keep streamed responses byte-exact with
 #         Self
 #     }
 # }
+# struct Config {
+#     name: &'static str,
+# }
 # #[tokio::main]
 # async fn main() {
-let mut app = Router::new().with_state(DbPool::new());
+let mut app = Router::new()
+    .with_state(DbPool::new())
+    .with_state(Config { name: "demo" });
 # #[allow(dead_code)]
 # async fn handler(req: Request) -> desirable::Result {
 // in handlers (`state::<T>()` returns `Option<Arc<T>>`):
 let db = req
     .state::<DbPool>()
     .ok_or_else(|| desirable::error_msg("missing DbPool state"))?;
-# let _ = db;
+let name = req.state::<Config>().map(|config| config.name).unwrap_or("?");
+# let _ = (db, name);
 # Ok("ok".into())
 # }
 # app.get("/", handler);
@@ -337,7 +385,32 @@ desirable::Server::try_bind("0.0.0.0:3000")?
 let ip = req.client_ip();
 ```
 
-**Sensible errors** — client mistakes map to `400`, oversized bodies to `413`; `5xx` bodies never leak internals (they're logged instead). Render errors your way globally with `set_error_handler(|err| ...)`, or per router with `Router::new().error_handler(|err| ...)` (isolated across routers and tests). A panicking handler or middleware is caught at the service boundary: it logs one structured `error!` event, renders through the same error handler (as `Error::Message` with a `panic: ...` prefix), and the keep-alive connection stays usable for the next request. Handlers may also return `anyhow::Result` directly — the error takes the same pipeline and its text never reaches the client.
+`req.scheme()` and `req.host()` honor `X-Forwarded-Proto` / `X-Forwarded-Host`
+(leftmost value) only when the immediate peer is a trusted proxy; otherwise
+they fall back to the absolute-form URI scheme / the `Host` header / the URI
+authority. `req.bearer_token()` and `req.basic_auth()` parse the
+`Authorization` header (parsing only — policy stays in your middleware).
+
+**Sensible errors** — client mistakes map to `400`, oversized bodies to `413`; `5xx` bodies never leak internals (they're logged instead). Render errors your way globally with `set_error_handler(|err| ...)`, or per router with `Router::new().error_handler(|err| ...)` (isolated across routers and tests). A panicking handler or middleware is caught at the service boundary: it logs one structured `error!` event, renders through the same error handler (as `Error::Message` with a `panic: ...` prefix), and the keep-alive connection stays usable for the next request. Handlers may also return `anyhow::Result` directly — the error takes the same pipeline and its text never reaches the client. Raise a domain error with the status it deserves through `?` with `Error::with_status` (no new error type):
+
+```rust
+# use desirable::http::StatusCode;
+# use desirable::{Error, Router, test::TestServer};
+# #[tokio::main]
+# async fn main() {
+let mut app = Router::new();
+app.post("/users", |_| async {
+    Err::<&'static str, Error>(Error::with_status(StatusCode::CONFLICT, "email taken"))
+});
+// 409, body "email taken" under the default renderer; a custom error_handler
+// reads err.status() and err.to_string(). 5xx statuses keep the generic body.
+# let server = TestServer::spawn(app).await;
+# let res = server.post("/users", "{}").await;
+# assert_eq!(res.status(), StatusCode::CONFLICT);
+# assert_eq!(res.text(), "email taken");
+# server.shutdown().await.unwrap();
+# }
+```
 
 **Safe by default** — request bodies are capped at 2 MiB (`413` beyond), so one huge upload can't exhaust memory. Raise or lower it per server (`server.body_limit(16 * 1024 * 1024)`, `server.no_body_limit()`) or per route with the `BodyLimit` middleware, which overrides the server default. Optionally cap concurrent connections (`server.max_connections(10_000)` — overflow is closed fail-fast). Every request is also wrapped in a `tracing` span carrying `http.method`/`http.path`/`http.request_id`, so handler logs are auto-correlated.
 
@@ -491,8 +564,32 @@ async fn protected_route() {
 # }
 ```
 
-Router registration and middleware methods return `&mut Self`, so a mutable
-router chains naturally (`app.with(Auth).get("/", home).fallback(not_found)`).
+Two more dependency-free test tools: `TestClient::new(router)` is an
+in-memory client — no socket, no port, no `await` to set up — that speaks
+HTTP/1.1 over an in-process pipe into the same dispatch path `TestServer`
+uses. It presents the loopback peer `127.0.0.1` and takes `body_limit(n)`,
+`no_body_limit()`, and `trusted_proxies([...])` like the server. Both clients
+grow an opt-in cookie jar (`server.cookie_jar()` stores `Set-Cookie` headers
+and replays them unless a request carries its own `Cookie` header; `Max-Age`
+and `Expires` are honored, and an empty value, non-positive `Max-Age`, or
+past `Expires` deletes; `cookie(name)` and `clear_cookies()` inspect it) and
+`request_stream(method, path, headers, Body)` for chunked uploads:
+
+```rust
+# use desirable::{Router, test::TestClient};
+# #[tokio::main]
+# async fn main() {
+let mut app = Router::new();
+app.get("/hello", |_| async { "hi" });
+let client = TestClient::new(app);          // no socket, no port
+assert_eq!(client.get("/hello").await.text(), "hi");
+# }
+```
+
+Router registration and middleware methods — `at`, the verb helpers, `any`,
+`websocket`, `with`, `route_layer`, `fallback`, `method_not_allowed`, `merge`,
+and `nest` — return `&mut Self`, so a mutable router chains naturally
+(`app.with(Auth).get("/", home).merge(sub).nest("/app-a", spa).fallback(not_found)`).
 Configuration builders (`prefix`, `with_state`, `error_handler`) consume and
 return `Self`.
 
@@ -508,10 +605,10 @@ desirable = "3"
 
 ## Documentation
 
-- [docs.rs/desirable](https://docs.rs/desirable) — full API reference
+- [docs.rs/desirable](https://docs.rs/desirable) — full API reference (every Rust example compiles as a doctest)
 - [CHANGELOG](CHANGELOG.md) — release notes for every version
 - [ROADMAP](ROADMAP.md) — what shipped, what comes next, what is deliberately deferred, and why
-- [examples/](examples/) — one focused runnable demo per feature: SSE, sessions, static files, middleware tour, WebSocket, TLS
+- [examples/](examples/) — one focused runnable demo per feature: SSE, sessions, static files, middleware tour, composition/nesting, WebSocket, TLS, uploads
 
 ## Performance
 

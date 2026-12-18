@@ -498,7 +498,7 @@ impl SessionManager {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
   /// use desirable::{SessionManager, SessionConfig};
   /// use hyper::header::HeaderMap;
   ///

@@ -21,7 +21,8 @@ pub struct BodyLimitValue(pub usize);
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Router;
 /// use desirable::BodyLimit;
 ///
 /// let mut router = Router::new();

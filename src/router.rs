@@ -1,5 +1,5 @@
 use crate::{DynEndpoint, Endpoint, IntoResponse, Middleware, Next, Request, Response, Result};
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -86,13 +86,23 @@ pub struct Router {
   /// Canonical route registry used by [`Router::merge`] to re-register a
   /// child router's endpoints wrapped in its middleware scope.
   entries: Vec<RouteEntry>,
+  /// Sub-applications mounted with [`Router::nest`]. Consulted after this
+  /// router's own routes fail to match the request method; the longest
+  /// matching literal prefix wins.
+  nested: Vec<Mount>,
   /// Handler for unmatched routes
   pub not_found_handler: Box<DynEndpoint>,
   /// Handler for paths that exist under other methods
   pub method_not_allowed_handler: Box<DynEndpoint>,
   /// Shared application state, injected into every request's extensions.
   /// Set via [`Router::with_state`], read via [`Request::state`](crate::Request::state).
+  /// Holds the most recent `with_state` value; a value assigned to it
+  /// directly keeps working through the legacy single-slot lookup.
   pub state: Option<Arc<dyn Any + Send + Sync>>,
+  /// Typed state entries from every [`Router::with_state`] call, keyed by
+  /// type. Different types coexist; [`Request::state`](crate::Request::state)
+  /// resolves them by type.
+  states: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
   /// Optional router-local error renderer. Overrides the process-wide
   /// [`set_error_handler`](crate::set_error_handler) for this router.
   error_handler: Option<Arc<dyn Fn(crate::Error) -> Response + Send + Sync>>,
@@ -103,6 +113,172 @@ struct RouteEntry {
   method: hyper::Method,
   path: String,
   endpoint: Arc<DynEndpoint>,
+}
+
+/// One segment of a mount prefix: a literal segment or a `:name` parameter.
+#[derive(Clone)]
+enum MountSegment {
+  Literal(String),
+  Param(String),
+}
+
+/// A compiled mount prefix: literal and `:param` segments matched against the
+/// leading segments of the request path. `*wildcard` has no special meaning in
+/// a mount prefix — such a segment matches literally.
+#[derive(Clone)]
+struct MountPattern {
+  segments: Vec<MountSegment>,
+  literal_count: usize,
+}
+
+impl MountPattern {
+  /// Compiles a normalized prefix (`""`, or a leading-slash path without a
+  /// trailing slash).
+  fn parse(prefix: &str) -> Self {
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+      return Self {
+        segments: Vec::new(),
+        literal_count: 0,
+      };
+    }
+    let mut literal_count = 0;
+    let segments = prefix
+      .split('/')
+      .map(|segment| {
+        if let Some(name) = segment.strip_prefix(':').filter(|name| !name.is_empty()) {
+          MountSegment::Param(name.to_string())
+        } else {
+          literal_count += 1;
+          MountSegment::Literal(segment.to_string())
+        }
+      })
+      .collect();
+    Self {
+      segments,
+      literal_count,
+    }
+  }
+
+  /// Matches the pattern against the leading segments of `path`.
+  ///
+  /// Returns the remaining path (always starting with `/`, or exactly `/`
+  /// when the pattern consumes the whole path) and the parameters captured by
+  /// `:param` segments. A `:param` segment never matches an empty segment.
+  fn match_path<'a>(&self, path: &'a str) -> Option<(&'a str, route_recognizer::Params)> {
+    let mut params = route_recognizer::Params::new();
+    if self.segments.is_empty() {
+      // Root mount: the child receives the whole path (never empty).
+      return Some((if path.is_empty() { "/" } else { path }, params));
+    }
+    let segments = path_segments(path);
+    if segments.len() < self.segments.len() {
+      return None;
+    }
+    for (segment, &(_, value)) in self.segments.iter().zip(&segments) {
+      match segment {
+        MountSegment::Literal(literal) => {
+          if literal != value {
+            return None;
+          }
+        }
+        MountSegment::Param(name) => {
+          if value.is_empty() {
+            return None;
+          }
+          params.insert(name.clone(), value.to_string());
+        }
+      }
+    }
+    let (last_offset, last_value) = segments[self.segments.len() - 1];
+    let consumed = last_offset + last_value.len();
+    let remainder = &path[consumed..];
+    Some((if remainder.is_empty() { "/" } else { remainder }, params))
+  }
+}
+
+/// Splits a path into `(offset, segment)` pairs. The path starts with `/`; a
+/// trailing slash yields a final empty segment.
+fn path_segments(path: &str) -> Vec<(usize, &str)> {
+  let body = path.strip_prefix('/').unwrap_or(path);
+  let base = path.len() - body.len();
+  let mut segments = Vec::new();
+  let mut offset = base;
+  for segment in body.split('/') {
+    segments.push((offset, segment));
+    offset += segment.len() + 1;
+  }
+  segments
+}
+
+/// One mounted sub-application: a compiled prefix pattern plus the endpoint
+/// that dispatches into the nested router.
+struct Mount {
+  pattern: MountPattern,
+  endpoint: Arc<DynEndpoint>,
+}
+
+/// Endpoint behind [`Router::nest`]: strips the mount prefix from the request
+/// path, dispatches through the child router, and renders the child's errors
+/// and panics at the child boundary (through the child's error renderer).
+struct NestedEndpoint {
+  pattern: MountPattern,
+  router: Arc<Router>,
+}
+
+#[async_trait::async_trait]
+impl Endpoint for NestedEndpoint {
+  async fn call(&self, mut req: Request) -> Result {
+    strip_mount_prefix(&mut req, &self.pattern)?;
+    let remote_addr = req.remote_addr.clone();
+    let outcome = crate::server::catch_panic(self.router.dispatch(req, remote_addr)).await;
+    match outcome {
+      Ok(Ok(response)) => Ok(response),
+      Ok(Err(err)) => Ok(self.router.render_error(err)),
+      Err(payload) => {
+        let msg = crate::server::panic_message(payload.as_ref());
+        tracing::error!(panic = %msg, "request handler panicked");
+        Ok(self.router.render_panic(crate::error::panic_error(msg)))
+      }
+    }
+  }
+}
+
+/// Removes the mount prefix from the request URI's path, preserving the query.
+/// An empty remainder becomes `/`.
+fn strip_mount_prefix(req: &mut Request, pattern: &MountPattern) -> Result<()> {
+  use hyper::http::uri::{PathAndQuery, Uri};
+
+  let uri = req.inner.uri();
+  let path = uri.path();
+  // The dispatcher selected this mount by matching the same pattern on the
+  // same path, so it matches here too; a miss leaves the URI untouched.
+  let Some((rest, _)) = pattern.match_path(path) else {
+    return Ok(());
+  };
+  let rest = rest.to_string();
+  let pq = match uri.query() {
+    Some(query) => format!("{rest}?{query}"),
+    None => rest,
+  };
+  let path_and_query: PathAndQuery = pq
+    .parse()
+    .map_err(|e| crate::Error::Any(anyhow::anyhow!("invalid nested request path: {e}")))?;
+  let mut parts = uri.clone().into_parts();
+  parts.path_and_query = Some(path_and_query);
+  *req.inner.uri_mut() = Uri::from_parts(parts)
+    .map_err(|e| crate::Error::Any(anyhow::anyhow!("invalid nested request URI: {e}")))?;
+  Ok(())
+}
+
+/// Normalizes a path prefix: trims trailing slashes, adds a leading slash
+/// when missing, and maps `""` and `"/"` to `None`.
+fn normalize_prefix(prefix: &str) -> Option<String> {
+  let mut prefix = prefix.trim_end_matches('/').to_string();
+  if !prefix.is_empty() && !prefix.starts_with('/') {
+    prefix.insert(0, '/');
+  }
+  (!prefix.is_empty()).then_some(prefix)
 }
 
 /// Extension carrying the HTTP methods that can serve the matched path.
@@ -190,18 +366,28 @@ impl Router {
       routes: HashMap::new(),
       static_routes: HashMap::new(),
       entries: Vec::new(),
+      nested: Vec::new(),
       not_found_handler: Box::new(default_handler),
       method_not_allowed_handler: Box::new(default_method_not_allowed_handler),
       state: None,
+      states: Arc::new(HashMap::new()),
       error_handler: None,
     }
   }
 
-  /// Sets the shared application state, available to all handlers via
+  /// Sets shared application state, available to all handlers via
   /// [`Request::state`](crate::Request::state).
   ///
-  /// Call this before merging the router into another: the child's state is
-  /// discarded on merge and the parent's state is what gets injected.
+  /// State resolves by type: calling `with_state` again with a different type
+  /// adds to the router instead of replacing the first value, and each handler
+  /// picks the type it needs with `req.state::<T>()`. Calling it again with
+  /// the same type replaces that type's value.
+  ///
+  /// Through [`Router::merge`], the target's state types are added for any
+  /// type this router does not already define (this router's value wins on a
+  /// conflict). Inside a [`Router::nest`]ed router, the child's types are
+  /// visible alongside the parent's, and the child's value wins for the same
+  /// type.
   ///
   /// # Example
   ///
@@ -232,7 +418,9 @@ impl Router {
   /// ```
   #[must_use]
   pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
-    self.state = Some(Arc::new(state));
+    let state: Arc<dyn Any + Send + Sync> = Arc::new(state);
+    Arc::make_mut(&mut self.states).insert(TypeId::of::<T>(), Arc::clone(&state));
+    self.state = Some(state);
     self
   }
 
@@ -339,15 +527,7 @@ impl Router {
   /// ```
   #[must_use]
   pub fn prefix(mut self, prefix: &str) -> Self {
-    let mut prefix = prefix.trim_end_matches('/').to_string();
-    if !prefix.is_empty() && !prefix.starts_with('/') {
-      prefix.insert(0, '/');
-    }
-    self.prefix = if prefix.is_empty() {
-      None
-    } else {
-      Some(prefix)
-    };
+    self.prefix = normalize_prefix(prefix);
     self
   }
 
@@ -373,10 +553,7 @@ impl Router {
   /// # }
   /// ```
   pub fn at(&mut self, method: hyper::Method, route: &str, dest: impl Endpoint) -> &mut Self {
-    let path = match &self.prefix {
-      Some(prefix) => format!("{}{}", prefix, route),
-      None => route.to_string(),
-    };
+    let path = self.route_path(route);
     let endpoint: Arc<DynEndpoint> = Arc::from(Box::new(dest) as Box<DynEndpoint>);
     let endpoint = self.wrap_route_layer(endpoint);
     self.add_entry(RouteEntry {
@@ -384,6 +561,65 @@ impl Router {
       path,
       endpoint,
     });
+    self
+  }
+
+  /// The full path for `route`, with this router's `prefix` applied.
+  fn route_path(&self, route: &str) -> String {
+    match &self.prefix {
+      Some(prefix) => format!("{}{}", prefix, route),
+      None => route.to_string(),
+    }
+  }
+
+  /// Registers one handler for every standard HTTP method.
+  ///
+  /// The handler is registered for `GET`, `POST`, `PUT`, `PATCH`, `DELETE`,
+  /// `HEAD`, `OPTIONS`, `TRACE`, and `CONNECT`, so a request to the route
+  /// never produces a `405`. The path is matched exactly as with
+  /// [`Router::at`] (including `self.prefix` and `:param`/`*wildcard`
+  /// segments). Custom extension methods are not covered — register those
+  /// with [`Router::at`].
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # use desirable::{Request, Router, test::TestServer};
+  /// # let mut router = Router::new();
+  /// router.any("/webhook", |req: Request| async move {
+  ///   format!("{}", req.method())
+  /// });
+  /// # let server = TestServer::spawn(router).await;
+  /// # assert_eq!(server.get("/webhook").await.text(), "GET");
+  /// # assert_eq!(server.post("/webhook", "x").await.text(), "POST");
+  /// # let res = server.request_with("DELETE", "/webhook", &[], None).await;
+  /// # assert_eq!(res.text(), "DELETE");
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  pub fn any(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    let path = self.route_path(route);
+    let endpoint: Arc<DynEndpoint> = Arc::from(Box::new(dest) as Box<DynEndpoint>);
+    let endpoint = self.wrap_route_layer(endpoint);
+    for method in [
+      hyper::Method::GET,
+      hyper::Method::POST,
+      hyper::Method::PUT,
+      hyper::Method::PATCH,
+      hyper::Method::DELETE,
+      hyper::Method::HEAD,
+      hyper::Method::OPTIONS,
+      hyper::Method::TRACE,
+      hyper::Method::CONNECT,
+    ] {
+      self.add_entry(RouteEntry {
+        method,
+        path: path.clone(),
+        endpoint: Arc::clone(&endpoint),
+      });
+    }
     self
   }
 
@@ -549,7 +785,7 @@ impl Router {
   }
 
   /// Registers a WebSocket route (feature `websocket`) with the default
-  /// [`WebSocketLimits`].
+  /// [`WebSocketLimits`](crate::websocket::WebSocketLimits).
   ///
   /// The handshake is validated automatically: non-WebSocket requests to
   /// this path receive `400 Bad Request`. Once upgraded, the callback
@@ -582,7 +818,7 @@ impl Router {
   }
 
   /// Registers a WebSocket route (feature `websocket`) with explicit
-  /// [`WebSocketLimits`] — the message, frame, and write-buffer caps for the
+  /// [`WebSocketLimits`](crate::websocket::WebSocketLimits) — the message, frame, and write-buffer caps for the
   /// established connection.
   #[cfg(feature = "websocket")]
   pub fn websocket_with<F, Fut>(
@@ -606,6 +842,81 @@ impl Router {
         }
       }
     });
+    self
+  }
+
+  /// Mounts another router as a self-contained sub-application at `prefix`.
+  ///
+  /// Unlike [`Router::merge`], which flattens the target's routes into this
+  /// router and discards its fallbacks, `nest` keeps the child whole:
+  ///
+  /// - The child's routes are served under `prefix`: `/app-a/users` reaches
+  ///   the child's `/users` route. The child's middleware, 404/405 fallbacks,
+  ///   error renderer, and state all apply inside the prefix. The mount
+  ///   prefix is stripped from the request path before the child sees it, so
+  ///   `req.path()` inside the child is relative to the mount point and the
+  ///   query string is preserved. The child's own [`Router::prefix`] still
+  ///   applies on top: a child with `.prefix("/api")` mounted at `/app-a`
+  ///   serves `/app-a/api/...`.
+  /// - This router's own routes win when they match the request method.
+  ///   Otherwise a request whose path is under a mount prefix belongs to the
+  ///   nested app — including its 404 fallback. Paths outside every mount
+  ///   prefix use this router's fallbacks as before. Prefixes match whole
+  ///   path segments (`/application` is not under `/app`).
+  /// - Among several matching mounts, the longest prefix (most segments)
+  ///   wins; at equal length literal segments beat `:param` segments; ties
+  ///   keep the first registered.
+  /// - This router's router-wide middleware wraps nested requests too (it
+  ///   runs before the mount and sees the original path); the child's
+  ///   middleware runs inside. A mount registered after
+  ///   [`Router::route_layer`] is wrapped by it, like a route.
+  /// - Errors and panics raised inside the child are rendered by the
+  ///   child's error renderer at the child boundary. This router's state
+  ///   types stay visible inside the child; the child's value wins for the
+  ///   same type.
+  ///
+  /// **Mount parameters.** A prefix may contain `:param` segments:
+  /// `nest("/tenants/:id", tenants)` serves `/tenants/42/users` from the
+  /// child's `/users` route with `req.param("id") == "42"`. Mount parameters
+  /// are visible to the child's handlers, middleware, and 404/405 fallbacks;
+  /// a child route parameter of the same name wins. `:param` matches a
+  /// non-empty segment only, and `*wildcard` has no special meaning in a
+  /// mount prefix (such a segment matches literally).
+  ///
+  /// Mount prefixes are absolute from the server root — this router's own
+  /// `prefix` does not shift them. An empty prefix (or `/`) mounts at the
+  /// root.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # use desirable::{Router, test::TestServer};
+  /// let mut admin = Router::new();
+  /// admin.get("/users", |_| async { "admin users" });
+  /// admin.fallback(|_| async { "admin: not found" });
+  ///
+  /// let mut app = Router::new();
+  /// app.get("/", |_| async { "home" });
+  /// app.nest("/admin", admin);
+  ///
+  /// # let server = TestServer::spawn(app).await;
+  /// # assert_eq!(server.get("/").await.text(), "home");
+  /// # assert_eq!(server.get("/admin/users").await.text(), "admin users");
+  /// # assert_eq!(server.get("/admin/nope").await.text(), "admin: not found");
+  /// # assert_eq!(server.get("/other").await.status(), 404u16);
+  /// # server.shutdown().await.unwrap();
+  /// # }
+  /// ```
+  pub fn nest(&mut self, prefix: &str, router: Router) -> &mut Self {
+    let pattern = MountPattern::parse(&normalize_prefix(prefix).unwrap_or_default());
+    let endpoint: Arc<DynEndpoint> = Arc::new(NestedEndpoint {
+      pattern: pattern.clone(),
+      router: Arc::new(router),
+    });
+    let endpoint = self.wrap_route_layer(endpoint);
+    self.nested.push(Mount { pattern, endpoint });
     self
   }
 
@@ -781,12 +1092,32 @@ impl Router {
   /// ```
   ///
   /// The target's not-found and method-not-allowed handlers are discarded;
-  /// this router's fallbacks remain in charge.
+  /// this router's fallbacks remain in charge. The target's state types are
+  /// added for any type this router does not already define (this router's
+  /// value wins on a conflict). The target's nested mounts
+  /// ([`Router::nest`]) are carried over too, still wrapped in the target's
+  /// middleware scope; identical mount prefixes keep this router's mount
+  /// first. To keep a sub-application's fallbacks and error renderer intact
+  /// under its own prefix, use [`Router::nest`] instead.
+  ///
+  /// Returns `&mut self`, so the call chains with the other registration
+  /// methods.
   ///
   /// # Arguments
   ///
   /// * `target` - The router whose routes to merge
-  pub fn merge(&mut self, target: Router) {
+  pub fn merge(&mut self, target: Router) -> &mut Self {
+    // The target's state types fill in what this router does not define;
+    // this router's value wins on a type conflict.
+    if !target.states.is_empty() {
+      let states = Arc::make_mut(&mut self.states);
+      for (type_id, value) in target.states.iter() {
+        states.entry(*type_id).or_insert_with(|| Arc::clone(value));
+      }
+    }
+    if self.state.is_none() {
+      self.state = target.state;
+    }
     // The child's routes stay inside the child's middleware scope; the
     // parent's own router-wide middleware is applied at dispatch time to
     // everything, including these merged routes.
@@ -809,6 +1140,26 @@ impl Router {
         endpoint,
       });
     }
+    // The target's nested mounts keep their subtree, still wrapped in the
+    // target's middleware scope; this router's own middleware wraps them at
+    // dispatch time, and its `route_layer` (if active) applies as for routes
+    // registered after it.
+    for mount in target.nested {
+      let endpoint = if target_middlewares.is_empty() {
+        mount.endpoint
+      } else {
+        Arc::new(ScopedEndpoint {
+          endpoint: mount.endpoint,
+          middlewares: Arc::clone(&target_middlewares),
+        }) as Arc<DynEndpoint>
+      };
+      let endpoint = self.wrap_route_layer(endpoint);
+      self.nested.push(Mount {
+        pattern: mount.pattern,
+        endpoint,
+      });
+    }
+    self
   }
 
   /// Dispatches a request to the appropriate handler.
@@ -824,7 +1175,9 @@ impl Router {
   ///
   /// The response from the matched handler or an error
   pub async fn dispatch(&self, mut req: Request, remote_addr: Option<Arc<SocketAddr>>) -> Result {
-    let mut params = route_recognizer::Params::new();
+    // Parameters already on the request (an outer mount's `:param` captures)
+    // stay; this router's route or mount parameters are added on top.
+    let mut params = std::mem::take(&mut req.params);
 
     // Explicit HEAD routes are consulted before falling back to GET.
     let is_head = *req.method() == hyper::Method::HEAD;
@@ -851,8 +1204,19 @@ impl Router {
 
     let mut used_fallback = false;
     let endpoint: &DynEndpoint = if let Some((handler, matched_params)) = matched {
-      matched_params.clone_into(&mut params);
+      for (name, value) in matched_params.iter() {
+        params.insert(name.to_string(), value.to_string());
+      }
       handler
+    } else if let Some((nested, mount_params)) = self.lookup_mount(req.uri().path()) {
+      // Own routes win for a matching method; everything else under a mount
+      // prefix belongs to the nested application. Mount `:param` captures
+      // join the request's params; a child route param of the same name
+      // overrides them later.
+      for (name, value) in mount_params.iter() {
+        params.insert(name.to_string(), value.to_string());
+      }
+      nested
     } else {
       used_fallback = true;
       // No route for this method. If the path exists under other methods,
@@ -888,6 +1252,22 @@ impl Router {
 
     req.params = params;
     req.remote_addr = remote_addr;
+    // Typed state: one layer per router, chained to any outer layer already
+    // on the request so a nested or merged handler sees the parent's state
+    // types too (inner layers win for the same type).
+    if !self.states.is_empty() {
+      let outer = req
+        .extensions()
+        .get::<crate::request::StateLayer>()
+        .cloned()
+        .map(Arc::new);
+      req.extensions_mut().insert(crate::request::StateLayer {
+        states: Arc::clone(&self.states),
+        outer,
+      });
+    }
+    // Legacy single-slot state: kept so `Router::state` assigned directly
+    // and readers of the bare `Arc<dyn Any>` extension keep working.
     if let Some(state) = &self.state {
       req.extensions_mut().insert(Arc::clone(state));
     }
@@ -905,6 +1285,28 @@ impl Router {
     // headers (including Content-Length) the GET response would have — so
     // no manual body stripping here (that would drop Content-Length).
     response
+  }
+
+  /// The nested mount whose pattern matches `path`, with the parameters its
+  /// `:param` segments captured. The longest prefix (most segments) wins; at
+  /// equal length more literal segments beat `:param` segments; ties keep the
+  /// first registered.
+  fn lookup_mount(&self, path: &str) -> Option<(&DynEndpoint, route_recognizer::Params)> {
+    let mut best: Option<(usize, usize, &DynEndpoint, route_recognizer::Params)> = None;
+    for mount in &self.nested {
+      let Some((_, params)) = mount.pattern.match_path(path) else {
+        continue;
+      };
+      let rank = (mount.pattern.segments.len(), mount.pattern.literal_count);
+      let better = match &best {
+        Some((segments, literals, _, _)) => rank > (*segments, *literals),
+        None => true,
+      };
+      if better {
+        best = Some((rank.0, rank.1, &*mount.endpoint, params));
+      }
+    }
+    best.map(|(_, _, endpoint, params)| (endpoint, params))
   }
 
   /// Looks up `method` + `path`: the O(1) static fast map first (exact path,
@@ -1187,5 +1589,104 @@ mod tests {
     let methods = router.matching_methods("/only-get");
     assert_eq!(methods, vec![hyper::Method::GET]);
     assert!(router.matching_methods("/nope").is_empty());
+  }
+
+  #[test]
+  fn test_any_registers_every_standard_method() {
+    let mut router = Router::new();
+    router.any("/hook", |_| async { "any" });
+    for method in [
+      hyper::Method::GET,
+      hyper::Method::POST,
+      hyper::Method::PUT,
+      hyper::Method::PATCH,
+      hyper::Method::DELETE,
+      hyper::Method::HEAD,
+      hyper::Method::OPTIONS,
+      hyper::Method::TRACE,
+      hyper::Method::CONNECT,
+    ] {
+      assert!(
+        router.lookup(&method, "/hook").is_some(),
+        "{method} missing"
+      );
+    }
+  }
+
+  #[test]
+  fn test_lookup_mount_respects_path_boundaries() {
+    let mut app = Router::new();
+    let mut api = Router::new();
+    api.get("/thing", |_| async { "v1" });
+    app.nest("/api", api);
+    assert!(app.lookup_mount("/api").is_some());
+    assert!(app.lookup_mount("/api/thing").is_some());
+    assert!(app.lookup_mount("/apix").is_none());
+    assert!(app.lookup_mount("/v1/api").is_none());
+  }
+
+  #[test]
+  fn test_mount_pattern_captures_params_and_remainder() {
+    let pattern = MountPattern::parse("/tenants/:id");
+    let (rest, params) = pattern.match_path("/tenants/42/users").unwrap();
+    assert_eq!(rest, "/users");
+    assert_eq!(params.find("id"), Some("42"));
+    let (rest, params) = pattern.match_path("/tenants/42").unwrap();
+    assert_eq!(rest, "/");
+    assert_eq!(params.find("id"), Some("42"));
+    let (rest, _) = pattern.match_path("/tenants/42/").unwrap();
+    assert_eq!(rest, "/");
+    assert!(pattern.match_path("/tenants").is_none());
+    assert!(pattern.match_path("/tenants/").is_none());
+    assert!(pattern.match_path("/tenants//users").is_none());
+    // A root mount keeps the whole path.
+    let (rest, params) = MountPattern::parse("").match_path("/x/y").unwrap();
+    assert_eq!(rest, "/x/y");
+    assert!(params.iter().next().is_none());
+  }
+
+  #[test]
+  fn test_lookup_mount_specificity() {
+    let ptr = |router: &Router, index: usize| -> *const DynEndpoint {
+      &*router.nested[index].endpoint as *const DynEndpoint
+    };
+
+    let mut app = Router::new();
+    let mut v1 = Router::new();
+    v1.get("/thing", |_| async { "v1" });
+    let mut v2 = Router::new();
+    v2.get("/thing", |_| async { "v2" });
+    app.nest("/api", v1); // index 0: 1 segment, 1 literal
+    app.nest("/api/:version", v2); // index 1: 2 segments, 1 literal
+
+    let (endpoint, params) = app.lookup_mount("/api/v2/thing").unwrap();
+    assert_eq!(endpoint as *const DynEndpoint, ptr(&app, 1));
+    assert_eq!(params.find("version"), Some("v2"));
+    let (endpoint, _) = app.lookup_mount("/api").unwrap();
+    assert_eq!(endpoint as *const DynEndpoint, ptr(&app, 0));
+
+    // At equal length, literal segments beat `:param` segments.
+    let mut app = Router::new();
+    let mut param = Router::new();
+    param.get("/t", |_| async { "param" });
+    let mut literal = Router::new();
+    literal.get("/t", |_| async { "literal" });
+    app.nest("/api/:version", param); // index 0
+    app.nest("/api/v1", literal); // index 1
+    let (endpoint, _) = app.lookup_mount("/api/v1/t").unwrap();
+    assert_eq!(endpoint as *const DynEndpoint, ptr(&app, 1));
+
+    // Ties keep the first registered.
+    let mut app = Router::new();
+    let mut first = Router::new();
+    first.get("/t", |_| async { "first" });
+    let mut second = Router::new();
+    second.get("/t", |_| async { "second" });
+    app.nest("/api/:a", first); // index 0
+    app.nest("/api/:b", second); // index 1
+    let (endpoint, params) = app.lookup_mount("/api/x/t").unwrap();
+    assert_eq!(endpoint as *const DynEndpoint, ptr(&app, 0));
+    assert_eq!(params.find("a"), Some("x"));
+    assert!(params.find("b").is_none());
   }
 }

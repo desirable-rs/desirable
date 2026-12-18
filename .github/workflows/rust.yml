@@ -51,7 +51,7 @@ jobs:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
     - name: Build documentation
-      run: cargo doc --no-deps
+      run: cargo doc --no-deps --all-features
       env:
         RUSTDOCFLAGS: -D warnings
 

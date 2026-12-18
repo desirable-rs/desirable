@@ -18,7 +18,8 @@ use hyper::header;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Router;
 /// use desirable::Cors;
 ///
 /// let mut router = Router::new();

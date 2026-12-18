@@ -26,11 +26,15 @@ pub(crate) static CONTENT_TYPE_OCTET: header::HeaderValue =
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # #[derive(serde::Serialize)]
+/// # struct User {
+/// #   name: &'static str,
+/// # }
 /// use desirable::{Response, Result};
 ///
 /// async fn handler() -> Result {
-///   Response::json(&User { name: "Alice" })
+///   Ok(Response::json(&User { name: "Alice" }))
 /// }
 /// ```
 pub struct Response {
@@ -65,8 +69,13 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Response;
+  /// # fn main() {
+  /// # let _ =
   /// Response::body("Hello, World!")
+  /// # ;
+  /// # }
   /// ```
   pub fn body<T>(body: T) -> Result<Self>
   where
@@ -91,8 +100,13 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Response;
+  /// # fn main() {
+  /// # let _ =
   /// Response::with_status(404, "Not Found".to_string())
+  /// # ;
+  /// # }
   /// ```
   pub fn with_status(status: u16, val: String) -> Result<Self> {
     let status = StatusCode::from_u16(status)?;
@@ -141,7 +155,8 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Response;
   /// #[derive(serde::Serialize)]
   /// struct User {
   ///   id: i32,
@@ -150,7 +165,9 @@ impl Response {
   ///
   /// // Now supports references without 'static bound:
   /// let user = User { id: 1, name: "Alice".into() };
+  /// # let _ =
   /// Response::json(&user)
+  /// # ;
   /// ```
   pub fn json<T: serde::Serialize>(payload: T) -> Self {
     let data = serde_json::to_vec(&payload).expect("JSON serialization failed");
@@ -169,8 +186,13 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Response;
+  /// # fn main() {
+  /// # let _ =
   /// Response::html("<h1>Hello</h1>")
+  /// # ;
+  /// # }
   /// ```
   pub fn html(body: impl Into<String>) -> Self {
     hyper::http::Response::builder()
@@ -193,8 +215,13 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Response;
+  /// # fn main() {
+  /// # let _ =
   /// Response::redirect(302, "/new-location")
+  /// # ;
+  /// # }
   /// ```
   pub fn redirect(status: u16, url: &str) -> Result<Self> {
     let response = hyper::http::Response::builder()
@@ -214,7 +241,9 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{header, Response};
+  /// # let mut response = Response::body("x").unwrap();
   /// response.set_header(header::CONTENT_TYPE, "application/json".parse().unwrap());
   /// ```
   pub fn set_header(&mut self, key: hyper::header::HeaderName, value: hyper::header::HeaderValue) {
@@ -244,7 +273,9 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Response;
+  /// # let mut response = Response::body("x").unwrap();
   /// let cookie = cookie::Cookie::build(("theme", "dark")).path("/").into();
   /// response.set_cookie(cookie);
   /// ```
@@ -276,9 +307,14 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{header, Response, Result};
+  /// # fn example() -> Result {
   /// let response = Response::body("hello")?
   ///     .with_header(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+  /// # let _ = response;
+  /// # Ok("".into())
+  /// # }
   /// ```
   #[must_use]
   pub fn with_header(
@@ -300,10 +336,16 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::Response;
+  /// # fn main() {
   /// let (sender, body) = desirable::Body::channel(16);
   /// // spawn producer sending "data: ...\n\n" frames
+  /// # let _ = sender;
+  /// # let _ =
   /// Response::event_stream(body)
+  /// # ;
+  /// # }
   /// ```
   #[must_use]
   pub fn event_stream(body: crate::Body) -> Self {
@@ -321,11 +363,22 @@ impl Response {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::http::StatusCode;
+  /// # use desirable::Response;
+  /// # #[derive(serde::Serialize)]
+  /// # struct Data {
+  /// #   ok: bool,
+  /// # }
+  /// # fn main() {
+  /// # let my_data = Data { ok: true };
+  /// # let _ =
   /// Response::builder()
   ///     .status(StatusCode::CREATED)
   ///     .header("X-Custom".parse().unwrap(), "value".parse().unwrap())
   ///     .json(&my_data)
+  /// # ;
+  /// # }
   /// ```
   #[must_use]
   pub fn builder() -> ResponseBuilder {

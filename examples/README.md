@@ -16,8 +16,9 @@ cargo run -p example-<name>
 | `example-tls` | `tls` | HTTPS with rustls; ALPN negotiates HTTP/2 |
 | `example-uploads` | `multipart` | Streaming multipart file uploads + raw-body streaming to disk |
 | `example-hello` | — | A full application: routing, controllers, services, state |
+| `example-composition` | — | `Router::nest`/`merge`/`any`: two nested SPAs, an API sub-router with its own state and JSON error renderer, mount `:params`, `Error::with_status` |
 
-The first four run with zero setup. `example-websocket` needs a WS client
+All examples except `example-websocket` and `example-tls` run with zero setup. `example-websocket` needs a WS client
 (e.g. `npx wscat -c ws://127.0.0.1:3000/ws`). `example-tls` embeds the repo's
 *test* certificates — swap in your own PEM files for anything real.
 

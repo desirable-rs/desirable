@@ -9,7 +9,8 @@ use crate::{Middleware, Next, Request, Result};
 ///
 /// Nothing is enabled by default — opt in per header:
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::Router;
 /// use desirable::SecurityHeaders;
 ///
 /// let mut app = Router::new();
