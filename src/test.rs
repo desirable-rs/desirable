@@ -153,8 +153,9 @@ impl TestServer {
   /// A response removes a cookie by clearing it (an empty value, a
   /// non-positive `Max-Age`, or an `Expires` in the past); `Max-Age` wins
   /// over `Expires` when both are present, and stored cookies whose expiry
-  /// passes are dropped lazily. A test client is one origin: `Domain` and
-  /// `Path` are not interpreted.
+  /// passes are dropped lazily. A test client is one origin: only the name,
+  /// value, and expiry are kept — `Domain`, `Path`, `Secure`, `HttpOnly`, and
+  /// the other attributes are ignored.
   ///
   /// # Example
   ///
@@ -769,6 +770,27 @@ impl TestResponse {
   /// The first value of the named response header.
   pub fn header(&self, name: &str) -> Option<&hyper::header::HeaderValue> {
     self.headers.get(name)
+  }
+
+  /// The first value of the named response header as text, when present and
+  /// visible ASCII — the common assertion form without the `HeaderValue`
+  /// detour.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Router, test::TestClient};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.get("/ping", |_| async { "pong" });
+  /// let client = TestClient::new(app);
+  /// let res = client.get("/ping").await;
+  /// assert_eq!(res.header_str("content-type"), Some("text/plain; charset=utf-8"));
+  /// # }
+  /// ```
+  pub fn header_str(&self, name: &str) -> Option<&str> {
+    self.header(name)?.to_str().ok()
   }
 
   /// Every value of the named response header (e.g. multiple `Set-Cookie`).

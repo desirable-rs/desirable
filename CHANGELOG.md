@@ -98,15 +98,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   merged router carrying `MergedState`, and `Error::with_status` raising 404
   and 409 through `?`.
 - **Compile-checked documentation: every example.** The 62 remaining
-  `rust,ignore` rustdoc blocks under `src/` were converted to compiled
-  doctests (`rust` or `rust,no_run`), so `src/` has zero ignored examples and
-  the `tests/doc_ratchet.rs` budget is 0 (142 docs pass with default
-  features, 148 with `--all-features`; the 9 feature-gated README snippets
-  remain ignored). Several stale snippets were fixed while converting: the
-  session module example was missing `.await` on `read_session`,
-  `state()`'s `Option` was treated as a `Result`, a multipart example had a
-  borrow conflict, `Response::json` result shapes were wrong, and the
-  `Server::run` snippet lacked `mut router`.
+  `rust,ignore` rustdoc blocks under `src/` and the 9 remaining README
+  snippets were all converted to compiled doctests (`rust` or `rust,no_run`;
+  feature-gated README blocks sit inside hidden `#[cfg(feature = "…")]`
+  modules), so the repository has **zero** `rust,ignore` examples left and
+  `tests/doc_ratchet.rs` scans `src/` **and** `README.md` with a budget of 0.
+  `cargo test --doc` runs 152 doctests with default features and 158 with
+  `--all-features`, none ignored. Several stale snippets were fixed while
+  converting: the session module example was missing `.await` on
+  `read_session`, `state()`'s `Option` was treated as a `Result`, multipart
+  examples had borrow conflicts, `Response::json` result shapes were wrong,
+  and the `Server::run` snippet lacked `mut router`.
+- **`TestResponse::header_str(name)`** — the first value of a response header
+  as text (`Option<&str>`), the common assertion form without the
+  `HeaderValue` detour.
 
 ### Changed
 

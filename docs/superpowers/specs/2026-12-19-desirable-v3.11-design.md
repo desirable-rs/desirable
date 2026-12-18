@@ -555,8 +555,10 @@ Five items were added after the first implementation pass, before release:
    own state and JSON error renderer, a `:id` mount parameter, a merged
    router, and `Error::with_status` (with a `TestClient` test).
 5. **All remaining doc examples compile** — the 62 `rust,ignore` blocks under
-   `src/` converted to `rust`/`rust,no_run`; `tests/doc_ratchet.rs` budget 0;
-   the 9 feature-gated README snippets stay ignored.
+   `src/` and the 9 README snippets converted to `rust`/`rust,no_run`
+   (feature-gated README blocks behind hidden `#[cfg(feature = "..")]`
+   modules); `tests/doc_ratchet.rs` scans `src/` + `README.md` with budget 0;
+   `TestResponse::header_str` added alongside.
 
 ---
 

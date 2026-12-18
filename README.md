@@ -296,24 +296,38 @@ app.get("/events", |req: Request| async move {
 `multipart/form-data` (feature `multipart`) with fields streamed through —
 the body limit still applies, aborting oversized uploads with `413`:
 
-```rust,ignore
+```rust
+# #[cfg(feature = "multipart")]
+# mod uploads_demo {
+# use desirable::{Request, Response, Router};
+# use tokio::io::AsyncWriteExt as _;
+# #[tokio::main]
+# async fn main() -> desirable::Result<()> {
+# let mut app = Router::new();
 // features = ["multipart"]
 app.post("/upload", |mut req: Request| async move {
     let mut mp = req.multipart()?;
     while let Some(mut field) = mp.next_field().await? {
-        if let Some(filename) = field.file_name() {
+        if let Some(filename) = field.file_name().map(str::to_string) {
             let mut file = tokio::fs::File::create(filename).await?;
             while let Some(chunk) = field.chunk().await? {
                 file.write_all(&chunk).await?;
             }
         }
     }
-    Ok("uploaded".into())
+    Ok::<_, desirable::Error>(Response::builder().text("uploaded")?)
 });
-
+# async fn handler(mut req: Request) -> desirable::Result<()> {
 // raw body streaming, any content type:
 let written = req.save_body_to("/tmp/upload.bin").await?;   // bytes on disk
 let stream = req.body_stream();                             // chunk stream
+# let _ = (written, stream);
+# Ok(())
+# }
+# Ok(())
+# }
+# }
+# fn main() {}
 ```
 
 **WebSocket** (feature `websocket`) — handshake, upgrade, and connection
@@ -323,7 +337,11 @@ handler)` caps message, frame, and write-buffer sizes through
 frames); an oversized message is answered with a `1009` close frame before
 `recv` returns the error. `app.websocket(path, handler)` uses the defaults.
 
-```rust,ignore
+```rust
+# #[cfg(feature = "websocket")]
+# mod websocket_demo {
+# #[tokio::main]
+# async fn main() {
 // features = ["websocket"]
 use desirable::{Router, WebSocketConn};
 use desirable::websocket::Message;
@@ -334,16 +352,32 @@ app.websocket("/ws", |mut conn: WebSocketConn| async move {
         conn.send_text(text.to_string()).await.unwrap(); // echo
     }
 });
+# }
+# }
+# fn main() {}
 ```
 
 **TLS + HTTP/2** (feature `tls`) — rustls-based, ALPN negotiates h2/h1:
 
-```rust,ignore
+```rust,no_run
+# #[cfg(feature = "tls")]
+# mod tls_demo {
+# use std::sync::Arc;
+# use desirable::Router;
+# #[tokio::main]
+# async fn main() -> desirable::Result<()> {
+# let app = Router::new();
+# let cert_pem: Vec<u8> = Vec::new();
+# let key_pem: Vec<u8> = Vec::new();
 let config = desirable::tls::server_config_from_pem(&cert_pem, &key_pem)?;
 desirable::Server::try_bind("0.0.0.0:443")?
     .tls_config(Arc::new(config))
     .run(app)
     .await?;
+# Ok(())
+# }
+# }
+# fn main() {}
 ```
 
 **Sessions** — one line to enable; handlers mutate `req.session()` and the
@@ -352,13 +386,19 @@ desirable::Server::try_bind("0.0.0.0:443")?
 Cookies are HMAC-SHA256 signed (tamper-proof), configurable via
 `SessionConfig::new(key).secure(true).max_age_secs(86400)`:
 
-```rust,ignore
+```rust
+# use desirable::{Request, Router, SessionConfig, SessionLayer, SessionManager};
+# #[tokio::main]
+# async fn main() {
+# let mut app = Router::new();
+# let config = SessionConfig::new(b"your-32-byte-secret-key-here!!!!");
 app.with(SessionLayer::new(SessionManager::new(config)));
 
 app.post("/login", |req: Request| async move {
     req.session().lock().unwrap().insert("user_id", 42)?;
-    Ok::<_, desirable::Error>("logged in".into())
+    Ok::<_, desirable::Error>(desirable::Response::builder().text("logged in")?)
 });
+# }
 ```
 
 **Server-side sessions** — install a `SessionStore` and the cookie carries
@@ -368,21 +408,35 @@ immediately instead of surviving to `max_age`), unbounded session size, and
 (with the built-in in-memory store) invalidation on restart. Implement the
 `SessionStore` trait (load/save/remove) to plug in Redis or a database:
 
-```rust,ignore
+```rust
+# use desirable::SessionConfig;
+# fn main() {
+# let config = SessionConfig::new(b"your-32-byte-secret-key-here!!!!");
 use desirable::{MemorySessionStore, SessionManager};
 
 let manager = SessionManager::new(config).with_store(MemorySessionStore::new());
+# let _ = manager;
+# }
 ```
 
 **Trusted proxies** — behind nginx/ALB, declare which peers may set `X-Forwarded-For`; the rightmost non-trusted address becomes `req.client_ip()` (also the rate-limit key). Off by default — a direct client's spoofed header is ignored:
 
-```rust,ignore
+```rust,no_run
+# use desirable::{Request, Router};
+# #[tokio::main]
+# async fn main() -> desirable::Result<()> {
+# let app = Router::new();
 desirable::Server::try_bind("0.0.0.0:3000")?
     .trusted_proxies(["10.0.0.0/8", "172.17.0.1"])
     .run(app)
     .await?;
+# Ok(())
+# }
+# fn handler(req: Request) -> Option<std::net::IpAddr> {
 // in handlers:
 let ip = req.client_ip();
+# ip
+# }
 ```
 
 `req.scheme()` and `req.host()` honor `X-Forwarded-Proto` / `X-Forwarded-Host`
@@ -417,7 +471,11 @@ app.post("/users", |_| async {
 **Security** — CSRF protection (double-submit cookie, constant-time token
 compare), hardening headers, and session-fixation defense, all one line each:
 
-```rust,ignore
+```rust
+# use desirable::{Request, Router};
+# #[tokio::main]
+# async fn main() {
+# let mut app = Router::new();
 use desirable::{Csrf, SecurityHeaders};
 
 app.with(Csrf::new().secure(true));   // X-CSRF-Token checked on POST/PUT/PATCH/DELETE
@@ -429,10 +487,12 @@ app.with(
         .hsts(31_536_000)                          // HTTPS-only deployments
         .content_security_policy("default-src 'self'"),
 );
-
+# }
+# async fn handler(req: Request) {
 // Session fixation: rotate the ID at login — in store mode the pre-login
 // session is revoked server-side automatically.
 req.session().lock().unwrap().regenerate_id();
+# }
 ```
 
 **Graceful shutdown** — Ctrl+C **and** SIGTERM stop the accept loop, let in-flight requests finish (configurable drain timeout, default 10s), then exit. `Server::shutdown_token()` exposes the same token for orchestration; `req.shutdown()` injects it into handlers so long-poll/SSE handlers can exit immediately via `tokio::select!` instead of waiting for clients to disconnect:
@@ -485,13 +545,23 @@ metrics/custom logging.
 socket activation, multi-listener deployments with a shared shutdown), and
 slow-client protection:
 
-```rust,ignore
+```rust,no_run
+# use std::time::Duration;
+# use desirable::{Router, Server};
+# #[tokio::main]
+# async fn main() -> desirable::Result<()> {
+# let app = Router::new();
+# #[cfg(unix)]
 desirable::Server::bind_unix("/tmp/app.sock")           // UDS instead of TCP
     .http1_header_read_timeout(Duration::from_secs(10)) // slow-loris guard
     .max_connections(10_000)                            // fail-fast cap
     .run(app).await?;
-
+# let app = Router::new();
+# let server = Server::try_bind("127.0.0.1:0")?;
+# let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
 server.run_tcp_listener(app, listener).await?;          // pre-bound listener
+# Ok(())
+# }
 ```
 
 Protocol knobs on `Server`: `http1_keep_alive(false)` closes HTTP/1
@@ -507,13 +577,18 @@ for structured subscribers. The zero-dependency `Metrics` middleware adds
 counters (total, per status class, in-flight, cumulative duration) with a
 snapshot API and Prometheus text output:
 
-```rust,ignore
+```rust
+# use desirable::Router;
+# #[tokio::main]
+# async fn main() {
+# let mut app = Router::new();
 let metrics = desirable::Metrics::new();
 app.with(metrics.clone());
 app.get("/metrics", move |_| {
     let metrics = metrics.clone();
     async move { desirable::Response::builder().text(metrics.render_prometheus()) }
 });
+# }
 ```
 
 **Testing** — `desirable::test` spawns your router on an ephemeral port and
@@ -605,7 +680,7 @@ desirable = "3"
 
 ## Documentation
 
-- [docs.rs/desirable](https://docs.rs/desirable) — full API reference (every Rust example compiles as a doctest)
+- [docs.rs/desirable](https://docs.rs/desirable) — full API reference; every Rust example in these docs and this README compiles in `cargo test --doc`
 - [CHANGELOG](CHANGELOG.md) — release notes for every version
 - [ROADMAP](ROADMAP.md) — what shipped, what comes next, what is deliberately deferred, and why
 - [examples/](examples/) — one focused runnable demo per feature: SSE, sessions, static files, middleware tour, composition/nesting, WebSocket, TLS, uploads

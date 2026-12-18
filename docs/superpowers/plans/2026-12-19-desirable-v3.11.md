@@ -154,6 +154,10 @@ Tasks run in this order; each one is green before the next starts.
       loopback peer; tests.
 - [x] `examples/composition` demo (+ examples README entry) and a smoke run.
 - [x] Convert all 62 remaining `src/` `rust,ignore` blocks; ratchet budget 0.
+- [x] Convert the 9 README snippets too (feature-gated ones behind hidden
+      `#[cfg(feature = "..")]` modules); ratchet scans `src/` + `README.md`.
+- [x] `TestResponse::header_str`; `Request::params` / cookie-jar doc notes;
+      `examples/composition` shares one `build_app` between main and its test.
 
 ## Final verification
 

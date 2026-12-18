@@ -69,8 +69,8 @@ for the milestones that follow, not a wish list.
 | Metrics | Counters, panic-safe in-flight gauge, duration sum | No route labels, no histogram, no trace-context propagation |
 | CORS / CSRF / headers | Baseline set | CORS allows a single origin; CSRF is token-only with no exemptions; no `Permissions-Policy`/COOP/COEP |
 | Static hosting | Conditional GET, single range, precompressed, SPA fallback, cache rules | No `Accept-Ranges`, no `If-Match`/`If-Unmodified-Since`, directory index hard-coded to `index.html` |
-| Testing | `TestServer` over real TCP (`spawn_with`, `request_with`); `TestClient` in memory (duplex pipe, no socket; loopback peer, `body_limit`/`no_body_limit`/`trusted_proxies`); opt-in cookie jar on both (`Max-Age`/`Expires`); `request_stream` chunked uploads | No WebSocket/TLS helpers beyond raw sockets; `TestClient` speaks HTTP/1.1 only and covers no accept-loop knobs (timeouts, connection caps — `TestServer`'s domain) |
-| Docs & CI | CI: build/test/clippy/fmt, msrv (1.88), docs `-D warnings` (all features), examples check + clippy, semver-checks, advisory audit, dependabot; every `src/` rustdoc example and the README's main snippets compile as doctests; ignored-doc budget 0 | The 9 feature-gated README snippets are still `rust,ignore` (one block per optional feature); nothing else is ignored under `src/` |
+| Testing | `TestServer` over real TCP (`spawn_with`, `request_with`); `TestClient` in memory (duplex pipe, no socket; loopback peer, `body_limit`/`no_body_limit`/`trusted_proxies`); opt-in cookie jar on both (`Max-Age`/`Expires`); `request_stream` chunked uploads; `TestResponse::header_str` | No WebSocket/TLS helpers beyond raw sockets; `TestClient` speaks HTTP/1.1 only and covers no accept-loop knobs (timeouts, connection caps — `TestServer`'s domain) |
+| Docs & CI | CI: build/test/clippy/fmt, msrv (1.88), docs `-D warnings` (all features), examples check + clippy, semver-checks, advisory audit, dependabot; every rustdoc example and every README snippet compiles as a doctest (152 with default features, 158 with `--all-features`), zero `rust,ignore` left; the ratchet covers `src/` + `README.md` with budget 0 | None for coverage — the feature-gated README blocks compile under `--all-features` (CI runs it); runtime behavior is covered by the integration suites, not by doctests |
 
 ## Roadmap: 3.10 → 4.0
 
@@ -131,7 +131,8 @@ Delivered in full; the 3.11.0 CHANGELOG entry is the API reference. A follow-up 
 (`:param` segments), `TestClient` configuration knobs (`body_limit`,
 `no_body_limit`, `trusted_proxies`), cookie-jar `Expires`/`Max-Age` handling,
 `examples/composition`, and converted the last 62 `rust,ignore` doc blocks
-(ignored-doc budget 0). Three implementation notes, recorded so later
+plus the 9 README snippets (zero `rust,ignore` left; the ratchet covers
+`src/` + `README.md` with budget 0). Three implementation notes, recorded so later
 releases do not re-derive them:
 
 - **The status-error constructor is `Error::with_status(status, message)`** —

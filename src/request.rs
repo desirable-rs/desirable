@@ -118,6 +118,10 @@ impl Request {
   }
 
   /// Returns a reference to the route parameters.
+  ///
+  /// Includes `:param` captures from enclosing [`Router::nest`](crate::Router::nest)
+  /// mount prefixes; a route parameter overrides a mount parameter of the
+  /// same name.
   pub fn params(&self) -> &Params {
     &self.params
   }
