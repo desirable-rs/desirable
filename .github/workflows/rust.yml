@@ -37,7 +37,7 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - uses: dtolnay/rust-toolchain@1.88
+    - uses: dtolnay/rust-toolchain@1.120
     - name: Check on the minimum supported Rust version
       run: cargo check --all-features --all-targets
 
