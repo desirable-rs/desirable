@@ -15,11 +15,11 @@ use std::borrow::Cow;
 /// # Implementors
 ///
 /// The following types implement `IntoResponse`:
-/// - [`Response`] - Pass-through
+/// - [`crate::Response`] - Pass-through
 /// - `()` - Empty response with status 200
 /// - `&'static str` - Text response
 /// - `String` - Text response
-/// - [`Error`] - rendered via [`crate::error::render_error`] (status varies by variant: 400/413/500)
+/// - [`Error`] - propagated to the active router/server error renderer (status varies by variant: 400/413/500)
 /// - `Bytes` / `BytesMut` - Raw bytes with octet-stream content type
 /// - `(StatusCode, &str)` / `(StatusCode, String)` - Status with body
 /// - `(u16, &str)` / `(u16, String)` - Status code with body
@@ -113,7 +113,10 @@ where
 
 impl IntoResponse for Error {
   fn into_response(self) -> Result {
-    Ok(crate::error::render_error(self))
+    // Propagate to the router/server boundary so the active router's
+    // error renderer (or the process-wide default) handles it uniformly,
+    // including for handlers that return `Result` directly.
+    Err(self)
   }
 }
 

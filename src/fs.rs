@@ -29,8 +29,11 @@ fn mime_for_path(path: &Path) -> &'static str {
     "html" | "htm" => "text/html; charset=utf-8",
     "css" => "text/css; charset=utf-8",
     "js" | "mjs" => "text/javascript; charset=utf-8",
-    "json" => "application/json",
+    "json" | "map" => "application/json",
+    "webmanifest" => "application/manifest+json",
     "txt" => "text/plain; charset=utf-8",
+    "md" | "markdown" => "text/markdown; charset=utf-8",
+    "csv" => "text/csv; charset=utf-8",
     "xml" => "application/xml",
     "pdf" => "application/pdf",
     "wasm" => "application/wasm",
@@ -39,26 +42,50 @@ fn mime_for_path(path: &Path) -> &'static str {
     "gif" => "image/gif",
     "svg" => "image/svg+xml",
     "webp" => "image/webp",
+    "avif" => "image/avif",
+    "bmp" => "image/bmp",
+    "tif" | "tiff" => "image/tiff",
     "ico" => "image/x-icon",
     "woff" => "font/woff",
     "woff2" => "font/woff2",
     "ttf" => "font/ttf",
     "otf" => "font/otf",
+    "eot" => "application/vnd.ms-fontobject",
     "mp3" => "audio/mpeg",
     "mp4" => "video/mp4",
     "webm" => "video/webm",
+    "ogg" => "audio/ogg",
+    "wav" => "audio/wav",
+    "zip" => "application/zip",
+    "gz" => "application/gzip",
     _ => "application/octet-stream",
   }
 }
 
-/// Normalizes a user-supplied relative path and ensures it stays within `base`.
+/// Joins a user-supplied relative path onto `base`, rejecting traversal.
 ///
-/// Rejects paths containing `..` components that would escape the base
-/// directory (path traversal attacks). Returns `None` when the path escapes.
-fn resolve_within(base: &Path, relative: &str) -> Option<PathBuf> {
-  let relative_path = Path::new(relative);
+/// Rejects absolute paths, prefixes, and `..` components that would escape
+/// the base directory. Returns `None` when the path escapes.
+///
+/// This is lexical only: it does not resolve symlinks. When serving files,
+/// combine it with a canonical-containment check (as [`ServeDir`] does).
+///
+/// # Example
+///
+/// ```rust
+/// use std::path::Path;
+/// use desirable::fs::resolve_within;
+///
+/// assert_eq!(
+///     resolve_within(Path::new("/var/www"), "js/app.js"),
+///     Some(Path::new("/var/www/js/app.js").to_path_buf())
+/// );
+/// assert_eq!(resolve_within(Path::new("/var/www"), "../etc/passwd"), None);
+/// ```
+pub fn resolve_within(base: &Path, relative: impl AsRef<Path>) -> Option<PathBuf> {
+  let relative = relative.as_ref();
   let mut resolved = base.to_path_buf();
-  for component in relative_path.components() {
+  for component in relative.components() {
     match component {
       Component::Normal(part) => resolved.push(part),
       Component::CurDir => {}
@@ -67,6 +94,19 @@ fn resolve_within(base: &Path, relative: &str) -> Option<PathBuf> {
     }
   }
   Some(resolved)
+}
+
+/// True when `path` is a non-empty relative path with no escaping components.
+fn is_safe_relative(path: &Path) -> bool {
+  let mut has_normal = false;
+  for component in path.components() {
+    match component {
+      Component::Normal(_) => has_normal = true,
+      Component::CurDir => {}
+      Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+    }
+  }
+  has_normal
 }
 
 /// Endpoint for serving a single static file.
@@ -357,16 +397,17 @@ async fn strong_etag_for(
   Ok(tag)
 }
 
-async fn serve_file_with_cache(req: &Request, path: &Path, options: &ServeOptions) -> Result {
+/// Serves a file, returning `None` when it does not exist (or is an
+/// unservable symlink) so callers such as [`ServeDir`] can apply a fallback.
+async fn try_serve_file_with_cache(
+  req: &Request,
+  path: &Path,
+  options: &ServeOptions,
+) -> Result<Option<Response>> {
   // A missing file is a client-visible 404, not a server error.
   let (mut file, meta, index_fallback) = match open_for_serve(path).await {
     Ok(opened) => opened,
-    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(Response::static_text(
-        hyper::StatusCode::NOT_FOUND,
-        "not found",
-      ));
-    }
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
     Err(err) => return Err(err.into()),
   };
   let modified = meta.modified()?;
@@ -417,7 +458,7 @@ async fn serve_file_with_cache(req: &Request, path: &Path, options: &ServeOption
       encoding,
     )
     .body(Body::empty())?;
-    return Ok(response.into());
+    return Ok(Some(response.into()));
   }
 
   if precondition_failed {
@@ -429,7 +470,7 @@ async fn serve_file_with_cache(req: &Request, path: &Path, options: &ServeOption
       encoding,
     )
     .body(Body::empty())?;
-    return Ok(response.into());
+    return Ok(Some(response.into()));
   }
 
   // Length of the representation actually served: the fstat from
@@ -472,7 +513,7 @@ async fn serve_file_with_cache(req: &Request, path: &Path, options: &ServeOption
     )
     .header(header::CONTENT_RANGE, format!("bytes */{}", served_len))
     .body(Body::empty())?;
-    return Ok(response.into());
+    return Ok(Some(response.into()));
   }
 
   // Stream the file: memory use is one chunk, not the whole file. The exact
@@ -513,7 +554,18 @@ async fn serve_file_with_cache(req: &Request, path: &Path, options: &ServeOption
     builder = builder.header(header::CONTENT_RANGE, cr);
   }
   let response = builder.body(body)?;
-  Ok(response.into())
+  Ok(Some(response.into()))
+}
+
+/// Serves a file, rendering a plain 404 when it is missing.
+async fn serve_file_with_cache(req: &Request, path: &Path, options: &ServeOptions) -> Result {
+  match try_serve_file_with_cache(req, path, options).await? {
+    Some(response) => Ok(response),
+    None => Ok(Response::static_text(
+      hyper::StatusCode::NOT_FOUND,
+      "not found",
+    )),
+  }
 }
 
 /// Wraps a streaming body whose exact length is known up front (from
@@ -601,12 +653,17 @@ async fn open_for_serve(
 
 /// Endpoint for serving files from a directory.
 ///
-/// Extracts a `:file` parameter from the URL and serves the corresponding
-/// file from the configured directory.
+/// Mounted on a wildcard route, extracts the `:file` parameter from the URL
+/// and serves the corresponding file from the configured directory. Mounted
+/// through [`Router::fallback`](crate::Router::fallback) (where there is no
+/// route parameter), it resolves the request path itself — combine with
+/// [`ServeDir::fallback`] for SPA hosting.
 ///
 /// # Path Parameters
 ///
-/// * `file` - The relative path of the file within the directory
+/// * `file` - The relative path of the file within the directory. When the
+///   parameter is absent (root/fallback mode), the request path (without its
+///   leading `/`) is used instead.
 ///
 /// # Directory Index
 ///
@@ -614,10 +671,16 @@ async fn open_for_serve(
 /// instead. An empty `:file` parameter therefore serves the directory's
 /// `index.html`.
 ///
+/// # Fallback
+///
+/// With [`ServeDir::fallback`], missing paths serve the configured file
+/// (typically `index.html`) with HTTP 200. Traversal and symlink escapes
+/// are still rejected; they never fall through to the fallback file.
+///
 /// # Security
 ///
-/// Path traversal is blocked: requests whose `:file` parameter contains
-/// `..` components (e.g. `/assets/../../etc/passwd`) receive `403 Forbidden`.
+/// Path traversal is blocked: requests whose relative path contains `..`
+/// components (e.g. `/assets/../etc/passwd`) receive `403 Forbidden`.
 ///
 /// # Example
 ///
@@ -639,6 +702,9 @@ pub struct ServeDir {
   /// required to canonicalize into this base.
   canonical_base: std::sync::OnceLock<PathBuf>,
   options: ServeOptions,
+  /// File (relative to `dir`) served when the requested path does not exist
+  /// — the SPA index fallback.
+  fallback: Option<PathBuf>,
 }
 
 impl ServeDir {
@@ -663,6 +729,7 @@ impl ServeDir {
       dir,
       canonical_base,
       options: ServeOptions::default(),
+      fallback: None,
     }
   }
 
@@ -696,6 +763,82 @@ impl ServeDir {
     self.options.strong_etag = yes;
     self
   }
+
+  /// Serves `file` (relative to the directory) when the requested path does
+  /// not exist — the standard SPA `index.html` fallback.
+  ///
+  /// Typically combined with [`Router::fallback`](crate::Router::fallback),
+  /// which mounts a `ServeDir` on all unmatched paths:
+  ///
+  /// ```rust,ignore
+  /// let dist = PathBuf::from("dist");
+  /// let mut app = Router::new();
+  /// app.get(
+  ///   "/assets/*file",
+  ///   ServeDir::new(dist.join("assets"))
+  ///     .cache_control("public, max-age=31536000, immutable"),
+  /// );
+  /// app.fallback(ServeDir::new(dist.clone()).fallback("index.html"));
+  /// ```
+  ///
+  /// In fallback position (outside a `*file` route) the directory resolves
+  /// the request path itself: `/dashboard/settings` tries
+  /// `<dir>/dashboard/settings` and, when missing, serves the fallback file.
+  /// Traversal attempts (`..`) still receive `403 Forbidden`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `file` is empty, absolute, or contains `..` components.
+  #[must_use]
+  pub fn fallback(mut self, file: impl Into<PathBuf>) -> Self {
+    let file = file.into();
+    assert!(
+      is_safe_relative(&file),
+      "ServeDir fallback must be a relative path within the directory: {file:?}"
+    );
+    self.fallback = Some(file);
+    self
+  }
+
+  /// Alias for [`ServeDir::fallback`] emphasizing the SPA use case.
+  #[must_use]
+  pub fn spa_fallback(self, file: impl Into<PathBuf>) -> Self {
+    self.fallback(file)
+  }
+
+  /// Serves `relative` within this directory, applying traversal and symlink
+  /// containment checks. Returns `Ok(None)` when the file does not exist so
+  /// the caller can try the fallback.
+  async fn serve_relative(&self, req: &Request, relative: &Path) -> Result<Option<Response>> {
+    let resolved = match resolve_within(&self.dir, relative) {
+      Some(path) => path,
+      None => {
+        return Ok(Some(Response::static_text(
+          hyper::StatusCode::FORBIDDEN,
+          "Forbidden",
+        )));
+      }
+    };
+
+    // Symlink hardening: fully resolve the path (following any directory or
+    // file symlinks) and require it to stay inside the canonical base
+    // directory. Catches planted directory symlinks that the final-
+    // component lstat check cannot see. The base is resolved once (cached),
+    // so the steady-state cost is a single canonicalize per request.
+    if let Ok(actual) = resolved.canonicalize() {
+      let base = self
+        .canonical_base
+        .get_or_init(|| self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone()));
+      if !actual.starts_with(base) {
+        return Ok(Some(Response::static_text(
+          hyper::StatusCode::NOT_FOUND,
+          "not found",
+        )));
+      }
+    }
+
+    try_serve_file_with_cache(req, &resolved, &self.options).await
+  }
 }
 
 #[async_trait::async_trait]
@@ -714,39 +857,29 @@ impl Endpoint for ServeDir {
   ///
   /// # Errors
   ///
-  /// Returns a 403 response when the file parameter attempts to escape the
-  /// directory, and an error if the file parameter is missing or the file
-  /// cannot be read.
+  /// Returns a 403 response when the resolved path attempts to escape the
+  /// directory, a 404 when the file is missing and no fallback applies, and
+  /// an error if a file cannot be read.
   async fn call(&self, req: Request) -> Result {
-    let file = req.param_str("file")?;
-    let resolved = match resolve_within(&self.dir, &file) {
-      Some(path) => path,
-      None => {
-        return Ok(Response::static_text(
-          hyper::StatusCode::FORBIDDEN,
-          "Forbidden",
-        ));
-      }
+    // Route-mounted mode (`/assets/*file`) resolves the matched `file`
+    // parameter; root/fallback mode resolves the request path itself.
+    let relative = match req.param_str("file") {
+      Ok(file) => PathBuf::from(file),
+      Err(_) => PathBuf::from(req.path().trim_start_matches('/')),
     };
 
-    // Symlink hardening: fully resolve the path (following any directory or
-    // file symlinks) and require it to stay inside the canonical base
-    // directory. Catches planted directory symlinks that the final-
-    // component lstat check cannot see. The base is resolved once (cached),
-    // so the steady-state cost is a single canonicalize per request.
-    if let Ok(actual) = resolved.canonicalize() {
-      let base = self
-        .canonical_base
-        .get_or_init(|| self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone()));
-      if !actual.starts_with(base) {
-        return Ok(Response::static_text(
-          hyper::StatusCode::NOT_FOUND,
-          "not found",
-        ));
-      }
+    if let Some(response) = self.serve_relative(&req, &relative).await? {
+      return Ok(response);
     }
-
-    serve_file_with_cache(&req, &resolved, &self.options).await
+    if let Some(fallback) = &self.fallback
+      && let Some(response) = self.serve_relative(&req, fallback).await?
+    {
+      return Ok(response);
+    }
+    Ok(Response::static_text(
+      hyper::StatusCode::NOT_FOUND,
+      "not found",
+    ))
   }
 }
 
@@ -799,6 +932,20 @@ mod tests {
     assert_eq!(
       mime_for_path(Path::new("noext")),
       "application/octet-stream"
+    );
+    assert_eq!(
+      mime_for_path(Path::new("site.webmanifest")),
+      "application/manifest+json"
+    );
+    assert_eq!(mime_for_path(Path::new("pic.AVIF")), "image/avif");
+    assert_eq!(mime_for_path(Path::new("app.js.map")), "application/json");
+    assert_eq!(
+      mime_for_path(Path::new("data.csv")),
+      "text/csv; charset=utf-8"
+    );
+    assert_eq!(
+      mime_for_path(Path::new("README.md")),
+      "text/markdown; charset=utf-8"
     );
   }
 

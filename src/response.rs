@@ -290,6 +290,32 @@ impl Response {
     self
   }
 
+  /// Wraps a streaming body in a `text/event-stream` response.
+  ///
+  /// Sets the standard SSE headers:
+  /// `Content-Type: text/event-stream`, `Cache-Control: no-cache`, and
+  /// `X-Accel-Buffering: no` (prevents nginx response buffering). Prefer
+  /// [`Sse::new`](crate::Sse::new) for framing, heartbeats, and shutdown
+  /// awareness.
+  ///
+  /// # Example
+  ///
+  /// ```rust,ignore
+  /// let (sender, body) = desirable::Body::channel(16);
+  /// // spawn producer sending "data: ...\n\n" frames
+  /// Response::event_stream(body)
+  /// ```
+  #[must_use]
+  pub fn event_stream(body: crate::Body) -> Self {
+    hyper::Response::builder()
+      .header(header::CONTENT_TYPE, "text/event-stream")
+      .header(header::CACHE_CONTROL, "no-cache")
+      .header("x-accel-buffering", "no")
+      .body(body)
+      .expect("static SSE headers cannot fail to build")
+      .into()
+  }
+
   /// Returns a [`ResponseBuilder`] for constructing a response with the
   /// builder pattern.
   ///

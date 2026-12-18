@@ -20,18 +20,24 @@ use std::sync::Arc;
 ///   let id: i32 = req.param("id").unwrap();
 ///   format!("User {}", id)
 /// });
-/// router.with(Logger); // Add middleware
+/// router.with(Logger); // Router-wide middleware, regardless of order
 /// ```
 pub struct Router {
   /// Optional path prefix for all routes in this router
   pub prefix: Option<String>,
-  /// Middleware stack applied to routes registered after it was added.
+  /// Router-wide middleware applied to every request handled by this router:
+  /// matched routes, 404 fallbacks, and 405 fallbacks. Registration order
+  /// relative to routes does not matter.
   ///
-  /// Middleware is order-dependent (like axum's `layer`): call [`Router::with`]
-  /// before registering the routes it should apply to.
+  /// Middleware travels with this router's routes through [`Router::merge`]
+  /// as a scope: a parent router's middleware runs around everything, while a
+  /// child router's middleware runs only for the child's routes.
   pub middlewares: Vec<Arc<dyn Middleware>>,
-  /// Snapshot of the middleware stack, shared with scoped endpoints.
-  middlewares_arc: Arc<Vec<Arc<dyn Middleware>>>,
+  /// Explicit registration-order middleware installed via
+  /// [`Router::route_layer`]. Applies only to routes registered after it.
+  route_middlewares: Vec<Arc<dyn Middleware>>,
+  /// Snapshot of `route_middlewares`, shared with scoped endpoints.
+  route_middlewares_arc: Arc<Vec<Arc<dyn Middleware>>>,
   /// Route tables keyed by HTTP method.
   ///
   /// Each method holds a *list* of tables: [`Router::merge`] appends the
@@ -42,6 +48,9 @@ pub struct Router {
   /// segments, consulted before the linear pattern tables. Routes are
   /// registered here *and* in `routes`; the fast map only answers first.
   static_routes: HashMap<hyper::Method, HashMap<String, Box<DynEndpoint>>>,
+  /// Canonical route registry used by [`Router::merge`] to re-register a
+  /// child router's endpoints wrapped in its middleware scope.
+  entries: Vec<RouteEntry>,
   /// Handler for unmatched routes
   pub not_found_handler: Box<DynEndpoint>,
   /// Handler for paths that exist under other methods
@@ -49,6 +58,16 @@ pub struct Router {
   /// Shared application state, injected into every request's extensions.
   /// Set via [`Router::with_state`], read via [`Request::state`](crate::Request::state).
   pub state: Option<Arc<dyn Any + Send + Sync>>,
+  /// Optional router-local error renderer. Overrides the process-wide
+  /// [`set_error_handler`](crate::set_error_handler) for this router.
+  error_handler: Option<Arc<dyn Fn(crate::Error) -> Response + Send + Sync>>,
+}
+
+/// One registered route, kept so a router's middleware scope survives merge.
+struct RouteEntry {
+  method: hyper::Method,
+  path: String,
+  endpoint: Arc<DynEndpoint>,
 }
 
 /// Extension carrying the HTTP methods that can serve the matched path.
@@ -57,11 +76,10 @@ pub struct Router {
 #[derive(Debug, Clone)]
 pub struct AllowedMethods(pub Vec<hyper::Method>);
 
-/// An endpoint bundled with the middleware chain captured when it was
-/// registered. This is how per-router middleware survives [`Router::merge`]:
-/// each route carries its own chain instead of relying on router-level state.
+/// An endpoint bundled with an explicit middleware chain (a router scope
+/// materialized during [`Router::merge`], or [`Router::route_layer`]).
 struct ScopedEndpoint {
-  endpoint: Box<DynEndpoint>,
+  endpoint: Arc<DynEndpoint>,
   middlewares: Arc<Vec<Arc<dyn Middleware>>>,
 }
 
@@ -77,15 +95,13 @@ impl Endpoint for ScopedEndpoint {
   }
 }
 
-/// Shared handle letting one endpoint live in both the static fast map and
-/// the pattern tables (`dyn Endpoint` is not `Clone`). Static routes pay one
-/// extra virtual call; parameterized routes are registered unshared.
-struct SharedEndpoint(Arc<DynEndpoint>);
-
+/// Lets one shared endpoint live in both the route tables and the static fast
+/// map (`dyn Endpoint` is not `Clone`). Costs one extra virtual call per
+/// route table entry; the entry's `Arc` is also retained for `merge`.
 #[async_trait::async_trait]
-impl Endpoint for SharedEndpoint {
+impl Endpoint for Arc<DynEndpoint> {
   async fn call(&self, req: Request) -> Result {
-    self.0.call(req).await
+    (**self).call(req).await
   }
 }
 
@@ -134,12 +150,15 @@ impl Router {
     Router {
       prefix: None,
       middlewares: Vec::new(),
-      middlewares_arc: Arc::new(Vec::new()),
+      route_middlewares: Vec::new(),
+      route_middlewares_arc: Arc::new(Vec::new()),
       routes: HashMap::new(),
       static_routes: HashMap::new(),
+      entries: Vec::new(),
       not_found_handler: Box::new(default_handler),
       method_not_allowed_handler: Box::new(default_method_not_allowed_handler),
       state: None,
+      error_handler: None,
     }
   }
 
@@ -165,16 +184,50 @@ impl Router {
     self
   }
 
+  /// Installs a router-local error renderer, overriding the process-wide
+  /// [`set_error_handler`](crate::set_error_handler) default for errors
+  /// returned by this router's handlers and middleware.
+  ///
+  /// Unlike the global setter (one `OnceLock` per process), each router can
+  /// carry its own renderer — useful for multiple routers, tests, or
+  /// embedded library use.
+  ///
+  /// # Example
+  ///
+  /// ```rust,ignore
+  /// let app = Router::new().error_handler(|err| {
+  ///   Response::builder()
+  ///     .status(err.status())
+  ///     .json(serde_json::json!({ "error": err.to_string() }))
+  /// });
+  /// ```
+  #[must_use]
+  pub fn error_handler(
+    mut self,
+    renderer: impl Fn(crate::Error) -> Response + Send + Sync + 'static,
+  ) -> Self {
+    self.error_handler = Some(Arc::new(renderer));
+    self
+  }
+
+  /// Renders an error through this router's renderer, falling back to the
+  /// process-wide/default policy. Called by the server when dispatch fails.
+  pub(crate) fn render_error(&self, err: crate::Error) -> Response {
+    match &self.error_handler {
+      Some(renderer) => renderer(err),
+      None => crate::error::render_error(err),
+    }
+  }
+
   /// Sets the path prefix for all routes registered on this router.
   ///
   /// Routes are prefixed at registration time, so call this before adding
   /// routes. Combined with [`Router::merge`], this enables nesting:
   ///
   /// ```rust,ignore
-  /// let api = Router::new()
-  ///     .prefix("/api")
-  ///     .with(Auth);              // scoped to these routes
-  /// api.get("/users", list_users); // served at /api/users
+  /// let mut api = Router::new().prefix("/api");
+  /// api.with(Auth);                 // scoped to api's routes on merge
+  /// api.get("/users", list_users);  // served at /api/users
   ///
   /// let mut app = Router::new();
   /// app.merge(api);                // middleware is preserved
@@ -211,16 +264,36 @@ impl Router {
       Some(prefix) => format!("{}{}", prefix, route),
       None => route.to_string(),
     };
-    // An empty middleware chain is a pass-through: skip the wrapper instead
-    // of paying an extra call layer on every request.
-    let endpoint: Box<DynEndpoint> = if self.middlewares_arc.is_empty() {
-      Box::new(dest)
+    let endpoint: Arc<DynEndpoint> = Arc::from(Box::new(dest) as Box<DynEndpoint>);
+    let endpoint = self.wrap_route_layer(endpoint);
+    self.add_entry(RouteEntry {
+      method,
+      path,
+      endpoint,
+    });
+  }
+
+  /// Wraps an endpoint in the explicit registration-order middleware chain
+  /// installed by [`Router::route_layer`], if any.
+  fn wrap_route_layer(&self, endpoint: Arc<DynEndpoint>) -> Arc<DynEndpoint> {
+    if self.route_middlewares_arc.is_empty() {
+      endpoint
     } else {
-      Box::new(ScopedEndpoint {
-        endpoint: Box::new(dest),
-        middlewares: Arc::clone(&self.middlewares_arc),
+      Arc::new(ScopedEndpoint {
+        endpoint,
+        middlewares: Arc::clone(&self.route_middlewares_arc),
       })
-    };
+    }
+  }
+
+  /// Registers one pre-wrapped endpoint in the route tables, fast map, and
+  /// canonical registry.
+  fn add_entry(&mut self, entry: RouteEntry) {
+    let RouteEntry {
+      method,
+      path,
+      endpoint,
+    } = entry;
     let tables = self.routes.entry(method.clone()).or_default();
     if tables.is_empty() {
       tables.push(route_recognizer::Router::new());
@@ -230,20 +303,27 @@ impl Router {
       // first-registration-wins; the pattern-table copy stays for public
       // introspection of `routes` but is never dispatched (the fast map
       // answers first).
-      let shared: Arc<DynEndpoint> = Arc::from(endpoint);
       tables
         .last_mut()
         .unwrap()
-        .add(&path, Box::new(SharedEndpoint(Arc::clone(&shared))));
+        .add(&path, Box::new(Arc::clone(&endpoint)));
       self
         .static_routes
-        .entry(method)
+        .entry(method.clone())
         .or_default()
-        .entry(path)
-        .or_insert_with(|| Box::new(SharedEndpoint(shared)));
+        .entry(path.clone())
+        .or_insert_with(|| Box::new(Arc::clone(&endpoint)));
     } else {
-      tables.last_mut().unwrap().add(&path, endpoint);
+      tables
+        .last_mut()
+        .unwrap()
+        .add(&path, Box::new(Arc::clone(&endpoint)));
     }
+    self.entries.push(RouteEntry {
+      method,
+      path,
+      endpoint,
+    });
   }
 
   /// Adds a GET route.
@@ -384,13 +464,17 @@ impl Router {
     });
   }
 
-  /// Adds middleware to routes registered after this call.
+  /// Adds router-wide middleware.
   ///
-  /// Middleware is order-dependent (like axum's `layer`): it applies to the
-  /// routes added after [`Router::with`], and it travels with those routes
-  /// through [`Router::merge`]. Call `with` before registering routes.
+  /// Applies to every request handled by this router — routes registered
+  /// before **or after** this call, plus the 404 and 405 fallbacks. Call
+  /// order relative to route registration never matters.
   ///
-  /// The built-in 404/405 fallbacks always run the full middleware stack.
+  /// Middleware scopes travel through [`Router::merge`]: a child router's
+  /// middleware applies only to the child's routes when merged, while the
+  /// parent's middleware wraps everything (including merged routes). When
+  /// you need registration-order middleware explicitly, use
+  /// [`Router::route_layer`].
   ///
   /// # Arguments
   ///
@@ -409,24 +493,68 @@ impl Router {
   ///   }
   /// }
   ///
-  /// router.with(Logger);
   /// router.get("/", |_| async { "logged" });
+  /// router.with(Logger); // covers "/" even though it was registered first
   /// ```
   pub fn with(&mut self, middleware: impl Middleware) {
     self.middlewares.push(Arc::new(middleware));
-    self.middlewares_arc = Arc::new(self.middlewares.clone());
+  }
+
+  /// Adds middleware to routes registered **after** this call (explicit,
+  /// order-dependent scope).
+  ///
+  /// Prefer [`Router::with`] for normal application middleware. `route_layer`
+  /// exists for the rare case where a subset of routes added later should
+  /// carry a distinct chain — typically when building a sub-router before
+  /// [`Router::merge`]. Fallbacks (404/405) never run `route_layer`
+  /// middleware.
+  ///
+  /// # Example
+  ///
+  /// ```rust,ignore
+  /// let mut api = Router::new().prefix("/api");
+  /// api.route_layer(Auth);        // explicit: only routes below are protected
+  /// api.get("/users", list_users);
+  /// app.merge(api);
+  /// ```
+  pub fn route_layer(&mut self, middleware: impl Middleware) {
+    self.route_middlewares.push(Arc::new(middleware));
+    self.route_middlewares_arc = Arc::new(self.route_middlewares.clone());
+  }
+
+  /// Sets the handler for unmatched routes (404 fallback).
+  ///
+  /// Router-wide middleware installed with [`Router::with`] wraps this
+  /// handler too. The public `not_found_handler` field remains available for
+  /// direct access; this setter is the ergonomic entry point.
+  ///
+  /// # Example
+  ///
+  /// ```rust,ignore
+  /// app.fallback(ServeDir::new("dist".into()).fallback("index.html"));
+  /// ```
+  pub fn fallback(&mut self, handler: impl Endpoint) {
+    self.not_found_handler = Box::new(handler);
+  }
+
+  /// Sets the handler for paths that exist under other HTTP methods (405
+  /// fallback). Router-wide middleware installed with [`Router::with`] wraps
+  /// it too.
+  pub fn method_not_allowed(&mut self, handler: impl Endpoint) {
+    self.method_not_allowed_handler = Box::new(handler);
   }
 
   /// Merges another router's routes into this router.
   ///
-  /// Routes from `target` keep the middleware that was registered on it
-  /// before its routes (see [`Router::with`]), so nesting works:
+  /// Routes from `target` keep `target`'s router-wide middleware as a scope,
+  /// so nesting works even if `with` was called after the routes:
   ///
   /// ```rust,ignore
-  /// let api = Router::new().prefix("/api").with(Auth);
+  /// let mut api = Router::new().prefix("/api");
   /// api.get("/users", list_users);
+  /// api.with(Auth);               // still applies to /api/users
   ///
-  /// app.merge(api); // /api/users runs Auth
+  /// app.merge(api);               // /api/users runs Auth; parent routes do not
   /// ```
   ///
   /// The target's not-found and method-not-allowed handlers are discarded;
@@ -436,16 +564,27 @@ impl Router {
   ///
   /// * `target` - The router whose routes to merge
   pub fn merge(&mut self, target: Router) {
-    for (method, tables) in target.routes {
-      self.routes.entry(method).or_default().extend(tables);
-    }
-    // Fast-map entries: the parent's existing routes win (same
-    // first-registration-wins rule as `at`).
-    for (method, table) in target.static_routes {
-      let dst = self.static_routes.entry(method).or_default();
-      for (path, endpoint) in table {
-        dst.entry(path).or_insert(endpoint);
-      }
+    // The child's routes stay inside the child's middleware scope; the
+    // parent's own router-wide middleware is applied at dispatch time to
+    // everything, including these merged routes.
+    let target_middlewares = Arc::new(target.middlewares);
+    for entry in target.entries {
+      let endpoint = if target_middlewares.is_empty() {
+        entry.endpoint
+      } else {
+        Arc::new(ScopedEndpoint {
+          endpoint: entry.endpoint,
+          middlewares: Arc::clone(&target_middlewares),
+        }) as Arc<DynEndpoint>
+      };
+      // If this router has an explicit `route_layer` active, merged routes
+      // count as registered after it.
+      let endpoint = self.wrap_route_layer(endpoint);
+      self.add_entry(RouteEntry {
+        method: entry.method,
+        path: entry.path,
+        endpoint,
+      });
     }
   }
 
@@ -487,24 +626,23 @@ impl Router {
       }
     };
 
-    let (endpoint, middlewares): (&DynEndpoint, &[Arc<dyn Middleware>]) =
-      if let Some((handler, matched_params)) = matched {
-        matched_params.clone_into(&mut params);
-        (handler, &[])
-      } else {
-        // No route for this method. If the path exists under other methods,
-        // respond 405 Method Not Allowed; otherwise fall back to 404.
-        let methods = {
-          let path = req.uri().path();
-          self.matching_methods(path)
-        };
-        if methods.is_empty() {
-          (not_found, &self.middlewares)
-        } else {
-          req.extensions_mut().insert(AllowedMethods(methods));
-          (not_allowed, &self.middlewares)
-        }
+    let endpoint: &DynEndpoint = if let Some((handler, matched_params)) = matched {
+      matched_params.clone_into(&mut params);
+      handler
+    } else {
+      // No route for this method. If the path exists under other methods,
+      // respond 405 Method Not Allowed; otherwise fall back to 404.
+      let methods = {
+        let path = req.uri().path();
+        self.matching_methods(path)
       };
+      if methods.is_empty() {
+        not_found
+      } else {
+        req.extensions_mut().insert(AllowedMethods(methods));
+        not_allowed
+      }
+    };
 
     req.params = params;
     req.remote_addr = remote_addr;
@@ -512,9 +650,11 @@ impl Router {
       req.extensions_mut().insert(Arc::clone(state));
     }
 
+    // Router-wide middleware wraps every outcome (matched route, 404, 405);
+    // explicit `route_layer` chains are already baked into route endpoints.
     let response = Next {
       endpoint,
-      middlewares,
+      middlewares: &self.middlewares,
     }
     .run(req)
     .await;

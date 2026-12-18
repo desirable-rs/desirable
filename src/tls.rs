@@ -28,6 +28,10 @@ pub use tokio_rustls::rustls::ServerConfig;
 /// key, with ALPN pre-configured to negotiate HTTP/2 or HTTP/1.1.
 ///
 /// No client certificate is required. Uses the ring crypto provider.
+// The ring provider is deprecated upstream for lacking post-quantum
+// algorithms, but remains the provider enabled by this crate's `ring`
+// dependency configuration; switching providers is a separate change.
+#[allow(deprecated)]
 pub fn server_config_from_pem(certs_pem: &[u8], key_pem: &[u8]) -> std::io::Result<ServerConfig> {
   let mut certs_reader = Cursor::new(certs_pem);
   let certs: Vec<CertificateDer<'static>> =

@@ -8,7 +8,7 @@ cargo run -p example-<name>
 
 | Example | Feature flag | What it shows |
 |---------|--------------|---------------|
-| `example-sse` | — | Streaming responses / server-sent events via `Body::channel` |
+| `example-sse` | — | SSE helper: framing, heartbeats, shutdown via `Sse` |
 | `example-sessions` | — | Cookie sessions: login → whoami → logout, auto `Set-Cookie` |
 | `example-static-files` | — | `ServeDir` with cache headers, precompressed siblings, ranges |
 | `example-middleware-tour` | `compression` | Every built-in middleware, one line each |

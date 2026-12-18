@@ -43,6 +43,7 @@ arrives.
 | 3.5.0 | Dep refresh + connection hygiene | Dependency majors migrated (rand 0.10, hmac 0.13, sha2 0.11, base64 0.23, tokio-tungstenite 0.30); bounded drain of unread bodies on 413 so error responses survive connection close instead of being destroyed by a TCP reset |
 | 3.6.0 | Production security suite | `Csrf` middleware (double-submit cookie, constant-time compare), `SecurityHeaders` middleware (nosniff/frame-options/HSTS/CSP, pre-parsed), session-fixation defense (store-mode `regenerate_id` auto-revokes the pre-login entry) |
 | 3.7.0 | Observability | Request span completed with `http.status`/`http.duration_ms` (zero-config full record); zero-dep `Metrics` middleware (status-class counters, in-flight gauge, duration sum) with snapshot API + Prometheus text output |
+| 3.8.0 | Middleware + shutdown + SPA | `Router::with` back to router-wide semantics (all routes + 404/405, merge scopes preserved) + explicit `route_layer` + `fallback`/`method_not_allowed` setters + per-router `error_handler`; connection-error classification + `Server::shutdown_token()`/`Request::shutdown()`/`on_connection_error`; `ServeDir::fallback` SPA hosting + `Router::fallback` root resolution + public `resolve_within` + MIME completion; `Sse`/`Response::event_stream` helper |
 
 ## Roadmap: 2.x → 3.0
 

@@ -82,39 +82,63 @@ app.with(desirable::RequestId);                  // X-Request-Id on every respon
 app.with(desirable::Compression::new());          // gzip eligible responses
 ```
 
+`Router::with` is **router-wide**: it applies to routes registered before
+*and* after the call, plus the 404 and 405 fallbacks — registration order
+never bypasses it. Through `Router::merge`, a child router's middleware stays
+scoped to the child's routes while the parent's middleware wraps everything.
+For the rare explicit registration-order scope, use `Router::route_layer`
+(which never wraps fallbacks); the 404/405 handlers themselves have ergonomic
+setters: `app.fallback(handler)` and `app.method_not_allowed(handler)`.
+
 **Typed state** — share DB pools and config without generics:
 
 ```rust,ignore
 let app = Router::new().with_state(DbPool::new());
-// in handlers:
-let db = req.state::<DbPool>()?;
+// in handlers (`state::<T>()` returns `Option<Arc<T>>`):
+let db = req
+    .state::<DbPool>()
+    .ok_or_else(|| desirable::error_msg("missing DbPool state"))?;
 ```
 
-**Static files** — `ServeFile` / `ServeDir` with extension-based `Content-Type`, directory `index.html` fallback, path-traversal protection, conditional requests (`ETag`, `Last-Modified`, `304`), streaming responses with exact `Content-Length`, precompressed `.gz`/`.br` sibling serving, and `Cache-Control` configuration:
+**Static files & SPA hosting** — `ServeFile` / `ServeDir` with extension-based `Content-Type` (including `.webmanifest`, `.avif`, `.map`, `.csv`, `.md`, …), directory `index.html` fallback, path-traversal protection (with public `resolve_within` for custom endpoints), conditional requests (`ETag`, `Last-Modified`, `304`), streaming responses with exact `Content-Length`, precompressed `.gz`/`.br` sibling serving, and `Cache-Control` configuration. `ServeDir::fallback("index.html")` plus `Router::fallback` serves a SPA directly:
 
 ```rust,ignore
-app.get("/static/*file",
-    desirable::ServeDir::new(dir)
-        .precompressed(true)
+let dist = PathBuf::from("dist");
+app.get("/assets/*file",
+    desirable::ServeDir::new(dist.join("assets"))
         .cache_control("public, max-age=31536000, immutable"));
+app.get("/static/*file",
+    desirable::ServeDir::new(dist.clone()).precompressed(true));
+// All unmatched paths resolve from dist; missing files serve index.html.
+app.fallback(desirable::ServeDir::new(dist).fallback("index.html"));
 ```
 
-**Streaming bodies** — buffered or streamed, one body type. `Body::channel`
-makes server-sent events a few lines (the response ends when the sender drops):
+**Streaming bodies & SSE** — buffered or streamed, one body type. `Sse`
+wraps `Body::channel` with the standard `text/event-stream` / `no-cache` /
+`X-Accel-Buffering: no` headers, newline-safe `data:` framing, heartbeats,
+and shutdown detection. `send_data`/`heartbeat` return `false` once the
+client disconnected (the response body was dropped) or shutdown began, so a
+producer loop can simply `break`:
 
 ```rust,ignore
-app.get("/events", |_| async {
-    let (sender, body) = desirable::Body::channel(16);
+use desirable::{Request, Sse};
+
+app.get("/events", |req: Request| async move {
+    let (sse, response) = Sse::new(&req, 16);
     tokio::spawn(async move {
         for i in 0.. {
-            if sender.send(format!("data: tick {i}\n\n")).await.is_err() {
-                break; // client went away
+            if !sse.send_data(format!("tick {i}")).await {
+                break; // client went away or server is shutting down
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                _ = sse.cancelled() => break,
+            }
         }
     });
-    desirable::Response::builder().text(body)
+    Ok::<_, desirable::Error>(response)
 });
+// Raw/channel bodies: desirable::Response::event_stream(body)
 ```
 
 **File uploads & request streaming** — consume request bodies chunk by chunk
@@ -207,7 +231,7 @@ desirable::Server::try_bind("0.0.0.0:3000")?
 let ip = req.client_ip();
 ```
 
-**Sensible errors** — client mistakes map to `400`, oversized bodies to `413`; `5xx` bodies never leak internals (they're logged instead). Render all errors your way with `set_error_handler(|err| ...)`.
+**Sensible errors** — client mistakes map to `400`, oversized bodies to `413`; `5xx` bodies never leak internals (they're logged instead). Render errors your way globally with `set_error_handler(|err| ...)`, or per router with `Router::new().error_handler(|err| ...)` (isolated across routers and tests).
 
 **Safe by default** — request bodies are capped at 2 MiB (`413` beyond), so one huge upload can't exhaust memory. Raise or lower it per server (`server.body_limit(16 * 1024 * 1024)`, `server.no_body_limit()`) or per route with the `BodyLimit` middleware, which overrides the server default. Optionally cap concurrent connections (`server.max_connections(10_000)` — overflow is closed fail-fast). Every request is also wrapped in a `tracing` span carrying `http.method`/`http.path`/`http.request_id`, so handler logs are auto-correlated.
 
@@ -232,12 +256,27 @@ app.with(
 req.session().lock().unwrap().regenerate_id();
 ```
 
-**Graceful shutdown** — Ctrl+C **and** SIGTERM stop the accept loop, let in-flight requests finish (configurable drain timeout, default 10s), then exit.
+**Graceful shutdown** — Ctrl+C **and** SIGTERM stop the accept loop, let in-flight requests finish (configurable drain timeout, default 10s), then exit. `Server::shutdown_token()` exposes the same token for orchestration; `req.shutdown()` injects it into handlers so long-poll/SSE handlers can exit immediately via `tokio::select!` instead of waiting for clients to disconnect:
 
 ```rust,ignore
 server.run(app).await?;                    // graceful on Ctrl+C / SIGTERM
 server.run_with_shutdown(app, my_signal).await?;   // programmable
+let token = server.shutdown_token();       // cancel to trigger shutdown
+
+// In a long-poll handler:
+let shutdown = req.shutdown().expect("served by Server");
+tokio::select! {
+    _ = shutdown.cancelled() => return Ok(desirable::Response::builder().text("")?),
+    event = wait_for_event() => return Ok(desirable::Response::body(event)?),
+}
 ```
+
+Connection errors are classified: expected client disconnects
+(`IncompleteMessage`, closed/reset/broken-pipe, client timeouts) log at
+`debug`; drain-phase disconnects log at `debug` (never `error`); genuine
+protocol/response failures log at `warn`. Install
+`Server::on_connection_error(|err, phase| ...)` to observe every error for
+metrics/custom logging.
 
 **Server capabilities** — Unix domain sockets, pre-bound listeners (systemd
 socket activation, multi-listener deployments with a shared shutdown), and

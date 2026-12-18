@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Default maximum time in-flight connections are given to finish after a
 /// shutdown signal before the server gives up waiting.
@@ -87,6 +87,8 @@ pub(crate) struct Svc {
   pub(crate) tracker: Arc<TaskTracker>,
   /// Server-level default request-body limit (`None` = unlimited)
   pub(crate) body_limit: Option<usize>,
+  /// Server-wide shutdown token exposed to handlers via `Request::shutdown`.
+  pub(crate) shutdown: CancellationToken,
 }
 
 impl Service<HyperRequest> for Svc {
@@ -100,7 +102,19 @@ impl Service<HyperRequest> for Svc {
     let trusted = self.trusted_proxies.clone();
     let tracker = Arc::clone(&self.tracker);
     let body_limit = self.body_limit;
-    let res = async move { dispatch(req, remote_addr, trusted, tracker, body_limit, router).await };
+    let shutdown = self.shutdown.clone();
+    let res = async move {
+      dispatch(
+        req,
+        remote_addr,
+        trusted,
+        tracker,
+        body_limit,
+        shutdown,
+        router,
+      )
+      .await
+    };
     Box::pin(res)
   }
 }
@@ -154,10 +168,14 @@ async fn dispatch(
   trusted_proxies: Arc<Vec<IpNet>>,
   tracker: Arc<TaskTracker>,
   body_limit: Option<usize>,
+  shutdown: CancellationToken,
   router: Arc<Router>,
 ) -> Result<HyperResponse> {
   let mut req = req;
   req.extensions_mut().insert(tracker);
+  req
+    .extensions_mut()
+    .insert(crate::request::ShutdownSignal(shutdown));
   // Server-level default body limit. An explicit `BodyLimit` middleware,
   // installed later in the chain, replaces this value via its own insert.
   if let Some(max) = body_limit {
@@ -186,7 +204,7 @@ async fn dispatch(
   let fut = router.dispatch(req.into(), remote_addr);
   let response = match fut.instrument(span.clone()).await {
     Ok(resp) => resp,
-    Err(err) => crate::error::render_error(err),
+    Err(err) => router.render_error(err),
   };
   // Enrich the span with the outcome, so structured subscribers see every
   // request as one complete record (method, path, request id, status, time).
@@ -235,6 +253,20 @@ fn resolve_client_ip(
   client
 }
 
+/// Whether a connection error occurred during normal serving or while
+/// draining after a shutdown signal (see [`Server::on_connection_error`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionPhase {
+  /// The server was still accepting/serving normally.
+  Serving,
+  /// Graceful shutdown is in progress.
+  Draining,
+}
+
+type ConnectionErrorObserver =
+  dyn Fn(&(dyn std::error::Error + Send + Sync + 'static), ConnectionPhase) + Send + Sync;
+type ConnectionErrorHandler = Arc<ConnectionErrorObserver>;
+
 /// The HTTP server.
 ///
 /// Binds to a socket address (TCP, or a Unix domain socket on unix) and
@@ -270,6 +302,12 @@ pub struct Server {
   /// TLS configuration (feature `tls`)
   #[cfg(feature = "tls")]
   tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+  /// Server-wide shutdown token, cloned into every request extension and
+  /// cancelled when shutdown begins.
+  shutdown: CancellationToken,
+  /// Optional observer invoked for every connection error (including benign
+  /// client disconnects), alongside the framework's level-based logging.
+  on_connection_error: Option<ConnectionErrorHandler>,
 }
 
 impl Server {
@@ -303,6 +341,8 @@ impl Server {
       max_connections: None,
       #[cfg(feature = "tls")]
       tls: None,
+      shutdown: CancellationToken::new(),
+      on_connection_error: None,
     })
   }
 
@@ -321,6 +361,8 @@ impl Server {
       max_connections: None,
       #[cfg(feature = "tls")]
       tls: None,
+      shutdown: CancellationToken::new(),
+      on_connection_error: None,
     }
   }
 
@@ -331,6 +373,43 @@ impl Server {
       #[cfg(unix)]
       BindTarget::Unix(_) => None,
     }
+  }
+
+  /// Returns the server's graceful-shutdown token.
+  ///
+  /// Cancelling the returned token triggers the same graceful shutdown as
+  /// Ctrl+C/SIGTERM: the accept loop stops, in-flight connections drain, and
+  /// handlers can observe the same token via
+  /// [`Request::shutdown`](crate::Request::shutdown). Clone it freely.
+  ///
+  /// A `Server` instance owns one token for its lifetime; run each server
+  /// instance once.
+  #[must_use]
+  pub fn shutdown_token(&self) -> CancellationToken {
+    self.shutdown.clone()
+  }
+
+  /// Registers an observer invoked for every connection-level error, after
+  /// the framework logs it. Useful for metrics or custom logging.
+  ///
+  /// The phase distinguishes normal serving from draining after shutdown:
+  /// during [`ConnectionPhase::Draining`] errors are expected (clients
+  /// closing long-lived connections) and are logged at `debug` level.
+  /// Benign disconnects during serving (`IncompleteMessage`, closed/reset/
+  /// broken-pipe connections, client timeouts) are also logged at `debug`;
+  /// true protocol or response-write failures stay at `warn`.
+  ///
+  /// The error reference can be downcast to `hyper::Error` when the failure
+  /// originated in hyper. The callback runs on the connection task and
+  /// should be cheap and non-blocking.
+  #[must_use]
+  pub fn on_connection_error<F>(mut self, handler: F) -> Self
+  where
+    F:
+      Fn(&(dyn std::error::Error + Send + Sync + 'static), ConnectionPhase) + Send + Sync + 'static,
+  {
+    self.on_connection_error = Some(Arc::new(handler));
+    self
   }
 
   /// Sets the maximum time in-flight connections are given to finish after
@@ -522,7 +601,7 @@ impl Server {
     info!("Listening on {}", listener.describe());
     let router = Arc::new(router);
     let tracker = Arc::new(TaskTracker::new());
-    let shutdown = CancellationToken::new();
+    let shutdown = self.shutdown.clone();
     let trusted = Arc::new(self.trusted_proxies.clone());
     let connection_permits = self
       .max_connections
@@ -533,8 +612,10 @@ impl Server {
       connection_permits,
       #[cfg(feature = "tls")]
       tls_acceptor: self.tls_acceptor(),
+      on_connection_error: self.on_connection_error.clone(),
     };
 
+    let mut accept_result: Result<()> = Ok(());
     tokio::select! {
       result = accept_loop(
         listener,
@@ -544,7 +625,10 @@ impl Server {
         Arc::clone(&trusted),
         config,
       ) => {
-        result?;
+        if result.is_ok() && shutdown.is_cancelled() {
+          info!("Shutdown signal received, draining connections...");
+        }
+        accept_result = result;
       }
       _ = signal => {
         info!("Shutdown signal received, draining connections...");
@@ -560,7 +644,7 @@ impl Server {
         self.drain_timeout
       ),
     }
-    Ok(())
+    accept_result
   }
 }
 
@@ -737,6 +821,7 @@ struct ConnConfig {
   connection_permits: Option<Arc<Semaphore>>,
   #[cfg(feature = "tls")]
   tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+  on_connection_error: Option<ConnectionErrorHandler>,
 }
 
 /// Accepts connections in a loop until the listener is closed, an error
@@ -755,6 +840,7 @@ async fn accept_loop<L: Listener>(
     connection_permits,
     #[cfg(feature = "tls")]
     tls_acceptor,
+    on_connection_error,
   } = config;
 
   loop {
@@ -804,6 +890,8 @@ async fn accept_loop<L: Listener>(
     #[cfg(feature = "tls")]
     let tls_acceptor = tls_acceptor.clone();
     let svc_tracker = Arc::clone(&conn_tracker);
+    let error_handler = on_connection_error.clone();
+    let svc_shutdown = shutdown.clone();
     conn_tracker.spawn(async move {
       // Hold the permit for the whole connection lifetime.
       let _permit = permit;
@@ -860,24 +948,107 @@ async fn accept_loop<L: Listener>(
           trusted_proxies: Arc::clone(&trusted),
           tracker: svc_tracker,
           body_limit,
+          shutdown: svc_shutdown,
         },
       );
       tokio::pin!(conn);
       tokio::select! {
         result = &mut conn => {
           if let Err(err) = result {
-            warn!("Connection error: {:?}", err);
+            log_connection_error(
+              err.as_ref(),
+              ConnectionPhase::Serving,
+              error_handler.as_deref(),
+            );
           }
         }
         _ = shutdown.cancelled() => {
           // Stop keep-alive, finish the in-flight request, then exit.
           conn.as_mut().graceful_shutdown();
           if let Err(err) = conn.as_mut().await {
-            error!("Connection error during drain: {:?}", err);
+            log_connection_error(
+              err.as_ref(),
+              ConnectionPhase::Draining,
+              error_handler.as_deref(),
+            );
           }
         }
       }
     });
+  }
+}
+
+/// Classifies a connection error as an expected client-side disconnect.
+///
+/// These are routine with browsers, probes, long-polling and SSE clients:
+/// closing the socket mid-request or mid-response is reported by hyper as
+/// `IncompleteMessage`, a closed/cancelled channel, an aborted body write,
+/// or an underlying reset/broken-pipe IO error.
+fn is_benign_connection_error(err: &(dyn std::error::Error + 'static)) -> bool {
+  if let Some(hyper_err) = err.downcast_ref::<hyper::Error>()
+    && (hyper_err.is_incomplete_message()
+      || hyper_err.is_closed()
+      || hyper_err.is_canceled()
+      || hyper_err.is_timeout()
+      || hyper_err.is_shutdown()
+      || hyper_err.is_body_write_aborted())
+  {
+    return true;
+  }
+  if let Some(io) = err.downcast_ref::<std::io::Error>() {
+    return is_benign_io_error(io);
+  }
+  let mut source = err.source();
+  while let Some(cause) = source {
+    if let Some(hyper_err) = cause.downcast_ref::<hyper::Error>()
+      && (hyper_err.is_incomplete_message()
+        || hyper_err.is_closed()
+        || hyper_err.is_canceled()
+        || hyper_err.is_timeout()
+        || hyper_err.is_shutdown()
+        || hyper_err.is_body_write_aborted())
+    {
+      return true;
+    }
+    if let Some(io) = cause.downcast_ref::<std::io::Error>()
+      && is_benign_io_error(io)
+    {
+      return true;
+    }
+    source = cause.source();
+  }
+  false
+}
+
+fn is_benign_io_error(io: &std::io::Error) -> bool {
+  use std::io::ErrorKind;
+  matches!(
+    io.kind(),
+    ErrorKind::ConnectionReset
+      | ErrorKind::ConnectionAborted
+      | ErrorKind::BrokenPipe
+      | ErrorKind::UnexpectedEof
+      | ErrorKind::NotConnected
+      | ErrorKind::TimedOut
+  )
+}
+
+/// Logs a connection error at a level matching its severity, then invokes
+/// the optional application observer.
+fn log_connection_error(
+  err: &(dyn std::error::Error + Send + Sync + 'static),
+  phase: ConnectionPhase,
+  observer: Option<&ConnectionErrorObserver>,
+) {
+  if phase == ConnectionPhase::Draining {
+    debug!(phase = "draining", error = ?err, "connection closed during drain");
+  } else if is_benign_connection_error(err) {
+    debug!(phase = "serving", error = ?err, "client disconnected");
+  } else {
+    warn!(phase = "serving", error = ?err, "connection error");
+  }
+  if let Some(observer) = observer {
+    observer(err, phase);
   }
 }
 

@@ -1169,6 +1169,7 @@ async fn header_read_timeout_closes_slow_clients() {
 
 #[cfg(feature = "tls")]
 #[tokio::test]
+#[allow(deprecated)] // rustls 0.23.48 deprecated the ring default provider
 async fn tls_serves_http1_and_alpn_negotiates_h2() {
   use desirable::tls::server_config_from_pem;
   use hyper::Request;

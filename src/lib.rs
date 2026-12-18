@@ -24,10 +24,10 @@
 //!
 //! # Features
 //!
-//! - **Router** - HTTP method routing with path parameter support
+//! - **Router** - HTTP method routing with path parameter support, fallbacks, and router-wide middleware
 //! - **Middleware** - composable middleware stack
-//! - **Request/Response** - ergonomic HTTP types
-//! - **Static Files** - file and directory serving
+//! - **Request/Response** - ergonomic HTTP types, including SSE helpers
+//! - **Static Files** - file and directory serving with SPA fallback
 //! - **Async/Await** - fully asynchronous throughout
 
 pub mod body;
@@ -44,6 +44,7 @@ pub mod response;
 pub mod router;
 pub mod server;
 pub mod session;
+pub mod sse;
 /// Testing helpers: [`TestServer`](test::TestServer) spawns a router on an
 /// ephemeral port and speaks real HTTP to it, with zero extra dependencies.
 pub mod test;
@@ -56,7 +57,7 @@ pub mod websocket;
 pub use body::{Body, BodySender, BoxError};
 pub use cors::Cors;
 pub use error::{Error, error_msg, invalid_param, missing_param, set_error_handler};
-pub use fs::{ServeDir, ServeFile};
+pub use fs::{ServeDir, ServeFile, resolve_within};
 pub use into_response::IntoResponse;
 pub use kernel::{DynEndpoint, Endpoint, Middleware, Next};
 #[cfg(feature = "compression")]
@@ -72,6 +73,7 @@ pub use server::Server;
 pub use session::{
   MemorySessionStore, Session, SessionConfig, SessionError, SessionManager, SessionStore,
 };
+pub use sse::Sse;
 #[cfg(feature = "tls")]
 pub use tls::server_config_from_pem;
 #[cfg(feature = "websocket")]

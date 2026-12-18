@@ -17,6 +17,11 @@ use tracing::debug;
 #[derive(Debug, Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
 
+/// Extension carrying the server's shutdown token. Inserted by the server
+/// into every request so handlers can observe graceful shutdown.
+#[derive(Debug, Clone)]
+pub(crate) struct ShutdownSignal(pub(crate) tokio_util::sync::CancellationToken);
+
 /// The HTTP request type for the desirable framework.
 ///
 /// Contains the underlying hyper request, route parameters, and remote address.
@@ -566,6 +571,34 @@ impl Request {
       return Some(client.0);
     }
     Some(self.remote_addr.as_deref()?.ip())
+  }
+
+  /// Returns the server's graceful-shutdown token, when the request is
+  /// being served by a [`Server`](crate::Server).
+  ///
+  /// The token is cancelled once shutdown begins. Long-polling and SSE
+  /// handlers can `tokio::select!` on it to return promptly instead of
+  /// waiting for the client to disconnect or for the drain timeout to expire.
+  ///
+  /// `None` only for requests constructed manually outside a running server.
+  ///
+  /// # Example
+  ///
+  /// ```rust,ignore
+  /// app.get("/api/events", |req: Request| async move {
+  ///   let shutdown = req.shutdown().expect("served by Server");
+  ///   tokio::select! {
+  ///     _ = shutdown.cancelled() => Ok(desirable::Response::body("")?),
+  ///     _ = wait_for_event() => Ok(desirable::Response::body("event")?),
+  ///   }
+  /// });
+  /// ```
+  pub fn shutdown(&self) -> Option<tokio_util::sync::CancellationToken> {
+    self
+      .inner
+      .extensions()
+      .get::<ShutdownSignal>()
+      .map(|signal| signal.0.clone())
   }
 
   /// Returns the shared application state set via

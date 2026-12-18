@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.0] - 2026-12-18
+
+> **Behavior change, read before upgrading:** `Router::with` is router-wide
+> again. Middleware applies to every route in the router regardless of
+> registration order, plus the 404 and 405 fallbacks. Code that relied on
+> children registered before `with` being skipped was relying on a
+> middleware-bypass hazard. Use `Router::route_layer` when you explicitly
+> want a registration-order scope.
+
+### Fixed
+
+- **`Router::with` no longer misses routes registered before it.** In 3.7
+  middleware was captured into a snapshot only for subsequently registered
+  routes, while fallbacks used the current stack — so calling `with(Auth)`
+  after registering API routes silently left them unprotected, and matched
+  routes and fallbacks disagreed. `with` now applies uniformly at dispatch
+  time to matched routes, 404, and 405. Router-wide middleware still travels
+  through `Router::merge` as a scope (parent wraps everything, child only its
+  own routes), and the explicit order-dependent form is available as
+  `Router::route_layer` (routes registered after it only; fallbacks never).
+- **Connection error log noise.** Hyper connection errors are now
+  classified: expected client disconnects (`IncompleteMessage`,
+  closed/cancelled channels, aborted body writes, reset/broken-pipe/UnexpectedEof
+  IO errors, timeouts) log at `debug`; errors during drain
+  (`graceful_shutdown`) always log at `debug` instead of `error`; genuine
+  protocol/response-write failures remain `warn`.
+- **Handler errors reach the router error boundary.** `IntoResponse for
+  Error` now propagates the error instead of rendering eagerly through the
+  process-wide renderer, so per-router `Router::error_handler` applies to
+  handler `Result` errors as well as middleware errors.
+
+### Added
+
+- **`Server::shutdown_token()`** returns the server's `CancellationToken`
+  (cancelling it triggers graceful shutdown). The same token is injected
+  into every request and exposed as **`Request::shutdown()`** so long-poll /
+  SSE handlers can `tokio::select!` on shutdown and return promptly instead
+  of holding the drain until clients disconnect or `drain_timeout` expires.
+- **`Server::on_connection_error(|err, phase| ...)`** with
+  `server::ConnectionPhase::{Serving, Draining}` to observe every
+  connection-level error for metrics or custom logging.
+- **`Router::fallback(handler)` and `Router::method_not_allowed(handler)`**
+  setters for the 404 and 405 handlers (the public fields remain for direct
+  access).
+- **`Router::error_handler(|err| ...)`** — router-local error renderer
+  overriding `set_error_handler` for one router (isolated across routers and
+  tests; no process-wide `OnceLock` coupling).
+- **`ServeDir::fallback("index.html")` / `ServeDir::spa_fallback`** serve a
+  fallback file when the requested path is missing. In `Router::fallback`
+  position (no `*file` route param) `ServeDir` resolves the request path
+  itself, so `app.fallback(ServeDir::new(dist).fallback("index.html"))`
+  serves a SPA directly (`/dashboard` → `index.html`), with traversal still
+  returning `403`. `ServeDir` in `*file` position also honors the fallback.
+- **Public `fs::resolve_within`** (re-exported as
+  `desirable::resolve_within`) for custom endpoints that need the same
+  lexical traversal guard.
+- **MIME coverage** extended: `.webmanifest`
+  (`application/manifest+json`), `.avif`, `.bmp`, `.tif`/`.tiff`, `.map`
+  (`application/json`), `.csv`, `.md`/`.markdown`, `.ogg`, `.wav`, `.eot`,
+  `.zip`, `.gz`.
+- **`Sse` helper** (`Sse::new(&req, capacity)`) and
+  **`Response::event_stream(body)`** — standard SSE headers
+  (`Content-Type: text/event-stream`, `Cache-Control: no-cache`,
+  `X-Accel-Buffering: no`), newline-safe `data:` framing
+  (`send_data`/`send_event`), `heartbeat()`, and shutdown/disconnect-aware
+  sends returning `false` so producers exit cleanly. Documented in README;
+  `example-sse` uses it.
+
+### Tests
+
+- New integration tests: router-wide middleware covering routes registered
+  before/after `with` plus 404/405, `route_layer` scoping, merge scope
+  isolation, per-router error handlers, shutdown token unblocking long-poll
+  handlers, connection error observer, SSE framing/headers/shutdown, SPA
+  fallback/root resolution, MIME types, HEAD, conditional GET, and traversal.
+
+---
+
 ## [3.7.0] - 2026-09-19
 
 ### Added
