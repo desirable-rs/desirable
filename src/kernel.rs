@@ -13,15 +13,26 @@ use std::sync::Arc;
 /// Functions that return an `async` block implementing `IntoResponse` are automatically
 /// endpoints:
 ///
-/// ```rust,ignore
-/// async fn hello() -> &'static str {
+/// ```rust
+/// # use desirable::{Request, Router, test::TestServer};
+/// async fn hello(_req: Request) -> &'static str {
 ///   "Hello, World!"
 /// }
+///
+/// # #[tokio::main]
+/// # async fn main() {
+/// # let mut app = Router::new();
+/// app.get("/", hello);
+/// # let server = TestServer::spawn(app).await;
+/// # assert_eq!(server.get("/").await.text(), "Hello, World!");
+/// # server.shutdown().await.unwrap();
+/// # }
 /// ```
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// # struct MyHandler;
 /// use desirable::{Endpoint, Request, Result};
 ///
 /// #[async_trait::async_trait]
@@ -31,6 +42,15 @@ use std::sync::Arc;
 ///     Ok("Hello!".into())
 ///   }
 /// }
+///
+/// # #[tokio::main]
+/// # async fn main() {
+/// # let mut app = desirable::Router::new();
+/// app.get("/", MyHandler);
+/// # let server = desirable::test::TestServer::spawn(app).await;
+/// # assert_eq!(server.get("/").await.text(), "Hello!");
+/// # server.shutdown().await.unwrap();
+/// # }
 /// ```
 #[async_trait::async_trait]
 pub trait Endpoint: Send + Sync + 'static {
@@ -108,7 +128,7 @@ impl Next<'_> {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
 /// use desirable::{Middleware, Next, Request, Result};
 ///
 /// struct Logger;
@@ -120,6 +140,17 @@ impl Next<'_> {
 ///     next.run(req).await
 ///   }
 /// }
+///
+/// # #[tokio::main]
+/// # async fn main() {
+/// # use desirable::test::TestServer;
+/// # let mut app = desirable::Router::new();
+/// app.get("/", |_| async { "logged" });
+/// app.with(Logger);
+/// # let server = TestServer::spawn(app).await;
+/// # assert_eq!(server.get("/").await.text(), "logged");
+/// # server.shutdown().await.unwrap();
+/// # }
 /// ```
 #[async_trait::async_trait]
 pub trait Middleware: Send + Sync + 'static {

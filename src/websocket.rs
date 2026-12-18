@@ -32,10 +32,99 @@ use tokio_util::task::TaskTracker;
 
 /// A WebSocket message (re-exported from `tungstenite`).
 pub use tokio_tungstenite::tungstenite::Message;
+/// The payload of a `Message::Close` frame: a close code and a reason
+/// (re-exported from `tungstenite`).
+pub use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+/// WebSocket close codes such as `CloseCode::Normal` and `CloseCode::Size`
+/// (re-exported from `tungstenite`).
+pub use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+/// Limits applied to an accepted WebSocket connection.
+///
+/// The defaults are tungstenite's — 64 MiB per message, 16 MiB per frame,
+/// no cap on the write buffer. Tighten them to what the application actually
+/// exchanges so a hostile client cannot make the server buffer that much:
+///
+/// ```rust
+/// # use desirable::{Router, WebSocketConn, WebSocketLimits};
+/// # #[tokio::main]
+/// # async fn main() {
+/// let mut app = Router::new();
+/// app.websocket_with(
+///   "/ws",
+///   WebSocketLimits::new().max_message_size(64 * 1024),
+///   |mut conn: WebSocketConn| async move {
+///     while let Some(Ok(msg)) = conn.recv().await {
+///       let _ = conn.send(msg).await;
+///     }
+///   },
+/// );
+/// # }
+/// ```
+///
+/// A message above the limit closes the connection with `1009 Message Too
+/// Big` (see [`WebSocketConn::recv`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSocketLimits {
+  max_message_size: Option<usize>,
+  max_frame_size: Option<usize>,
+  max_write_buffer_size: usize,
+}
+
+impl Default for WebSocketLimits {
+  fn default() -> Self {
+    Self {
+      max_message_size: Some(64 << 20),
+      max_frame_size: Some(16 << 20),
+      max_write_buffer_size: usize::MAX,
+    }
+  }
+}
+
+impl WebSocketLimits {
+  /// The tungstenite defaults.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Caps the size of one incoming message, assembled from its frames.
+  /// Default: 64 MiB.
+  #[must_use]
+  pub fn max_message_size(mut self, bytes: usize) -> Self {
+    self.max_message_size = Some(bytes);
+    self
+  }
+
+  /// Caps the payload of one incoming frame. Default: 16 MiB.
+  #[must_use]
+  pub fn max_frame_size(mut self, bytes: usize) -> Self {
+    self.max_frame_size = Some(bytes);
+    self
+  }
+
+  /// Caps the write buffer. Once pending output grows past it — which only
+  /// happens when writes to the peer keep failing — sends return an error
+  /// instead of letting memory grow without bound. Default: unlimited.
+  #[must_use]
+  pub fn max_write_buffer_size(mut self, bytes: usize) -> Self {
+    self.max_write_buffer_size = bytes;
+    self
+  }
+
+  fn to_config(&self) -> WebSocketConfig {
+    // `WebSocketConfig` is `#[non_exhaustive]`: go through its builders.
+    WebSocketConfig::default()
+      .max_message_size(self.max_message_size)
+      .max_frame_size(self.max_frame_size)
+      .max_write_buffer_size(self.max_write_buffer_size)
+  }
+}
 
 /// An established WebSocket connection.
 ///
-/// Returned to the handler registered via [`Router::websocket`](crate::Router::websocket).
+/// Returned to the handler registered via [`Router::websocket`](crate::Router::websocket)
+/// or [`Router::websocket_with`](crate::Router::websocket_with).
 /// Dropping the connection closes the underlying stream.
 pub struct WebSocketConn {
   inner: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
@@ -48,8 +137,23 @@ impl WebSocketConn {
 
   /// Receives the next message, or `None` when the peer closed the
   /// connection.
+  ///
+  /// An incoming message above the connection's [`WebSocketLimits`] is
+  /// reported as `Err(WsError::Capacity(..))`. Before returning that error,
+  /// the connection is closed with `1009 Message Too Big`, so the peer learns
+  /// why instead of seeing the socket drop.
   pub async fn recv(&mut self) -> Option<std::result::Result<Message, WsError>> {
-    self.inner.next().await
+    let next = self.inner.next().await;
+    if let Some(Err(WsError::Capacity(_))) = &next {
+      // tungstenite only reports the overflow; the close frame is up to us.
+      let close = Message::Close(Some(CloseFrame {
+        code: CloseCode::Size,
+        reason: "message too big".into(),
+      }));
+      let _ = self.inner.send(close).await;
+      let _ = self.inner.flush().await;
+    }
+    next
   }
 
   /// Sends a message.
@@ -120,9 +224,27 @@ impl WebSocketUpgrade {
   /// Replies `101 Switching Protocols` and runs `callback` with the
   /// established connection once the HTTP upgrade completes.
   ///
+  /// The connection uses the default [`WebSocketLimits`]; see
+  /// [`WebSocketUpgrade::on_upgrade_with`] for custom limits.
+  ///
   /// The callback runs on a spawned task; this method returns immediately
   /// with the handshake response.
   pub fn on_upgrade<F, Fut>(self, req: Request, callback: F) -> Result<Response>
+  where
+    F: FnOnce(WebSocketConn) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  {
+    self.on_upgrade_with(WebSocketLimits::default(), req, callback)
+  }
+
+  /// Like [`WebSocketUpgrade::on_upgrade`], applying `limits` to the
+  /// established connection.
+  pub fn on_upgrade_with<F, Fut>(
+    self,
+    limits: WebSocketLimits,
+    req: Request,
+    callback: F,
+  ) -> Result<Response>
   where
     F: FnOnce(WebSocketConn) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -141,7 +263,7 @@ impl WebSocketUpgrade {
       let ws = WebSocketStream::from_raw_socket(
         TokioIo::new(upgraded),
         Role::Server,
-        Some(WebSocketConfig::default()),
+        Some(limits.to_config()),
       )
       .await;
       callback(WebSocketConn::new(ws)).await;
@@ -163,5 +285,32 @@ impl WebSocketUpgrade {
       .body(Body::empty())
       .expect("static 101 response cannot fail to build");
     Ok(response.into())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn test_default_limits_match_tungstenite() {
+    let ours = WebSocketLimits::default().to_config();
+    let theirs = WebSocketConfig::default();
+    assert_eq!(ours.max_message_size, theirs.max_message_size);
+    assert_eq!(ours.max_frame_size, theirs.max_frame_size);
+    assert_eq!(ours.max_write_buffer_size, theirs.max_write_buffer_size);
+    assert_eq!(ours.read_buffer_size, theirs.read_buffer_size);
+  }
+
+  #[test]
+  fn test_limits_map_to_the_connection_config() {
+    let limits = WebSocketLimits::new()
+      .max_message_size(64 * 1024)
+      .max_frame_size(16 * 1024)
+      .max_write_buffer_size(128 * 1024);
+    let config = limits.to_config();
+    assert_eq!(config.max_message_size, Some(64 * 1024));
+    assert_eq!(config.max_frame_size, Some(16 * 1024));
+    assert_eq!(config.max_write_buffer_size, 128 * 1024);
   }
 }

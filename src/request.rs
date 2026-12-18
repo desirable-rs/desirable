@@ -17,10 +17,15 @@ use tracing::debug;
 #[derive(Debug, Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
 
-/// Extension carrying the server's shutdown token. Inserted by the server
-/// into every request so handlers can observe graceful shutdown.
+/// Extension carrying the server's drain token. Inserted by the server into
+/// every request so handlers can observe graceful shutdown.
 #[derive(Debug, Clone)]
 pub(crate) struct ShutdownSignal(pub(crate) tokio_util::sync::CancellationToken);
+
+/// Extension carrying the server's readiness token: cancelled as soon as the
+/// server should stop receiving traffic (see [`Request::is_ready`]).
+#[derive(Debug, Clone)]
+pub(crate) struct ReadinessSignal(pub(crate) tokio_util::sync::CancellationToken);
 
 /// Extension carrying the matched router prefix length for fallback
 /// handlers, so root/fallback static services can resolve paths relative to
@@ -579,12 +584,18 @@ impl Request {
     Some(self.remote_addr.as_deref()?.ip())
   }
 
-  /// Returns the server's graceful-shutdown token, when the request is
-  /// being served by a [`Server`](crate::Server).
+  /// Returns the server's drain token, when the request is being served by a
+  /// [`Server`](crate::Server).
   ///
-  /// The token is cancelled once shutdown begins. Long-polling and SSE
-  /// handlers can `tokio::select!` on it to return promptly instead of
-  /// waiting for the client to disconnect or for the drain timeout to expire.
+  /// The token is cancelled once the server starts draining: the accept
+  /// loop has stopped and in-flight connections are told to finish.
+  /// Long-polling and SSE handlers can `tokio::select!` on it to return
+  /// promptly instead of waiting for the client to disconnect or for the
+  /// drain timeout to expire.
+  ///
+  /// With a [`Server::drain_notice`](crate::Server::drain_notice), draining
+  /// starts only after the notice — see [`Request::is_ready`] for the signal
+  /// that flips first.
   ///
   /// `None` only for requests constructed manually outside a running server.
   ///
@@ -605,6 +616,23 @@ impl Request {
       .extensions()
       .get::<ShutdownSignal>()
       .map(|signal| signal.0.clone())
+  }
+
+  /// Returns `false` once the server should stop receiving traffic.
+  ///
+  /// Readiness flips when the shutdown sequence starts — before the
+  /// listener closes. With a [`Server::drain_notice`](crate::Server::drain_notice)
+  /// the server keeps serving in between, so load balancers observing
+  /// `503` responses stop routing while in-flight work completes.
+  ///
+  /// `true` for requests constructed manually outside a running server.
+  /// [`Health::ready`](crate::Health::ready) wraps this check as an endpoint.
+  pub fn is_ready(&self) -> bool {
+    self
+      .inner
+      .extensions()
+      .get::<ReadinessSignal>()
+      .is_none_or(|signal| !signal.0.is_cancelled())
   }
 
   /// Returns the shared application state set via

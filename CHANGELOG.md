@@ -7,6 +7,122 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.10.0] - 2026-12-19
+
+> **Behavior changes, read before upgrading:**
+> - **A panicking handler now returns `500` and keeps the connection alive.**
+>   Previously the panic unwound the connection task and the client got no
+>   response. The panic is logged at `error` with a `panic` field; the
+>   response is rendered by the router's error handler (`error_handler`, else
+>   `set_error_handler`, else the default generic `500`), and the next
+>   request on the same keep-alive connection is served normally. Panic
+>   payloads never reach the client. Profiles using `panic = "abort"` cannot
+>   unwind, so the guard cannot run there (the crate's own
+>   `[profile.release]` affects only its own binaries).
+> - **`Compression` now gzips streaming bodies too.** A streamed response
+>   (static files, `Body::channel`, generated output) goes out chunked
+>   without `Content-Length`; compressed responses now carry `Vary:
+>   Accept-Encoding`, `206 Partial Content` is never compressed,
+>   `text/event-stream` is skipped, and a strong `ETag` is weakened. Opt out
+>   with `Compression::builder().streaming(false).build()`.
+> - **`Response::from(anyhow::Error)` no longer returns the error text.** It
+>   goes through the error pipeline and is rendered as a generic `500` (and
+>   logged like any other server error).
+> - **`WebSocketConn::recv` sends a `1009` close frame** before returning a
+>   size-limit error (`Capacity`), instead of letting the TCP connection drop.
+> - **With `Server::drain_notice`, `Request::shutdown()` fires when draining
+>   starts** — after the notice window, not when the shutdown signal arrives.
+>   Without a notice nothing changes.
+
+### Added
+
+- **Panic containment at the service boundary** — a std-only per-poll
+  `catch_unwind` around dispatch (`futures-util` stays optional). A panicking
+  handler, endpoint, or middleware becomes a `500` rendered through the
+  router's error path (`Error::Message` with a `panic: ...` prefix), logs one
+  structured `error!` event with the payload, records
+  `http.status`/`http.duration_ms` on the request span, and leaves the
+  connection usable. `Router::dispatch` itself still propagates panics, so
+  direct handler tests see them.
+- **`anyhow::Error` through the error pipeline** — `IntoResponse for
+  anyhow::Error` and `From<anyhow::Error> for Response` route through the
+  global/per-router error renderer and log server errors; the client-visible
+  body stays the generic `500` (no detail leak).
+- **Readiness and drain notice** — `Health::live()` (`200 ok` always) and
+  `Health::ready()` (`200 ok`, then `503 shutting down`; both send
+  `Cache-Control: no-store`); `Request::is_ready()`; `Server::drain_notice(
+  duration)`: once the shutdown trigger fires, readiness flips immediately
+  while the server keeps accepting and serving for the notice window (so load
+  balancers stop routing), then the listener closes and in-flight requests
+  drain. `Server::shutdown_token()` is the trigger; without a notice the
+  drain starts immediately.
+- **HTTP/2 and HTTP/1 knobs on `Server`** — `http2_keep_alive(interval,
+  timeout)` (PINGs while a stream is open and the connection is quiet, to
+  detect dead peers mid-request), `http2_max_concurrent_streams(max)`, and
+  `http1_keep_alive(bool)`. Unset, hyper's own defaults apply.
+- **WebSocket limits** — `WebSocketLimits` (`new`, `max_message_size`,
+  `max_frame_size`, `max_write_buffer_size`; defaults match tungstenite:
+  64 MiB messages, 16 MiB frames, unlimited write buffer) and
+  `Router::websocket_with(route, limits, handler)` (plain `websocket` uses
+  the defaults). `desirable::websocket` re-exports `Message`, `CloseFrame`,
+  and `CloseCode`. Overflow closes with `1009` ("message too big") before the
+  error is returned to the handler.
+- **Streaming gzip** — with the `compression` feature, `Compression` encodes
+  `Body::Streaming` responses as well with a streaming encoder (`GzipBody`,
+  64 KiB output chunks, flush when the source is idle);
+  `Compression::builder().streaming(bool).build()` (`CompressionBuilder`,
+  `ConfiguredCompression`) exposes the switch. `Vary: Accept-Encoding` is
+  added or merged on compressed responses, strong ETags are weakened
+  (`W/"..."`), and `206` / `text/event-stream` are never compressed.
+- **CI quality gates** — `msrv` (Rust 1.88, all features and targets),
+  `docs` (`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`), `examples`
+  (workspace check + clippy), `semver-checks` (baseline: latest `v*` tag),
+  `audit` (`cargo deny check advisories --all-features`, `deny.toml`), plus
+  weekly Dependabot updates for cargo and GitHub Actions.
+- **Compile-checked documentation** — core rustdoc examples (`lib`,
+  `kernel`, `router`, `fs`) now compile (21 runnable doctests + 2 `no_run`),
+  the README quick start and eight main snippets compile and run through a
+  doctest-only module (the nine feature-gated snippets stay ignored), and
+  `tests/doc_ratchet.rs` fails if the `rust,ignore` count under `src/` grows
+  above 62.
+
+### Changed
+
+- `Compression` defaults to streaming: `Compression::new()` is
+  `Compression::builder().build()`. Eligibility rules (2xx except `206`,
+  no existing `Content-Encoding`, compressible type, 256-byte threshold for
+  buffered bodies) and `Accept-Encoding` detection are unchanged.
+- `Server::shutdown_token()` docs now describe the trigger and the readiness
+  sequence; `Request::shutdown()` documents that it fires when draining
+  starts (after `drain_notice`).
+- `examples/websocket` demonstrates `websocket_with` and `WebSocketLimits`.
+
+### Fixed
+
+- The `Metrics` in-flight gauge leaked when a handler panicked; it is now an
+  RAII drop guard and returns to zero on unwind.
+- Rustdoc warnings (`session::data` link, `error` link): `cargo doc
+  --no-deps` is warning-free and enforced in CI.
+- Removed the unused direct `mime` dependency (default dependencies 26 → 25).
+
+### Tests
+
+- `tests/panic_containment.rs` (5): keep-alive connection survives a panic;
+  middleware panics before and after `next.run`; router `error_handler`
+  renders panics; `Metrics` gauge recovers; an `anyhow::Result` handler
+  reaches the renderer.
+- `tests/compression.rs` (11): buffered, streamed, static, SSE, `206`,
+  `Vary`, ETag, threshold, opt-out, and client-disconnect cases.
+- `tests/protocol_knobs.rs` (3): h2 SETTINGS `MAX_CONCURRENT_STREAMS`, PING on
+  an open quiet stream only when enabled, h1 keep-alive off.
+- `tests/websocket_limits.rs` (2): an oversized message receives `1009`; a
+  message under the cap passes.
+- `tests/readiness.rs` (3): signal and programmatic paths run the notice
+  sequence; without a notice readiness flips with the drain.
+- `tests/doc_ratchet.rs`: the ignored-doc budget.
+
+---
+
 ## [3.9.0] - 2026-12-18
 
 ### Added
@@ -1052,3 +1168,6 @@ one dead constructor.
 [3.5.0]: https://github.com/desirable-rs/desirable/compare/v3.4.0...v3.5.0
 [3.6.0]: https://github.com/desirable-rs/desirable/compare/v3.5.0...v3.6.0
 [3.7.0]: https://github.com/desirable-rs/desirable/compare/v3.6.0...v3.7.0
+[3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
+[3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
+[3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0

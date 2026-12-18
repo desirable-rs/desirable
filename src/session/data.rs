@@ -23,8 +23,8 @@ pub(super) const DEFAULT_COOKIE_NAME: &str = "desirable_session";
 ///
 /// # Note
 ///
-/// This is the internal representation. Use [`Session`] for runtime session
-/// operations which provides additional tracking of modifications.
+/// This is the internal representation. Use [`crate::Session`] for runtime
+/// session operations which provides additional tracking of modifications.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionData {
   /// A unique identifier for the session.

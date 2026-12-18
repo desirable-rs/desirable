@@ -5,7 +5,7 @@
 //!
 //! # Quick Start
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use desirable::{Router, Result};
 //! use std::env;
 //!
@@ -34,6 +34,7 @@ pub mod body;
 pub mod cors;
 pub mod error;
 pub mod fs;
+pub mod health;
 pub mod into_response;
 pub mod kernel;
 pub mod middleware;
@@ -58,14 +59,15 @@ pub use body::{Body, BodySender, BoxError};
 pub use cors::Cors;
 pub use error::{Error, error_msg, invalid_param, missing_param, set_error_handler};
 pub use fs::{ServeDir, ServeFile, resolve_within};
+pub use health::Health;
 pub use into_response::IntoResponse;
 pub use kernel::{DynEndpoint, Endpoint, Middleware, Next};
-#[cfg(feature = "compression")]
-pub use middleware::Compression;
 pub use middleware::{
   BodyLimit, Csrf, Logger, Metrics, MetricsSnapshot, RateLimit, RequestId, RequestIdValue,
   SecurityHeaders, SessionHandle, SessionLayer, Timeout,
 };
+#[cfg(feature = "compression")]
+pub use middleware::{Compression, CompressionBuilder, ConfiguredCompression};
 pub use request::{Request, RequestBodyStream};
 pub use response::Response;
 pub use router::Router;
@@ -77,7 +79,7 @@ pub use sse::Sse;
 #[cfg(feature = "tls")]
 pub use tls::server_config_from_pem;
 #[cfg(feature = "websocket")]
-pub use websocket::{WebSocketConn, WebSocketUpgrade};
+pub use websocket::{WebSocketConn, WebSocketLimits, WebSocketUpgrade};
 
 pub use types::{AnyResult, HyperRequest, HyperResponse, Result};
 
@@ -88,7 +90,7 @@ pub use types::{AnyResult, HyperRequest, HyperResponse, Result};
 ///
 /// # Examples
 ///
-/// ```rust,ignore
+/// ```rust,no_run
 /// use desirable::{Router, Result};
 ///
 /// #[tokio::main]
@@ -105,3 +107,10 @@ pub fn new(addr: &str) -> Server {
 // re-export
 pub use hyper::header;
 pub use hyper::http;
+
+/// Compiles the README's code blocks as doctests, so their examples cannot
+/// drift from the API. The module exists only while `cargo test --doc` runs
+/// and never appears in the rendered documentation.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}

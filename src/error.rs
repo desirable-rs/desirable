@@ -7,7 +7,7 @@ type ErrorRenderer = Arc<dyn Fn(Error) -> Response + Send + Sync>;
 
 static ERROR_RENDERER: OnceLock<ErrorRenderer> = OnceLock::new();
 
-/// Sets a process-wide custom renderer for [`Error`] responses.
+/// Sets a process-wide custom renderer for [`enum@Error`] responses.
 ///
 /// Call this once at startup (e.g. from `main`) to render every handler
 /// error through your own function — typically to emit a uniform JSON error
@@ -39,20 +39,46 @@ pub fn set_error_handler(renderer: impl Fn(Error) -> Response + Send + Sync + 's
 pub(crate) fn render_error(err: Error) -> Response {
   match ERROR_RENDERER.get() {
     Some(renderer) => renderer(err),
-    None => default_render_error(err),
+    None => default_render_error(&err),
   }
 }
 
-fn default_render_error(err: Error) -> Response {
-  use hyper::StatusCode;
+/// Renders an error like [`render_error`], but without the default policy's
+/// log line. Used for panics, which the server logs with a dedicated event.
+pub(crate) fn quiet_render_error(err: Error) -> Response {
+  match ERROR_RENDERER.get() {
+    Some(renderer) => renderer(err),
+    None => default_error_response(&err),
+  }
+}
 
-  let status = err.status();
+/// Creates the error reported when a handler or middleware panics. It is a
+/// `Message` (a 500) so the error pipeline — including custom renderers —
+/// treats it like any other server error.
+pub(crate) fn panic_error(msg: &str) -> Error {
+  Error::Message {
+    msg: format!("panic: {msg}"),
+  }
+}
+
+fn default_render_error(err: &Error) -> Response {
+  let response = default_error_response(err);
   if err.is_server_error() {
     // Never leak internal details to clients; log the real error instead.
     tracing::error!(error = %err, "handler failed");
+  }
+  response
+}
+
+/// The default 4xx/5xx policy: client errors keep their message, server
+/// errors get a generic body.
+fn default_error_response(err: &Error) -> Response {
+  use hyper::StatusCode;
+
+  if err.is_server_error() {
     Response::static_text(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
   } else {
-    Response::with_status_code(status, err.to_string())
+    Response::with_status_code(err.status(), err.to_string())
   }
 }
 

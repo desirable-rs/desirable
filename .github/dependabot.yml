@@ -1,0 +1,16 @@
+version: 2
+# Weekly dependency updates for the crate, the examples workspace (it has its
+# own lockfile), and the workflow actions themselves.
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /examples
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

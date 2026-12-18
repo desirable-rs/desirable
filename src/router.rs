@@ -15,30 +15,47 @@ use std::sync::Arc;
 /// [`Router::fallback`], ...) borrow `&mut self` and return `&mut Self`, so
 /// they can be chained on a mutable router:
 ///
-/// ```rust,ignore
+/// ```rust
+/// # use desirable::http::StatusCode;
+/// # use desirable::{Logger, Request, Router, test::TestServer};
+/// # #[tokio::main]
+/// # async fn main() {
+/// # let state = ();
 /// let mut app = Router::new().with_state(state);
 /// app
 ///     .with(Logger)
 ///     .get("/", |_| async { "Home" })
-///     .get("/users/:id", |req| async {
+///     .get("/users/:id", |req: Request| async move {
 ///       let id: i32 = req.param("id").unwrap();
 ///       format!("User {}", id)
 ///     })
 ///     .fallback(|_| async { (StatusCode::NOT_FOUND, "not found") });
+/// # let server = TestServer::spawn(app).await;
+/// # assert_eq!(server.get("/").await.text(), "Home");
+/// # assert_eq!(server.get("/users/42").await.text(), "User 42");
+/// # assert_eq!(server.get("/nope").await.status(), StatusCode::NOT_FOUND);
+/// # server.shutdown().await.unwrap();
+/// # }
 /// ```
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use desirable::{Router, Result};
+/// ```rust
+/// # #[tokio::main]
+/// # async fn main() {
+/// use desirable::{Logger, Request, Router};
 ///
 /// let mut router = Router::new();
 /// router.get("/", |_| async { "Home" });
-/// router.get("/users/:id", |req| async {
+/// router.get("/users/:id", |req: Request| async move {
 ///   let id: i32 = req.param("id").unwrap();
 ///   format!("User {}", id)
 /// });
 /// router.with(Logger); // Router-wide middleware, regardless of order
+/// # let server = desirable::test::TestServer::spawn(router).await;
+/// # assert_eq!(server.get("/users/7").await.text(), "User 7");
+/// # server.shutdown().await.unwrap();
+/// # }
 /// ```
 pub struct Router {
   /// Optional path prefix for all routes in this router
@@ -188,13 +205,30 @@ impl Router {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # use desirable::{Request, Response, Router, error_msg};
+  /// # struct DbPool;
+  /// # impl DbPool {
+  /// #   fn new() -> Self {
+  /// #     Self
+  /// #   }
+  /// #   fn users(&self) -> Vec<&'static str> {
+  /// #     vec!["Alice", "Bob"]
+  /// #   }
+  /// # }
   /// let db = DbPool::new();
   /// let mut app = Router::new().with_state(db);
   /// app.get("/users", |req: Request| async move {
   ///   let db = req.state::<DbPool>().ok_or_else(|| error_msg("no state"))?;
   ///   // ...
+  /// #   Ok::<_, desirable::Error>(Response::json(db.users()))
   /// });
+  /// # let server = desirable::test::TestServer::spawn(app).await;
+  /// # assert_eq!(server.get("/users").await.text(), r#"["Alice","Bob"]"#);
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   #[must_use]
   pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
@@ -212,12 +246,28 @@ impl Router {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # use desirable::{Response, Router, error_msg, test::TestServer};
   /// let app = Router::new().error_handler(|err| {
   ///   Response::builder()
   ///     .status(err.status())
   ///     .json(serde_json::json!({ "error": err.to_string() }))
   /// });
+  /// # let mut app = app;
+  /// # app.get("/boom", |_req: desirable::Request| async {
+  /// #   Err::<String, desirable::Error>(error_msg("boom"))
+  /// # });
+  /// # let server = TestServer::spawn(app).await;
+  /// # let res = server.get("/boom").await;
+  /// # assert_eq!(res.status(), 500u16);
+  /// # assert_eq!(
+  /// #   res.json::<serde_json::Value>(),
+  /// #   serde_json::json!({ "error": "error msg \"boom\"" })
+  /// # );
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   #[must_use]
   pub fn error_handler(
@@ -237,18 +287,55 @@ impl Router {
     }
   }
 
+  /// Renders the error of a panicking request: through this router's
+  /// renderer when set, otherwise the process-wide policy without a second
+  /// log line (the server already logged the panic with a dedicated event).
+  pub(crate) fn render_panic(&self, err: crate::Error) -> Response {
+    match &self.error_handler {
+      Some(renderer) => renderer(err),
+      None => crate::error::quiet_render_error(err),
+    }
+  }
+
   /// Sets the path prefix for all routes registered on this router.
   ///
   /// Routes are prefixed at registration time, so call this before adding
   /// routes. Combined with [`Router::merge`], this enables nesting:
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::http::StatusCode;
+  /// # use desirable::{Middleware, Next, Request, Response, Result, Router, test::TestServer};
+  /// # struct Auth;
+  /// # #[async_trait::async_trait]
+  /// # impl Middleware for Auth {
+  /// #   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
+  /// #     if req.header("x-api-key").is_some() {
+  /// #       next.run(req).await
+  /// #     } else {
+  /// #       Ok(Response::builder().status(StatusCode::UNAUTHORIZED).text("sign in")?)
+  /// #     }
+  /// #   }
+  /// # }
+  /// # async fn list_users() -> &'static str {
+  /// #   "users"
+  /// # }
+  /// # #[tokio::main]
+  /// # async fn main() {
   /// let mut api = Router::new().prefix("/api");
   /// api.with(Auth);                 // scoped to api's routes on merge
-  /// api.get("/users", list_users);  // served at /api/users
+  /// api.get("/users", |_| list_users()); // served at /api/users
   ///
   /// let mut app = Router::new();
+  /// app.get("/", |_| async { "home" });
   /// app.merge(api);                // middleware is preserved
+  /// # let server = TestServer::spawn(app).await;
+  /// # // The parent's route is public; the merged one runs Auth.
+  /// # assert_eq!(server.get("/").await.status(), StatusCode::OK);
+  /// # assert_eq!(server.get("/api/users").await.status(), StatusCode::UNAUTHORIZED);
+  /// # let res = server.request_with("GET", "/api/users", &[("x-api-key", "k")], None).await;
+  /// # assert_eq!(res.text(), "users");
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   #[must_use]
   pub fn prefix(mut self, prefix: &str) -> Self {
@@ -274,8 +361,16 @@ impl Router {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # use desirable::Router;
+  /// # let mut router = Router::new();
   /// router.at(hyper::Method::GET, "/test", |_| async { "test" });
+  /// # let server = desirable::test::TestServer::spawn(router).await;
+  /// # assert_eq!(server.get("/test").await.text(), "test");
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   pub fn at(&mut self, method: hyper::Method, route: &str, dest: impl Endpoint) -> &mut Self {
     let path = match &self.prefix {
@@ -354,11 +449,20 @@ impl Router {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # use desirable::{Request, Router};
+  /// # let mut router = Router::new();
   /// router.get("/", |_| async { "Home" });
-  /// router.get("/users/:id", |req| async {
+  /// router.get("/users/:id", |req: Request| async move {
   ///   format!("User {}", req.param::<i32>("id").unwrap())
   /// });
+  /// # let server = desirable::test::TestServer::spawn(router).await;
+  /// # assert_eq!(server.get("/").await.text(), "Home");
+  /// # assert_eq!(server.get("/users/3").await.text(), "User 3");
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   pub fn get(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
     self.at(hyper::Method::GET, route, dest)
@@ -444,15 +548,17 @@ impl Router {
     self.at(hyper::Method::CONNECT, route, dest)
   }
 
-  /// Registers a WebSocket route (feature `websocket`).
+  /// Registers a WebSocket route (feature `websocket`) with the default
+  /// [`WebSocketLimits`].
   ///
   /// The handshake is validated automatically: non-WebSocket requests to
   /// this path receive `400 Bad Request`. Once upgraded, the callback
-  /// receives the established connection.
+  /// receives the established connection. Use [`Router::websocket_with`] to
+  /// cap message sizes.
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
   /// use desirable::{Router, WebSocketConn};
   /// use desirable::websocket::Message;
   ///
@@ -464,6 +570,7 @@ impl Router {
   ///     }
   ///   }
   /// });
+  /// # let _ = app;
   /// ```
   #[cfg(feature = "websocket")]
   pub fn websocket<F, Fut>(&mut self, route: &str, callback: F) -> &mut Self
@@ -471,12 +578,30 @@ impl Router {
     F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
+    self.websocket_with(route, crate::websocket::WebSocketLimits::new(), callback)
+  }
+
+  /// Registers a WebSocket route (feature `websocket`) with explicit
+  /// [`WebSocketLimits`] — the message, frame, and write-buffer caps for the
+  /// established connection.
+  #[cfg(feature = "websocket")]
+  pub fn websocket_with<F, Fut>(
+    &mut self,
+    route: &str,
+    limits: crate::websocket::WebSocketLimits,
+    callback: F,
+  ) -> &mut Self
+  where
+    F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  {
     let callback = std::sync::Arc::new(callback);
     self.get(route, move |req: crate::Request| {
       let callback = std::sync::Arc::clone(&callback);
+      let limits = limits.clone();
       async move {
         match crate::websocket::WebSocketUpgrade::from_request(&req) {
-          Ok(upgrade) => upgrade.on_upgrade(req, move |conn| callback(conn)),
+          Ok(upgrade) => upgrade.on_upgrade_with(limits, req, move |conn| callback(conn)),
           Err(response) => Ok(*response),
         }
       }
@@ -502,7 +627,8 @@ impl Router {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::{Middleware, Next, Request, Result, Router, test::TestServer};
   /// struct Logger;
   ///
   /// #[async_trait::async_trait]
@@ -513,8 +639,15 @@ impl Router {
   ///   }
   /// }
   ///
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut router = Router::new();
   /// router.get("/", |_| async { "logged" });
   /// router.with(Logger); // covers "/" even though it was registered first
+  /// # let server = TestServer::spawn(router).await;
+  /// # assert_eq!(server.get("/").await.text(), "logged");
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   pub fn with(&mut self, middleware: impl Middleware) -> &mut Self {
     self.middlewares.push(Arc::new(middleware));
@@ -532,11 +665,40 @@ impl Router {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::http::StatusCode;
+  /// # use desirable::{Middleware, Next, Request, Response, Result, Router, test::TestServer};
+  /// # struct Auth;
+  /// # #[async_trait::async_trait]
+  /// # impl Middleware for Auth {
+  /// #   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
+  /// #     if req.header("x-api-key").is_some() {
+  /// #       next.run(req).await
+  /// #     } else {
+  /// #       Ok(Response::builder().status(StatusCode::UNAUTHORIZED).text("sign in")?)
+  /// #     }
+  /// #   }
+  /// # }
+  /// # async fn list_users() -> &'static str {
+  /// #   "users"
+  /// # }
+  /// # #[tokio::main]
+  /// # async fn main() {
   /// let mut api = Router::new().prefix("/api");
   /// api.route_layer(Auth);        // explicit: only routes below are protected
-  /// api.get("/users", list_users);
-  /// app.merge(api);
+  /// api.get("/users", |_| list_users());
+  ///
+  /// let mut app = Router::new();
+  /// app.get("/", |_| async { "home" });
+  /// app.merge(api);               // Auth protects /api/users only
+  /// # let server = TestServer::spawn(app).await;
+  /// # // The parent's route is public; the merged one runs Auth.
+  /// # assert_eq!(server.get("/").await.status(), StatusCode::OK);
+  /// # assert_eq!(server.get("/api/users").await.status(), StatusCode::UNAUTHORIZED);
+  /// # let res = server.request_with("GET", "/api/users", &[("x-api-key", "k")], None).await;
+  /// # assert_eq!(res.text(), "users");
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   pub fn route_layer(&mut self, middleware: impl Middleware) -> &mut Self {
     self.route_middlewares.push(Arc::new(middleware));
@@ -552,8 +714,17 @@ impl Router {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # use desirable::{Router, ServeDir, test::TestServer};
+  /// # let mut app = Router::new();
   /// app.fallback(ServeDir::new("dist".into()).fallback("index.html"));
+  /// # // A missing `dist` answers 404: the fallback file is simply not there.
+  /// # let server = TestServer::spawn(app).await;
+  /// # assert_eq!(server.get("/missing").await.status(), 404u16);
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   pub fn fallback(&mut self, handler: impl Endpoint) -> &mut Self {
     self.not_found_handler = Box::new(handler);
@@ -573,12 +744,40 @@ impl Router {
   /// Routes from `target` keep `target`'s router-wide middleware as a scope,
   /// so nesting works even if `with` was called after the routes:
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # use desirable::http::StatusCode;
+  /// # use desirable::{Middleware, Next, Request, Response, Result, Router, test::TestServer};
+  /// # struct Auth;
+  /// # #[async_trait::async_trait]
+  /// # impl Middleware for Auth {
+  /// #   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
+  /// #     if req.header("x-api-key").is_some() {
+  /// #       next.run(req).await
+  /// #     } else {
+  /// #       Ok(Response::builder().status(StatusCode::UNAUTHORIZED).text("sign in")?)
+  /// #     }
+  /// #   }
+  /// # }
+  /// # async fn list_users() -> &'static str {
+  /// #   "users"
+  /// # }
+  /// # #[tokio::main]
+  /// # async fn main() {
   /// let mut api = Router::new().prefix("/api");
-  /// api.get("/users", list_users);
+  /// api.get("/users", |_| list_users());
   /// api.with(Auth);               // still applies to /api/users
   ///
+  /// let mut app = Router::new();
+  /// app.get("/", |_| async { "home" });
   /// app.merge(api);               // /api/users runs Auth; parent routes do not
+  /// # let server = TestServer::spawn(app).await;
+  /// # // The parent's route is public; the merged one runs Auth.
+  /// # assert_eq!(server.get("/").await.status(), StatusCode::OK);
+  /// # assert_eq!(server.get("/api/users").await.status(), StatusCode::UNAUTHORIZED);
+  /// # let res = server.request_with("GET", "/api/users", &[("x-api-key", "k")], None).await;
+  /// # assert_eq!(res.text(), "users");
+  /// # server.shutdown().await.unwrap();
+  /// # }
   /// ```
   ///
   /// The target's not-found and method-not-allowed handlers are discarded;

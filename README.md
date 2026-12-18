@@ -19,7 +19,7 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
-```rust
+```rust,no_run
 use desirable::{Router, Request, Result};
 
 #[derive(serde::Serialize)]
@@ -50,28 +50,66 @@ as a named `async fn` returning `desirable::Result`; the concrete return type
 lets inference do the rest (anonymous `async move` blocks need a
 `Result`-turbofish):
 
-```rust,ignore
+```rust
+# #[derive(serde::Serialize)]
+# struct User { id: i32, name: String }
+# async fn load_user(id: i32) -> desirable::Result<User> {
+#     Ok(User { id, name: "Alice".into() })
+# }
+# use desirable::{Request, Result, Router};
 async fn get_user(req: Request) -> Result {
     let id: i32 = req.param("id")?;
     let user = load_user(id).await?;
     Ok(desirable::Response::json(user))
 }
+# #[tokio::main]
+# async fn main() {
+# let mut app = Router::new();
 app.get("/users/:id", |req: Request| get_user(req));
+# let server = desirable::test::TestServer::spawn(app).await;
+# assert_eq!(
+#     server.get("/users/7").await.text(),
+#     r#"{"id":7,"name":"Alice"}"#
+# );
+# server.shutdown().await.unwrap();
+# }
 ```
 
 **Routing** — path parameters, all HTTP methods, trailing-slash tolerance, correct `404`/`405 + Allow` semantics. Static paths match in O(1) (exact-match index in front of the pattern tables); explicit HEAD routes are honored, and HEAD falls back to GET routes otherwise:
 
-```rust,ignore
+```rust
+# use desirable::{Request, Router, test::TestServer};
+# async fn handler(_req: Request) -> &'static str {
+#     "ok"
+# }
+# #[tokio::main]
+# async fn main() {
+# let mut app = Router::new();
 app.get("/users/:id", handler);        // GET /users/42 → 200
-app.post("/users", handler);           // GET /users/   → 200 (trailing slash tolerated)
+app.get("/users", handler);            // GET /users/  → 200 (trailing slash tolerated)
                                        // DELETE /users → 405 + Allow: GET
 app.head("/health", handler);          // explicit HEAD; HEAD /users → GET's headers, no body
+# let server = TestServer::spawn(app).await;
+# assert_eq!(server.get("/users/42").await.status(), 200u16);
+# assert_eq!(server.get("/users/").await.status(), 200u16);
+# let res = server.request_with("DELETE", "/users", &[], None).await;
+# assert_eq!(res.status(), 405u16);
+# assert!(res.header("allow").unwrap().to_str().unwrap().contains("GET"));
+# let res = server.request_with("HEAD", "/users/", &[], None).await;
+# assert_eq!(res.status(), 200u16);
+# assert_eq!(res.text(), "");
+# server.shutdown().await.unwrap();
+# }
 ```
 
 **Built-in middleware** — one line each (gzip compression behind the
 optional `compression` feature; everything else dependency-free):
 
-```rust,ignore
+```rust
+# use std::time::Duration;
+# #[tokio::main]
+# async fn main() {
+# let mut app = desirable::Router::new();
 app.with(desirable::Logger);                    // GET /users → 200 3ms (tracing)
 app.with(desirable::Cors::new());               // CORS, builder-configurable
 app.with(desirable::Timeout::new(Duration::from_secs(30)));   // → 408
@@ -79,7 +117,9 @@ app.with(desirable::BodyLimit::new(1024 * 1024));             // → 413
 app.with(desirable::RateLimit::per_second(100));              // → 429 + Retry-After
 app.with(desirable::RequestId);                  // X-Request-Id on every response
 // feature = "compression":
+# #[cfg(feature = "compression")]
 app.with(desirable::Compression::new());          // gzip eligible responses
+# }
 ```
 
 `Router::with` is **router-wide**: it applies to routes registered before
@@ -90,19 +130,54 @@ For the rare explicit registration-order scope, use `Router::route_layer`
 (which never wraps fallbacks); the 404/405 handlers themselves have ergonomic
 setters: `app.fallback(handler)` and `app.method_not_allowed(handler)`.
 
+`Compression` gzips buffered **and** streamed responses (streams go out
+chunked, without `Content-Length`), adds `Vary: Accept-Encoding`, never
+touches `206` or `text/event-stream`, and weakens a strong `ETag` on encoded
+responses. Keep streamed responses byte-exact with
+`Compression::builder().streaming(false).build()`.
+
 **Typed state** — share DB pools and config without generics:
 
-```rust,ignore
-let app = Router::new().with_state(DbPool::new());
+```rust
+# use desirable::{Request, Router};
+# struct DbPool;
+# impl DbPool {
+#     fn new() -> Self {
+#         Self
+#     }
+# }
+# #[tokio::main]
+# async fn main() {
+let mut app = Router::new().with_state(DbPool::new());
+# #[allow(dead_code)]
+# async fn handler(req: Request) -> desirable::Result {
 // in handlers (`state::<T>()` returns `Option<Arc<T>>`):
 let db = req
     .state::<DbPool>()
     .ok_or_else(|| desirable::error_msg("missing DbPool state"))?;
+# let _ = db;
+# Ok("ok".into())
+# }
+# app.get("/", handler);
+# let server = desirable::test::TestServer::spawn(app).await;
+# assert_eq!(server.get("/").await.text(), "ok");
+# server.shutdown().await.unwrap();
+# }
 ```
 
 **Static files & SPA hosting** — `ServeFile` / `ServeDir` with extension-based `Content-Type` (including `.webmanifest`, `.avif`, `.map`, `.csv`, `.md`, …), directory `index.html` fallback, path-traversal protection (with public `resolve_within` for custom endpoints), conditional requests (`ETag`, `Last-Modified`, `304`), streaming responses with exact `Content-Length`, precompressed `.gz`/`.br` sibling serving, and `Cache-Control` configuration. `ServeDir::fallback("index.html")` plus `Router::fallback` serves a SPA directly:
 
-```rust,ignore
+```rust
+# use std::path::PathBuf;
+# use desirable::{Router, ServeDir, test::TestServer};
+# #[tokio::main]
+# async fn main() {
+# let root = std::env::temp_dir().join(format!("desirable-readme-static-{}", std::process::id()));
+# std::fs::create_dir_all(root.join("dist/assets")).unwrap();
+# std::fs::write(root.join("dist/assets/app.js"), b"console.log(1)").unwrap();
+# std::fs::write(root.join("dist/index.html"), b"<h1>app</h1>").unwrap();
+# std::env::set_current_dir(&root).unwrap();
+# let mut app = Router::new();
 let dist = PathBuf::from("dist");
 app.get("/assets/*file",
     desirable::ServeDir::new(dist.join("assets"))
@@ -119,6 +194,12 @@ app.fallback(
         .cache_control("no-cache")
         .cache_control_for("index.html", "no-cache, no-store, must-revalidate"),
 );
+# let server = TestServer::spawn(app).await;
+# assert_eq!(server.get("/assets/app.js").await.text(), "console.log(1)");
+# assert_eq!(server.get("/nope").await.text(), "<h1>app</h1>");
+# server.shutdown().await.unwrap();
+# let _ = std::fs::remove_dir_all(&root);
+# }
 ```
 
 `ServeDir::cache_control_for(pattern, value)` matches the **actual served
@@ -137,9 +218,11 @@ and shutdown detection. `send_data`/`heartbeat` return `false` once the
 client disconnected (the response body was dropped) or shutdown began, so a
 producer loop can simply `break`:
 
-```rust,ignore
+```rust
+# #[tokio::main]
+# async fn main() {
 use desirable::{Request, Sse};
-
+# let mut app = desirable::Router::new();
 app.get("/events", |req: Request| async move {
     let (sse, response) = Sse::new(&req, 16);
     tokio::spawn(async move {
@@ -156,6 +239,8 @@ app.get("/events", |req: Request| async move {
     Ok::<_, desirable::Error>(response)
 });
 // Raw/channel bodies: desirable::Response::event_stream(body)
+# let _ = app;
+# }
 ```
 
 **File uploads & request streaming** — consume request bodies chunk by chunk
@@ -184,7 +269,11 @@ let stream = req.body_stream();                             // chunk stream
 ```
 
 **WebSocket** (feature `websocket`) — handshake, upgrade, and connection
-wrapper handled by the framework:
+wrapper handled by the framework. `Router::websocket_with(path, limits,
+handler)` caps message, frame, and write-buffer sizes through
+`WebSocketLimits` (defaults match tungstenite: 64 MiB messages, 16 MiB
+frames); an oversized message is answered with a `1009` close frame before
+`recv` returns the error. `app.websocket(path, handler)` uses the defaults.
 
 ```rust,ignore
 // features = ["websocket"]
@@ -248,7 +337,7 @@ desirable::Server::try_bind("0.0.0.0:3000")?
 let ip = req.client_ip();
 ```
 
-**Sensible errors** — client mistakes map to `400`, oversized bodies to `413`; `5xx` bodies never leak internals (they're logged instead). Render errors your way globally with `set_error_handler(|err| ...)`, or per router with `Router::new().error_handler(|err| ...)` (isolated across routers and tests).
+**Sensible errors** — client mistakes map to `400`, oversized bodies to `413`; `5xx` bodies never leak internals (they're logged instead). Render errors your way globally with `set_error_handler(|err| ...)`, or per router with `Router::new().error_handler(|err| ...)` (isolated across routers and tests). A panicking handler or middleware is caught at the service boundary: it logs one structured `error!` event, renders through the same error handler (as `Error::Message` with a `panic: ...` prefix), and the keep-alive connection stays usable for the next request. Handlers may also return `anyhow::Result` directly — the error takes the same pipeline and its text never reaches the client.
 
 **Safe by default** — request bodies are capped at 2 MiB (`413` beyond), so one huge upload can't exhaust memory. Raise or lower it per server (`server.body_limit(16 * 1024 * 1024)`, `server.no_body_limit()`) or per route with the `BodyLimit` middleware, which overrides the server default. Optionally cap concurrent connections (`server.max_connections(10_000)` — overflow is closed fail-fast). Every request is also wrapped in a `tracing` span carrying `http.method`/`http.path`/`http.request_id`, so handler logs are auto-correlated.
 
@@ -275,18 +364,42 @@ req.session().lock().unwrap().regenerate_id();
 
 **Graceful shutdown** — Ctrl+C **and** SIGTERM stop the accept loop, let in-flight requests finish (configurable drain timeout, default 10s), then exit. `Server::shutdown_token()` exposes the same token for orchestration; `req.shutdown()` injects it into handlers so long-poll/SSE handlers can exit immediately via `tokio::select!` instead of waiting for clients to disconnect:
 
-```rust,ignore
+```rust,no_run
+# use desirable::{Request, Router, Server};
+# async fn wait_for_event() -> &'static str {
+#     "event"
+# }
+# #[tokio::main]
+# async fn main() -> desirable::Result<()> {
+# let app = Router::new();
+# let server = Server::try_bind("127.0.0.1:0")?;
+# let my_signal = std::future::pending::<()>();
 server.run(app).await?;                    // graceful on Ctrl+C / SIGTERM
+# let app = Router::new();
 server.run_with_shutdown(app, my_signal).await?;   // programmable
 let token = server.shutdown_token();       // cancel to trigger shutdown
-
+# let _ = token;
+# Ok(())
+# }
+# async fn long_poll(req: Request) -> desirable::Result {
 // In a long-poll handler:
 let shutdown = req.shutdown().expect("served by Server");
 tokio::select! {
     _ = shutdown.cancelled() => return Ok(desirable::Response::builder().text("")?),
     event = wait_for_event() => return Ok(desirable::Response::body(event)?),
 }
+# Ok("".into())
+# }
 ```
+
+For orchestrators, `Health::live()` is a liveness endpoint (`200 ok`,
+always) and `Health::ready()` a readiness endpoint (`200 ok`, then
+`503 shutting down`; both send `Cache-Control: no-store`).
+`Server::drain_notice(duration)` keeps the server accepting and serving for
+that window after the shutdown trigger fires — long enough for probes to see
+`503` and load balancers to stop routing — while `Request::is_ready()` already
+reports `false`; then the listener closes and the remaining requests drain.
+Without a notice, readiness flips with the drain.
 
 Connection errors are classified: expected client disconnects
 (`IncompleteMessage`, closed/reset/broken-pipe, client timeouts) log at
@@ -308,6 +421,12 @@ desirable::Server::bind_unix("/tmp/app.sock")           // UDS instead of TCP
 server.run_tcp_listener(app, listener).await?;          // pre-bound listener
 ```
 
+Protocol knobs on `Server`: `http1_keep_alive(false)` closes HTTP/1
+connections after one response; `http2_keep_alive(interval, timeout)` sends
+PINGs while an h2 stream is open and the connection is quiet (dead-peer
+detection during long requests); `http2_max_concurrent_streams(n)` caps
+concurrent streams per connection. Unset, hyper's defaults apply.
+
 **Observability** — every request runs in a `tracing` span that carries
 `http.method`, `http.path`, `http.request_id`, and, on completion,
 `http.status` + `http.duration_ms` — so one span is the full request record
@@ -327,10 +446,23 @@ app.get("/metrics", move |_| {
 **Testing** — `desirable::test` spawns your router on an ephemeral port and
 speaks real HTTP to it; zero extra dependencies. `spawn_with` configures the
 `Server` before binding, and `request_with` sends headers for auth/cookie
-tests:
+tests. In a real test module the function below carries `#[tokio::test]`:
 
-```rust,ignore
-#[tokio::test]
+```rust
+# use desirable::http::StatusCode;
+# use desirable::{Middleware, Next, Request, Response, Result};
+# struct RequireApiKey;
+# #[async_trait::async_trait]
+# impl Middleware for RequireApiKey {
+#     async fn handle(&self, req: Request, next: Next<'_>) -> Result {
+#         if req.header("x-api-key").is_some() {
+#             next.run(req).await
+#         } else {
+#             Ok(Response::builder().status(StatusCode::UNAUTHORIZED).text("sign in")?)
+#         }
+#     }
+# }
+// `#[tokio::test]` provides this runtime in a test module.
 async fn protected_route() {
     let mut app = desirable::Router::new();
     app.with(RequireApiKey)                  // any Middleware
@@ -353,6 +485,10 @@ async fn protected_route() {
 
     server.shutdown().await.unwrap();
 }
+# #[tokio::main]
+# async fn main() {
+#     protected_route().await;
+# }
 ```
 
 Router registration and middleware methods return `&mut Self`, so a mutable
@@ -374,16 +510,16 @@ desirable = "3"
 
 - [docs.rs/desirable](https://docs.rs/desirable) — full API reference
 - [CHANGELOG](CHANGELOG.md) — release notes for every version
-- [ROADMAP](ROADMAP.md) — what shipped, what is deliberately deferred, and why
+- [ROADMAP](ROADMAP.md) — what shipped, what comes next, what is deliberately deferred, and why
 - [examples/](examples/) — one focused runnable demo per feature: SSE, sessions, static files, middleware tour, WebSocket, TLS
 
 ## Performance
 
 The release profile ships with LTO, `opt-level = "z"`, and stripped binaries.
-Default builds pull in 26 dependencies (32 entries with the optional
-`compression`/`websocket`/`tls` feature subtrees — every convenience feature
-is cargo-feature gated, and each gated dependency is mature and widely
-audited). Static routes match in O(1); parameterized routes use
+Default builds pull in 25 dependencies (31 entries including the optional
+`compression`/`websocket`/`tls`/`multipart` feature subtrees — every
+convenience feature is cargo-feature gated, and each gated dependency is
+mature and widely audited). Static routes match in O(1); parameterized routes use
 `route_recognizer`. `cargo bench` runs the router/response microbenchmarks
 plus `middleware_overhead`, which measures the middleware chain's per-layer
 cost (~38 ns/layer — the evidence behind keeping the `dyn Middleware` trait

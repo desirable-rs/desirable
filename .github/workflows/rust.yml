@@ -28,3 +28,81 @@ jobs:
       run: cargo clippy --all-targets --all-features -- -D warnings
     - name: Formatting
       run: cargo fmt --check
+
+  # The declared `rust-version` must stay true: every feature and target is
+  # checked on the minimum supported toolchain.
+  msrv:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.88
+    - name: Check on the minimum supported Rust version
+      run: cargo check --all-features --all-targets
+
+  # Rustdoc must stay warning-free, so broken links and ambiguous paths fail
+  # the build instead of accumulating.
+  docs:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build documentation
+      run: cargo doc --no-deps
+      env:
+        RUSTDOCFLAGS: -D warnings
+
+  # The runnable examples are a separate workspace; keep them compiling and
+  # clippy-clean.
+  examples:
+
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: examples
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Check the examples workspace
+      run: cargo check --workspace --all-targets
+    - name: Clippy on the examples workspace
+      run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # A minor release must not change the public API in a breaking way. The
+  # baseline is the latest release tag reachable from the current commit.
+  semver-checks:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: taiki-e/install-action@cargo-semver-checks
+    - name: Check the public API against the latest release
+      run: |
+        baseline="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+        if [ -z "$baseline" ]; then
+          echo "No release tag found; skipping."
+          exit 0
+        fi
+        echo "Baseline: $baseline"
+        cargo semver-checks --all-features --baseline-rev "$baseline"
+
+  # Known vulnerabilities in the dependency tree fail the build; unmaintained
+  # and yanked crates only warn (see deny.toml).
+  audit:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: EmbarkStudios/cargo-deny-action@v2
+      with:
+        command-arguments: --all-features advisories

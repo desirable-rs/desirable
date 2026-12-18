@@ -37,6 +37,17 @@ struct MetricsState {
   duration_us: AtomicU64,
 }
 
+/// Releases the in-flight gauge when dropped — on every exit path, including
+/// a panic unwinding through the request chain (the server turns it into a
+/// 500 and keeps running, so the gauge must not leak).
+struct InFlight(Arc<MetricsState>);
+
+impl Drop for InFlight {
+  fn drop(&mut self) {
+    self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+  }
+}
+
 /// Zero-dependency request-counting middleware.
 ///
 /// Global counters (atomics — no locks): total requests, responses per
@@ -140,12 +151,12 @@ impl Middleware for Metrics {
     let state = &self.state;
     state.requests.fetch_add(1, Ordering::Relaxed);
     state.in_flight.fetch_add(1, Ordering::Relaxed);
+    let _in_flight = InFlight(Arc::clone(&self.state));
     let start = Instant::now();
 
     let result = next.run(req).await;
     let duration_us = start.elapsed().as_micros() as u64;
 
-    state.in_flight.fetch_sub(1, Ordering::Relaxed);
     state.duration_us.fetch_add(duration_us, Ordering::Relaxed);
     match &result {
       Ok(res) => self.classify(res.status()),

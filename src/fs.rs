@@ -116,11 +116,23 @@ fn is_safe_relative(path: &Path) -> bool {
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use desirable::{ServeFile, Router};
+/// ```rust
+/// # #[tokio::main]
+/// # async fn main() {
+/// # use desirable::test::TestServer;
+/// # let root = std::env::temp_dir().join(format!("desirable-doc-serve-file-{}", std::process::id()));
+/// # std::fs::create_dir_all(root.join("static")).unwrap();
+/// # std::fs::write(root.join("static/favicon.ico"), b"icon").unwrap();
+/// # std::env::set_current_dir(&root).unwrap();
+/// use desirable::{Router, ServeFile};
 ///
 /// let mut router = Router::new();
 /// router.get("/favicon.ico", ServeFile::new("static/favicon.ico".into()));
+/// # let server = TestServer::spawn(router).await;
+/// # assert_eq!(server.get("/favicon.ico").await.text(), "icon");
+/// # server.shutdown().await.unwrap();
+/// # let _ = std::fs::remove_dir_all(&root);
+/// # }
 /// ```
 pub struct ServeFile {
   /// The path to the file to serve
@@ -149,8 +161,11 @@ impl ServeFile {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
-  /// ServeFile::new(path).cache_control("public, max-age=3600")
+  /// ```rust
+  /// # use desirable::ServeFile;
+  /// # let path = std::path::PathBuf::from("app.js");
+  /// let file = ServeFile::new(path).cache_control("public, max-age=3600");
+  /// # let _ = file;
   /// ```
   #[must_use]
   pub fn cache_control(mut self, value: &str) -> Self {
@@ -799,11 +814,23 @@ async fn open_for_serve(
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use desirable::{ServeDir, Router};
+/// ```rust
+/// # #[tokio::main]
+/// # async fn main() {
+/// # use desirable::test::TestServer;
+/// # let root = std::env::temp_dir().join(format!("desirable-doc-serve-dir-{}", std::process::id()));
+/// # std::fs::create_dir_all(root.join("static/assets")).unwrap();
+/// # std::fs::write(root.join("static/assets/app.css"), b"body{}").unwrap();
+/// # std::env::set_current_dir(&root).unwrap();
+/// use desirable::{Router, ServeDir};
 ///
 /// let mut router = Router::new();
 /// router.get("/assets/*file", ServeDir::new("static/assets".into()));
+/// # let server = TestServer::spawn(router).await;
+/// # assert_eq!(server.get("/assets/app.css").await.text(), "body{}");
+/// # server.shutdown().await.unwrap();
+/// # let _ = std::fs::remove_dir_all(&root);
+/// # }
 /// ```
 ///
 /// With this configuration, a request to `/assets/js/app.js` would serve
@@ -855,8 +882,11 @@ impl ServeDir {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
-  /// ServeDir::new(dir).cache_control("public, max-age=31536000, immutable")
+  /// ```rust
+  /// # use desirable::ServeDir;
+  /// # let dir = std::path::PathBuf::from("dist");
+  /// let static_files = ServeDir::new(dir).cache_control("public, max-age=31536000, immutable");
+  /// # let _ = static_files;
   /// ```
   #[must_use]
   pub fn cache_control(mut self, value: &str) -> Self {
@@ -878,11 +908,14 @@ impl ServeDir {
   ///
   /// # Example
   ///
-  /// ```rust,ignore
-  /// ServeDir::new(dist)
+  /// ```rust
+  /// # use desirable::ServeDir;
+  /// # let dist = std::path::PathBuf::from("dist");
+  /// let assets = ServeDir::new(dist)
   ///     .cache_control("no-cache")
   ///     .cache_control_for("assets/*", "public, max-age=31536000, immutable")
-  ///     .cache_control_for("index.html", "no-cache, no-store, must-revalidate")
+  ///     .cache_control_for("index.html", "no-cache, no-store, must-revalidate");
+  /// # let _ = assets;
   /// ```
   ///
   /// # Panics
@@ -953,7 +986,16 @@ impl ServeDir {
   /// Typically combined with [`Router::fallback`](crate::Router::fallback),
   /// which mounts a `ServeDir` on all unmatched paths:
   ///
-  /// ```rust,ignore
+  /// ```rust
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # use desirable::{Router, ServeDir, test::TestServer};
+  /// # use std::path::PathBuf;
+  /// # let root = std::env::temp_dir().join(format!("desirable-doc-spa-{}", std::process::id()));
+  /// # std::fs::create_dir_all(root.join("dist/assets")).unwrap();
+  /// # std::fs::write(root.join("dist/assets/app.js"), b"console.log(1)").unwrap();
+  /// # std::fs::write(root.join("dist/index.html"), b"<h1>app</h1>").unwrap();
+  /// # std::env::set_current_dir(&root).unwrap();
   /// let dist = PathBuf::from("dist");
   /// let mut app = Router::new();
   /// app.get(
@@ -962,6 +1004,18 @@ impl ServeDir {
   ///     .cache_control("public, max-age=31536000, immutable"),
   /// );
   /// app.fallback(ServeDir::new(dist.clone()).fallback("index.html"));
+  /// # let server = TestServer::spawn(app).await;
+  /// # // Unknown paths resolve from dist; missing files serve index.html.
+  /// # let res = server.get("/assets/app.js").await;
+  /// # assert_eq!(
+  /// #   res.header("cache-control").unwrap(),
+  /// #   "public, max-age=31536000, immutable"
+  /// # );
+  /// # assert_eq!(res.text(), "console.log(1)");
+  /// # assert_eq!(server.get("/dashboard").await.text(), "<h1>app</h1>");
+  /// # server.shutdown().await.unwrap();
+  /// # let _ = std::fs::remove_dir_all(&root);
+  /// # }
   /// ```
   ///
   /// In fallback position (outside a `*file` route) the directory resolves

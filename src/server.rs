@@ -6,6 +6,7 @@ use hyper::service::Service;
 use hyper_util::rt::TokioIo;
 use hyper_util::rt::TokioTimer;
 use ipnet::IpNet;
+use std::any::Any;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -87,8 +88,12 @@ pub(crate) struct Svc {
   pub(crate) tracker: Arc<TaskTracker>,
   /// Server-level default request-body limit (`None` = unlimited)
   pub(crate) body_limit: Option<usize>,
-  /// Server-wide shutdown token exposed to handlers via `Request::shutdown`.
+  /// Cancelled once the server starts draining; exposed to handlers through
+  /// `Request::shutdown`.
   pub(crate) shutdown: CancellationToken,
+  /// Cancelled as soon as the server should stop receiving traffic; read by
+  /// `Request::is_ready`.
+  pub(crate) ready: CancellationToken,
 }
 
 impl Service<HyperRequest> for Svc {
@@ -103,6 +108,7 @@ impl Service<HyperRequest> for Svc {
     let tracker = Arc::clone(&self.tracker);
     let body_limit = self.body_limit;
     let shutdown = self.shutdown.clone();
+    let ready = self.ready.clone();
     let res = async move {
       dispatch(
         req,
@@ -111,6 +117,7 @@ impl Service<HyperRequest> for Svc {
         tracker,
         body_limit,
         shutdown,
+        ready,
         router,
       )
       .await
@@ -157,11 +164,16 @@ fn request_span(method: &hyper::Method, path: &str, request_id: Option<&str>) ->
 /// * `trusted_proxies` - Proxy networks trusted to set `X-Forwarded-For`
 /// * `tracker` - Connection task tracker
 /// * `body_limit` - Server-level default request-body limit
+/// * `shutdown` - Cancelled once draining starts (drives `Request::shutdown`)
+/// * `ready` - Cancelled once the server should stop receiving traffic
 /// * `router` - The application router
 ///
 /// # Returns
 ///
 /// The hyper response or an error
+// Each argument is a per-connection copy made by `Svc::call`; bundling them
+// into a struct would only move the same list of clones one level up.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
   req: HyperRequest,
   remote_addr: Option<Arc<SocketAddr>>,
@@ -169,6 +181,7 @@ async fn dispatch(
   tracker: Arc<TaskTracker>,
   body_limit: Option<usize>,
   shutdown: CancellationToken,
+  ready: CancellationToken,
   router: Arc<Router>,
 ) -> Result<HyperResponse> {
   let mut req = req;
@@ -176,6 +189,9 @@ async fn dispatch(
   req
     .extensions_mut()
     .insert(crate::request::ShutdownSignal(shutdown));
+  req
+    .extensions_mut()
+    .insert(crate::request::ReadinessSignal(ready));
   // Server-level default body limit. An explicit `BodyLimit` middleware,
   // installed later in the chain, replaces this value via its own insert.
   if let Some(max) = body_limit {
@@ -200,20 +216,66 @@ async fn dispatch(
   let started = std::time::Instant::now();
   // A propagated `Err` (middleware failure, invalid status code, ...) is
   // rendered like any other error — returning it raw would close the
-  // connection with no response at all.
+  // connection with no response at all. A panic is caught at this boundary
+  // too, so a bug in one handler costs a 500, not the connection: hyper
+  // receives a normal response and keeps serving. (The chain borrows the
+  // router and its middleware, hence `AssertUnwindSafe`; unwinding leaves
+  // nothing of the framework's own state behind in the request path.)
   let fut = router.dispatch(req.into(), remote_addr);
-  let response = match fut.instrument(span.clone()).await {
-    Ok(resp) => resp,
-    Err(err) => router.render_error(err),
+  let outcome = catch_panic(fut.instrument(span.clone())).await;
+  let (response, panic) = match outcome {
+    Ok(Ok(resp)) => (resp, None),
+    Ok(Err(err)) => (router.render_error(err), None),
+    Err(payload) => {
+      let msg = panic_message(payload.as_ref());
+      let response = router.render_panic(crate::error::panic_error(msg));
+      (response, Some(msg.to_string()))
+    }
   };
   // Enrich the span with the outcome, so structured subscribers see every
   // request as one complete record (method, path, request id, status, time).
+  // A panic is logged here, inside the request span, exactly once.
   {
     let _entered = span.enter();
+    if let Some(msg) = panic {
+      tracing::error!(panic = %msg, "request handler panicked");
+    }
     span.record("http.status", response.status().as_u16());
     span.record("http.duration_ms", started.elapsed().as_millis() as u64);
   }
   Ok(response.inner)
+}
+
+/// Awaits `fut`, turning a panic inside it into `Err(payload)`.
+///
+/// std has no `catch_unwind` for futures (`futures-util` has, but it is an
+/// optional dependency here), so every poll is wrapped by hand: no extra
+/// allocation, no extra task.
+async fn catch_panic<F: Future>(fut: F) -> std::result::Result<F::Output, Box<dyn Any + Send>> {
+  // Pinned into this async function's own state, so it stays put across polls.
+  let mut fut = std::pin::pin!(fut);
+  std::future::poll_fn(move |cx| {
+    // The chain borrows the router and its middleware, hence `AssertUnwindSafe`.
+    let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx)));
+    match polled {
+      Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+      Ok(Poll::Pending) => Poll::Pending,
+      Err(payload) => Poll::Ready(Err(payload)),
+    }
+  })
+  .await
+}
+
+/// Extracts the message carried by a panic payload: `&'static str` or
+/// `String` as-is, a placeholder for anything else.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+  if let Some(msg) = payload.downcast_ref::<&'static str>() {
+    msg
+  } else if let Some(msg) = payload.downcast_ref::<String>() {
+    msg.as_str()
+  } else {
+    "non-string panic payload"
+  }
 }
 
 /// Resolves the real client IP: the first non-trusted address walking the
@@ -295,6 +357,13 @@ pub struct Server {
   trusted_proxies: Vec<IpNet>,
   /// Maximum time to wait for the client to send complete request headers
   header_read_timeout: Option<Duration>,
+  /// HTTP/2 keep-alive PING interval and acknowledgement timeout
+  /// (`None` = disabled, hyper's default)
+  http2_keep_alive: Option<(Duration, Duration)>,
+  /// HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` (`None` = hyper's default, 200)
+  http2_max_concurrent_streams: Option<u32>,
+  /// HTTP/1 keep-alive (`None` = enabled, hyper's default)
+  http1_keep_alive: Option<bool>,
   /// Default request-body limit for handlers that buffer the body
   body_limit: Option<usize>,
   /// Hard cap on concurrent connections (`None` = unbounded)
@@ -302,9 +371,12 @@ pub struct Server {
   /// TLS configuration (feature `tls`)
   #[cfg(feature = "tls")]
   tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
-  /// Server-wide shutdown token, cloned into every request extension and
-  /// cancelled when shutdown begins.
+  /// The public shutdown trigger, exposed through
+  /// [`Server::shutdown_token`]. Cancelling it starts the shutdown sequence.
   shutdown: CancellationToken,
+  /// How long the server keeps serving after the trigger while already
+  /// reporting unready (see [`Server::drain_notice`]). Zero means none.
+  drain_notice: Duration,
   /// Optional observer invoked for every connection error (including benign
   /// client disconnects), alongside the framework's level-based logging.
   on_connection_error: Option<ConnectionErrorHandler>,
@@ -332,18 +404,27 @@ impl Server {
   /// of panicking when the address string is invalid.
   pub fn try_bind(addr: &str) -> Result<Self> {
     let addr: SocketAddr = addr.parse()?;
-    Ok(Server {
-      target: BindTarget::Tcp(addr),
+    Ok(Self::with_target(BindTarget::Tcp(addr)))
+  }
+
+  /// Creates a server with default settings bound to `target`.
+  fn with_target(target: BindTarget) -> Self {
+    Server {
+      target,
       drain_timeout: DEFAULT_DRAIN_TIMEOUT,
       trusted_proxies: Vec::new(),
       header_read_timeout: None,
+      http2_keep_alive: None,
+      http2_max_concurrent_streams: None,
+      http1_keep_alive: None,
       body_limit: Some(DEFAULT_BODY_LIMIT),
       max_connections: None,
       #[cfg(feature = "tls")]
       tls: None,
       shutdown: CancellationToken::new(),
+      drain_notice: Duration::ZERO,
       on_connection_error: None,
-    })
+    }
   }
 
   /// Creates a new server bound to a Unix domain socket (unix only).
@@ -352,18 +433,7 @@ impl Server {
   #[cfg(unix)]
   #[must_use]
   pub fn bind_unix(path: impl Into<PathBuf>) -> Self {
-    Server {
-      target: BindTarget::Unix(path.into()),
-      drain_timeout: DEFAULT_DRAIN_TIMEOUT,
-      trusted_proxies: Vec::new(),
-      header_read_timeout: None,
-      body_limit: Some(DEFAULT_BODY_LIMIT),
-      max_connections: None,
-      #[cfg(feature = "tls")]
-      tls: None,
-      shutdown: CancellationToken::new(),
-      on_connection_error: None,
-    }
+    Self::with_target(BindTarget::Unix(path.into()))
   }
 
   /// Returns the TCP address this server binds to, when configured for TCP.
@@ -375,11 +445,12 @@ impl Server {
     }
   }
 
-  /// Returns the server's graceful-shutdown token.
+  /// Returns the server's shutdown trigger as a `CancellationToken`.
   ///
-  /// Cancelling the returned token triggers the same graceful shutdown as
-  /// Ctrl+C/SIGTERM: the accept loop stops, in-flight connections drain, and
-  /// handlers can observe the same token via
+  /// Cancelling the returned token starts the same shutdown sequence as
+  /// Ctrl+C/SIGTERM: readiness flips first (see
+  /// [`Server::drain_notice`]), then the accept loop stops, in-flight
+  /// connections drain, and handlers observe the drain through
   /// [`Request::shutdown`](crate::Request::shutdown). Clone it freely.
   ///
   /// A `Server` instance owns one token for its lifetime; run each server
@@ -387,6 +458,30 @@ impl Server {
   #[must_use]
   pub fn shutdown_token(&self) -> CancellationToken {
     self.shutdown.clone()
+  }
+
+  /// Keeps serving for `notice` after the shutdown trigger, while already
+  /// reporting unready.
+  ///
+  /// The shutdown sequence becomes: flip readiness —
+  /// [`Health::ready`](crate::Health::ready) answers `503` and
+  /// [`Request::is_ready`](crate::Request::is_ready) is `false` — keep
+  /// accepting and serving for `notice`, then stop accepting and drain as
+  /// usual. Load balancers that probe readiness stop routing during the
+  /// notice, so few or no requests arrive at a closing listener; long-poll
+  /// handlers keep running because [`Request::shutdown`](crate::Request::shutdown)
+  /// fires only when draining starts.
+  ///
+  /// Pick a little longer than the probe interval times the number of failed
+  /// probes your balancer needs (commonly a few seconds). Default: none —
+  /// readiness flips at the moment of shutdown.
+  ///
+  /// The notice applies whichever way the sequence starts (signal, or
+  /// cancelling [`Server::shutdown_token`]).
+  #[must_use]
+  pub fn drain_notice(mut self, notice: Duration) -> Self {
+    self.drain_notice = notice;
+    self
   }
 
   /// Registers an observer invoked for every connection-level error, after
@@ -430,6 +525,44 @@ impl Server {
   #[must_use]
   pub fn http1_header_read_timeout(mut self, timeout: Duration) -> Self {
     self.header_read_timeout = Some(timeout);
+    self
+  }
+
+  /// Enables or disables HTTP/1 keep-alive. With keep-alive off every
+  /// response carries `Connection: close` and the connection ends after one
+  /// request — the standard mitigation for a client pool that holds idle
+  /// connections for too long.
+  ///
+  /// Default: enabled.
+  #[must_use]
+  pub fn http1_keep_alive(mut self, yes: bool) -> Self {
+    self.http1_keep_alive = Some(yes);
+    self
+  }
+
+  /// Enables HTTP/2 keep-alive: a PING frame every `interval` while a stream
+  /// is open and the connection has been quiet, with the connection closed
+  /// when a PING is not acknowledged within `timeout`.
+  ///
+  /// This keeps long-lived streams (server-sent events, long polling, slow
+  /// downloads) alive through proxies and load balancers with idle timeouts.
+  /// hyper never pings a connection without open streams, so this does not
+  /// keep unused connections open.
+  ///
+  /// Default: disabled.
+  #[must_use]
+  pub fn http2_keep_alive(mut self, interval: Duration, timeout: Duration) -> Self {
+    self.http2_keep_alive = Some((interval, timeout));
+    self
+  }
+
+  /// Caps the number of concurrent streams on each HTTP/2 connection
+  /// (`SETTINGS_MAX_CONCURRENT_STREAMS`), bounding per-connection fan-out.
+  ///
+  /// Default: hyper's 200.
+  #[must_use]
+  pub fn http2_max_concurrent_streams(mut self, max: u32) -> Self {
+    self.http2_max_concurrent_streams = Some(max);
     self
   }
 
@@ -601,7 +734,18 @@ impl Server {
     info!("Listening on {}", listener.describe());
     let router = Arc::new(router);
     let tracker = Arc::new(TaskTracker::new());
-    let shutdown = self.shutdown.clone();
+
+    // Three tokens drive a shutdown:
+    // - `trigger` is the public `Server::shutdown_token()`. Cancelling it, or
+    //   the signal firing, starts the sequence.
+    // - `unready` is a child of `trigger`: readiness probes fail from here on.
+    // - `stop` ends the accept loop and starts the drain. With a drain notice
+    //   it is cancelled only after the notice, so load balancers stop routing
+    //   while the server still serves.
+    let trigger = self.shutdown.clone();
+    let unready = trigger.child_token();
+    let stop = CancellationToken::new();
+    let notice = self.drain_notice;
     let trusted = Arc::new(self.trusted_proxies.clone());
     let connection_permits = self
       .max_connections
@@ -609,32 +753,59 @@ impl Server {
     let config = ConnConfig {
       body_limit: self.body_limit,
       header_read_timeout: self.header_read_timeout,
+      http2_keep_alive: self.http2_keep_alive,
+      http2_max_concurrent_streams: self.http2_max_concurrent_streams,
+      http1_keep_alive: self.http1_keep_alive,
+      ready: unready.clone(),
       connection_permits,
       #[cfg(feature = "tls")]
       tls_acceptor: self.tls_acceptor(),
       on_connection_error: self.on_connection_error.clone(),
     };
 
-    let mut accept_result: Result<()> = Ok(());
-    tokio::select! {
-      result = accept_loop(
-        listener,
-        router,
-        Arc::clone(&tracker),
-        shutdown.clone(),
-        Arc::clone(&trusted),
-        config,
-      ) => {
-        if result.is_ok() && shutdown.is_cancelled() {
-          info!("Shutdown signal received, draining connections...");
-        }
-        accept_result = result;
+    let mut accept = std::pin::pin!(accept_loop(
+      listener,
+      router,
+      Arc::clone(&tracker),
+      stop.clone(),
+      Arc::clone(&trusted),
+      config,
+    ));
+    let mut accept_result: Option<Result<()>> = None;
+    let triggered = tokio::select! {
+      result = accept.as_mut() => {
+        accept_result = Some(result);
+        false
       }
       _ = signal => {
-        info!("Shutdown signal received, draining connections...");
-        shutdown.cancel();
+        trigger.cancel();
+        true
       }
+      _ = trigger.cancelled() => true,
+    };
+
+    if triggered {
+      if !notice.is_zero() {
+        info!(
+          notice = ?notice,
+          "Shutdown signal received: reporting unready while routes drain"
+        );
+        // Keep accepting and serving through the notice.
+        tokio::select! {
+          result = accept.as_mut() => { accept_result = Some(result); }
+          _ = tokio::time::sleep(notice) => {}
+        }
+      }
+      info!("Draining connections...");
     }
+    // Stop accepting and tell the connections to finish. Also reached when
+    // the accept loop failed on its own: its in-flight connections then
+    // drain properly instead of lingering until the drain timeout.
+    stop.cancel();
+    let accept_result = match accept_result {
+      Some(result) => result,
+      None => accept.as_mut().await,
+    };
 
     tracker.close();
     match tokio::time::timeout(self.drain_timeout, tracker.wait()).await {
@@ -818,6 +989,11 @@ where
 struct ConnConfig {
   body_limit: Option<usize>,
   header_read_timeout: Option<Duration>,
+  http2_keep_alive: Option<(Duration, Duration)>,
+  http2_max_concurrent_streams: Option<u32>,
+  http1_keep_alive: Option<bool>,
+  /// Cancelled once the server should stop receiving traffic.
+  ready: CancellationToken,
   connection_permits: Option<Arc<Semaphore>>,
   #[cfg(feature = "tls")]
   tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
@@ -825,18 +1001,22 @@ struct ConnConfig {
 }
 
 /// Accepts connections in a loop until the listener is closed, an error
-/// occurs, or the shutdown token is cancelled.
+/// occurs, or `stop` is cancelled.
 async fn accept_loop<L: Listener>(
   listener: L,
   router: Arc<Router>,
   tracker: Arc<TaskTracker>,
-  shutdown: CancellationToken,
+  stop: CancellationToken,
   trusted: Arc<Vec<IpNet>>,
   config: ConnConfig,
 ) -> Result<()> {
   let ConnConfig {
     body_limit,
     header_read_timeout,
+    http2_keep_alive,
+    http2_max_concurrent_streams,
+    http1_keep_alive,
+    ready,
     connection_permits,
     #[cfg(feature = "tls")]
     tls_acceptor,
@@ -862,7 +1042,7 @@ async fn accept_loop<L: Listener>(
           Err(err) => return Err(err.into()),
         }
       }
-      _ = shutdown.cancelled() => {
+      _ = stop.cancelled() => {
         return Ok(());
       }
     };
@@ -885,11 +1065,12 @@ async fn accept_loop<L: Listener>(
     };
     let router = Arc::clone(&router);
     let trusted = Arc::clone(&trusted);
-    let shutdown = shutdown.clone();
+    let shutdown = stop.clone();
     let conn_tracker = Arc::clone(&tracker);
     #[cfg(feature = "tls")]
     let tls_acceptor = tls_acceptor.clone();
     let svc_tracker = Arc::clone(&conn_tracker);
+    let svc_ready = ready.clone();
     let error_handler = on_connection_error.clone();
     let svc_shutdown = shutdown.clone();
     conn_tracker.spawn(async move {
@@ -904,10 +1085,20 @@ async fn accept_loop<L: Listener>(
         if let Some(d) = header_read_timeout {
           h1.header_read_timeout(Some(d));
         }
+        if let Some(yes) = http1_keep_alive {
+          h1.keep_alive(yes);
+        }
       }
       {
         let h2 = &mut builder.http2();
         h2.timer(TokioTimer::new());
+        if let Some((interval, timeout)) = http2_keep_alive {
+          h2.keep_alive_interval(Some(interval));
+          h2.keep_alive_timeout(timeout);
+        }
+        if let Some(max) = http2_max_concurrent_streams {
+          h2.max_concurrent_streams(Some(max));
+        }
       }
       // TLS handshake (feature `tls`): bounded by a handshake timeout and
       // interrupted by shutdown; failures just drop the connection.
@@ -949,6 +1140,7 @@ async fn accept_loop<L: Listener>(
           tracker: svc_tracker,
           body_limit,
           shutdown: svc_shutdown,
+          ready: svc_ready,
         },
       );
       tokio::pin!(conn);
@@ -1285,6 +1477,32 @@ mod tests {
   }
 
   use super::*;
+
+  #[test]
+  fn test_panic_message_extracts_string_payloads() {
+    assert_eq!(panic_message(&"static boom"), "static boom");
+    assert_eq!(panic_message(&String::from("owned boom")), "owned boom");
+    assert_eq!(panic_message(&42_u8), "non-string panic payload");
+  }
+
+  #[test]
+  fn test_protocol_knobs_default_to_hyper_and_are_recorded() {
+    let defaults = Server::bind("127.0.0.1:8080");
+    assert_eq!(defaults.http2_keep_alive, None);
+    assert_eq!(defaults.http2_max_concurrent_streams, None);
+    assert_eq!(defaults.http1_keep_alive, None);
+
+    let tuned = Server::bind("127.0.0.1:8081")
+      .http2_keep_alive(Duration::from_secs(30), Duration::from_secs(5))
+      .http2_max_concurrent_streams(64)
+      .http1_keep_alive(false);
+    assert_eq!(
+      tuned.http2_keep_alive,
+      Some((Duration::from_secs(30), Duration::from_secs(5)))
+    );
+    assert_eq!(tuned.http2_max_concurrent_streams, Some(64));
+    assert_eq!(tuned.http1_keep_alive, Some(false));
+  }
 
   #[test]
   fn test_server_bind() {

@@ -468,14 +468,29 @@ impl From<&'static str> for Response {
 }
 
 impl From<anyhow::Error> for Response {
+  /// Renders through the error pipeline, exactly like `Error::Any`: the
+  /// generic `500` body (never the raw error text), or whatever a custom
+  /// global renderer produces.
   fn from(e: anyhow::Error) -> Self {
-    Response::with_status_code(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    crate::error::render_error(crate::Error::Any(e))
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn test_anyhow_error_response_does_not_leak_details() {
+    use http_body_util::BodyExt as _;
+
+    let response: Response = anyhow::anyhow!("secret-db-password").into();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = response.inner.collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(!text.contains("secret-db-password"), "got: {text}");
+    assert_eq!(text, "internal server error");
+  }
 
   #[test]
   fn test_response_status() {

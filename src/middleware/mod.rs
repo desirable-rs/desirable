@@ -12,7 +12,7 @@ pub mod timeout;
 
 pub use body_limit::BodyLimit;
 #[cfg(feature = "compression")]
-pub use compression::Compression;
+pub use compression::{Compression, CompressionBuilder, ConfiguredCompression};
 pub use csrf::Csrf;
 pub use logger::Logger;
 pub use metrics::{Metrics, MetricsSnapshot};

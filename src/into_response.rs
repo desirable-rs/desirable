@@ -20,6 +20,7 @@ use std::borrow::Cow;
 /// - `&'static str` - Text response
 /// - `String` - Text response
 /// - [`Error`] - propagated to the active router/server error renderer (status varies by variant: 400/413/500)
+/// - `anyhow::Error` - propagated as [`Error::Any`], so handlers may return `anyhow::Result`
 /// - `Bytes` / `BytesMut` - Raw bytes with octet-stream content type
 /// - `(StatusCode, &str)` / `(StatusCode, String)` - Status with body
 /// - `(u16, &str)` / `(u16, String)` - Status code with body
@@ -117,6 +118,14 @@ impl IntoResponse for Error {
     // error renderer (or the process-wide default) handles it uniformly,
     // including for handlers that return `Result` directly.
     Err(self)
+  }
+}
+
+impl IntoResponse for anyhow::Error {
+  fn into_response(self) -> Result {
+    // Same boundary as `Error`: wrapped as `Error::Any` (a 500), never
+    // rendered eagerly, so the active router's error renderer applies.
+    Err(Error::Any(self))
   }
 }
 
@@ -238,5 +247,17 @@ mod tests {
     let response: Result = value.into_response();
     assert!(response.is_ok());
     assert_eq!(response.unwrap().status(), hyper::StatusCode::OK);
+  }
+
+  #[test]
+  fn test_into_response_anyhow_error_propagates() {
+    let response: Result = anyhow::anyhow!("boom").into_response();
+    match response {
+      Err(err) => {
+        assert_eq!(err.status(), hyper::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(matches!(err, Error::Any(_)));
+      }
+      Ok(_) => panic!("anyhow errors must propagate to the error boundary"),
+    }
   }
 }

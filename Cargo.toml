@@ -16,7 +16,7 @@ name = "desirable"
 publish = true # no accidents while in dev
 readme = "README.md"
 repository = "https://github.com/desirable-rs/desirable"
-version = "3.9.0"
+version = "3.10.0"
 
 include = [
   "Cargo.toml",
@@ -46,7 +46,6 @@ hyper = { version = "^1.8.1", features = ["full"] }
 ipnet = "^2"
 hyper-util = { version = "^0.1.19", features = ["full"] }
 httpdate = "^1.0.3"
-mime = "^0.3.17"
 # multipart/form-data upload parsing (feature `multipart`)
 multer = { version = "^3", optional = true }
 rand = "^0.10.2"
