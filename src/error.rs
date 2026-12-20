@@ -113,6 +113,9 @@ pub enum Error {
     status: hyper::StatusCode,
     message: String,
   },
+  /// A request-started task could not be admitted.
+  #[error(transparent)]
+  Spawn(#[from] crate::SpawnError),
   /// Hyper I/O error
   #[error("hyper error {0:?}")]
   Hyper(#[from] hyper::Error),
@@ -208,7 +211,7 @@ impl Error {
   ///
   /// Client errors (bad parameters, malformed payloads, oversized bodies)
   /// map to `4xx`; an error created with [`Error::with_status`] returns the
-  /// status it carries; everything else maps to `500 Internal Server Error`.
+  /// status it carries. A task rejected during drain maps to 503. Everything else maps to `500 Internal Server Error`.
   pub fn status(&self) -> hyper::StatusCode {
     use hyper::StatusCode;
     match self {
@@ -216,6 +219,7 @@ impl Error {
       | Error::InvalidParam { .. }
       | Error::Urlencoded(_)
       | Error::Json(_) => StatusCode::BAD_REQUEST,
+      Error::Spawn(crate::SpawnError::Draining) => StatusCode::SERVICE_UNAVAILABLE,
       Error::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
       Error::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
       #[cfg(feature = "multipart")]

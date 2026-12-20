@@ -47,6 +47,7 @@ pub mod router;
 pub mod server;
 pub mod session;
 pub mod sse;
+pub mod task;
 /// Testing helpers: [`TestServer`](test::TestServer) runs a router on an
 /// ephemeral port and [`TestClient`](test::TestClient) talks to one in memory
 /// without a socket — a shared request API, an opt-in cookie jar, and
@@ -81,6 +82,7 @@ pub use session::{
   MemorySessionStore, Session, SessionConfig, SessionError, SessionManager, SessionStore,
 };
 pub use sse::{Sse, SseReplay};
+pub use task::SpawnError;
 #[cfg(feature = "tls")]
 pub use tls::server_config_from_pem;
 #[cfg(feature = "websocket")]

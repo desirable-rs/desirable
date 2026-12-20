@@ -85,7 +85,7 @@ pub(crate) struct Svc {
   pub(crate) trusted_proxies: Arc<Vec<IpNet>>,
   /// Connection/task tracker shared with the accept loop, so spawned work
   /// (e.g. WebSocket sessions) is counted by graceful shutdown
-  pub(crate) tracker: Arc<TaskTracker>,
+  pub(crate) tasks: Option<Arc<crate::task::TaskScope>>,
   /// Server-level default request-body limit (`None` = unlimited)
   pub(crate) body_limit: Option<usize>,
   /// Cancelled once the server starts draining; exposed to handlers through
@@ -105,7 +105,7 @@ impl Service<HyperRequest> for Svc {
     let router = self.router.clone();
     let remote_addr = self.remote_addr.clone();
     let trusted = self.trusted_proxies.clone();
-    let tracker = Arc::clone(&self.tracker);
+    let tasks = self.tasks.clone();
     let body_limit = self.body_limit;
     let shutdown = self.shutdown.clone();
     let ready = self.ready.clone();
@@ -114,7 +114,7 @@ impl Service<HyperRequest> for Svc {
         req,
         remote_addr,
         trusted,
-        tracker,
+        tasks,
         body_limit,
         shutdown,
         ready,
@@ -140,7 +140,7 @@ impl Svc {
       router,
       remote_addr,
       trusted_proxies,
-      tracker: Arc::new(TaskTracker::new()),
+      tasks: None,
       body_limit,
       shutdown: CancellationToken::new(),
       ready: CancellationToken::new(),
@@ -188,7 +188,7 @@ fn request_span(method: &hyper::Method, path: &str, request_id: Option<&str>) ->
 /// * `req` - The incoming hyper request
 /// * `remote_addr` - The client's socket address (`None` for Unix sockets)
 /// * `trusted_proxies` - Proxy networks trusted to set `X-Forwarded-For`
-/// * `tracker` - Connection task tracker
+/// * `tasks` - Listener task scope
 /// * `body_limit` - Server-level default request-body limit
 /// * `shutdown` - Cancelled once draining starts (drives `Request::shutdown`)
 /// * `ready` - Cancelled once the server should stop receiving traffic
@@ -204,14 +204,17 @@ async fn dispatch(
   req: HyperRequest,
   remote_addr: Option<Arc<SocketAddr>>,
   trusted_proxies: Arc<Vec<IpNet>>,
-  tracker: Arc<TaskTracker>,
+  tasks: Option<Arc<crate::task::TaskScope>>,
   body_limit: Option<usize>,
   shutdown: CancellationToken,
   ready: CancellationToken,
   router: Arc<Router>,
 ) -> Result<HyperResponse> {
   let mut req = req;
-  req.extensions_mut().insert(tracker);
+  if let Some(tasks) = tasks {
+    req.extensions_mut().insert(Arc::clone(&tasks.tracker));
+    req.extensions_mut().insert(tasks);
+  }
   req
     .extensions_mut()
     .insert(crate::request::ShutdownSignal(shutdown));
@@ -550,8 +553,8 @@ impl Server {
     self
   }
 
-  /// Sets the maximum time in-flight connections are given to finish after
-  /// a shutdown signal before the server stops waiting.
+  /// Bounds the shared wait for connections and tracked tasks after drain
+  /// starts. Expiration stops waiting without aborting unfinished work.
   ///
   /// Default: 10 seconds.
   #[must_use]
@@ -804,6 +807,7 @@ impl Server {
     let trigger = self.shutdown.clone();
     let unready = trigger.child_token();
     let stop = CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
     let notice = self.drain_notice;
     let trusted = Arc::new(self.trusted_proxies.clone());
     let connection_permits = self
@@ -868,9 +872,9 @@ impl Server {
 
     tracker.close();
     match tokio::time::timeout(self.drain_timeout, tracker.wait()).await {
-      Ok(()) => info!("All connections drained, shutdown complete"),
+      Ok(()) => info!("All connections and tracked tasks drained, shutdown complete"),
       Err(_) => warn!(
-        "Drain timeout of {:?} elapsed, abandoning in-flight connections",
+        "Drain timeout of {:?} elapsed, stopped waiting for connections and tracked tasks",
         self.drain_timeout
       ),
     }
@@ -1069,6 +1073,7 @@ async fn accept_loop<L: Listener>(
   trusted: Arc<Vec<IpNet>>,
   config: ConnConfig,
 ) -> Result<()> {
+  let tasks = Arc::new(crate::task::TaskScope::new(tracker.clone(), stop.clone()));
   let ConnConfig {
     body_limit,
     header_read_timeout,
@@ -1128,7 +1133,7 @@ async fn accept_loop<L: Listener>(
     let conn_tracker = Arc::clone(&tracker);
     #[cfg(feature = "tls")]
     let tls_acceptor = tls_acceptor.clone();
-    let svc_tracker = Arc::clone(&conn_tracker);
+    let svc_tasks = Arc::clone(&tasks);
     let svc_ready = ready.clone();
     let error_handler = on_connection_error.clone();
     let svc_shutdown = shutdown.clone();
@@ -1198,7 +1203,7 @@ async fn accept_loop<L: Listener>(
           router,
           remote_addr,
           trusted_proxies: Arc::clone(&trusted),
-          tracker: svc_tracker,
+          tasks: Some(svc_tasks),
           body_limit,
           shutdown: svc_shutdown,
           ready: svc_ready,

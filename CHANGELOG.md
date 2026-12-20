@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.3.0] - 2026-12-20
+
+- Add `Request::spawn_tracked` for jobs that share the listener's shutdown
+  deadline. A Tokio join handle exposes results, cancellation and panics.
+  `SpawnError` distinguishes missing listener context from a draining server.
+- Preserve the public router and parameter types. Isolate the dynamic matcher
+  and move owned captures into requests when there are no outer parameters.
+  The experimental matcher remains outside the library and its dependencies.
+
 ## [4.2.0] - 2026-12-20
 
 - Add `Logger::structured()` for INFO events on `desirable::access`. Each
@@ -1444,6 +1453,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.3.0]: https://github.com/desirable-rs/desirable/compare/v4.2.0...v4.3.0
 [4.2.0]: https://github.com/desirable-rs/desirable/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/desirable-rs/desirable/compare/v4.0.1...v4.1.0
 [4.0.1]: https://github.com/desirable-rs/desirable/compare/v4.0.0...v4.0.1

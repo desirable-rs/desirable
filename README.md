@@ -663,7 +663,54 @@ req.session().lock().unwrap().regenerate_id();
 # }
 ```
 
-**Graceful shutdown** — Ctrl+C **and** SIGTERM stop the accept loop, let in-flight requests finish (configurable drain timeout, default 10s), then exit. `Server::shutdown_token()` exposes the same token for orchestration; `req.shutdown()` injects it into handlers so long-poll/SSE handlers can exit immediately via `tokio::select!` instead of waiting for clients to disconnect:
+**Background cleanup** — `req.spawn_tracked` returns a Tokio join handle.
+An accepted job survives the request and counts toward graceful shutdown.
+For example, keep one cleanup slot per cache and reject overlapping sweeps.
+
+```rust
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+use desirable::{Request, Response, Result, SpawnError, error_msg};
+use tokio::sync::{Mutex, Semaphore};
+
+struct Cache {
+    entries: Mutex<HashMap<String, Instant>>,
+    sweep: Arc<Semaphore>, // Initialize with Semaphore::new(1).
+}
+
+async fn cleanup(req: Request) -> Result {
+    let cache = req.state::<Cache>().ok_or_else(|| error_msg("cache unavailable"))?;
+    let Ok(slot) = cache.sweep.clone().try_acquire_owned() else {
+        return Response::with_status(409, "cleanup already running".into());
+    };
+    let stop = req.shutdown().ok_or(SpawnError::NoServer)?;
+    let job = req.spawn_tracked(async move {
+        let _slot = slot;
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            mut entries = cache.entries.lock() => {
+                let now = Instant::now();
+                entries.retain(|_, expires| *expires > now);
+            }
+        }
+    })?;
+    drop(job); // Release caller ownership while the listener continues tracking.
+    Response::with_status(202, "accepted".into())
+}
+```
+
+Use `TestServer` for lifecycle tests. In-memory `TestClient` and manual
+requests without a listener return `SpawnError::NoServer`. Admission stays
+open during the notice. At drain start, new jobs return `SpawnError::Draining`
+(503 via `?`). The deadline stops waiting without aborting jobs. Keep the
+handle to abort or observe task failure. Runtime exit can still interrupt
+work. Use a durable queue for jobs that must survive process restarts.
+
+**Graceful shutdown** — Ctrl+C, SIGTERM or `Server::shutdown_token()` start
+shutdown. Readiness flips immediately. After any drain notice, the listener
+stops accepting work and `req.shutdown()` signals handlers and tracked tasks.
+Connections and tracked tasks share the drain timeout (10 seconds by default).
 
 ```rust,no_run
 # use desirable::{Request, Router, Server};

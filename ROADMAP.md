@@ -6,24 +6,25 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 4.2.0.
+Last updated 2026-12-20, against 4.3.0.
 
 ## Next releases on 4.x
 
-The baseline is [4.0.0](https://github.com/desirable-rs/desirable/releases/tag/v4.0.0)
-with [six passing CI jobs](https://github.com/desirable-rs/desirable/actions/runs/50566535499).
-With encoding negotiation fixed in 4.0.1, bound work under load,
-make outcomes visible and extend shutdown tracking. Revisit the order after
-each release using downstream bug reports and measurements. Versions express
-priority. API names are provisional until the milestone design is reviewed.
+[4.2.0](https://github.com/desirable-rs/desirable/releases/tag/v4.2.0)
+passed [all six CI jobs](https://github.com/desirable-rs/desirable/actions/runs/50603857367).
+Version 4.3.0 extends graceful shutdown to application tasks. Routing
+experiments stay separate from shipped code until the compatibility and
+performance gates are met. Revisit priorities after each release.
 
 | Target | Priority | User outcome | Release decision |
 | --- | --- | --- | --- |
 | 4.0.1 | P0 | Clients can refuse gzip or Brotli | Released |
 | 4.1.0 | P1 | Protect handlers from concurrent overload | Released |
 | 4.2.0 | P1 | Correlate access logs with final status and route metrics | Released |
-| 4.3.0 | P2 | Drain request-started tasks during shutdown | Require lifecycle tests before stabilizing the API |
-| 4.4.0 | Candidate | Select an acceptable representation consistently | Require two distinct application use cases |
+| 4.3.0 | P2 | Drain request-started tasks during shutdown | Released |
+| 4.4.0 | P1 | Freeze routing behavior and benchmark dispatch | Expand socket tests and measure allocations |
+| 4.5.0 | P1 | Evaluate a maintainable dynamic matcher | Compare the private prototype and matchit against the baseline |
+| 5.0.0 | Conditional | Own public path parameters | Require an approved backend and a migration guide |
 
 ### 4.0.1 — Respect refused encodings
 
@@ -59,20 +60,32 @@ timeouts, overload, retained requests, HTTP/2 resets and WebSocket upgrades.
 
 ### 4.3.0 — Track background work through shutdown
 
-[Server](src/server.rs) tracks connections and [WebSocket](src/websocket.rs)
-sessions. Expose the same lifecycle to work started by a handler.
+[Design](docs/superpowers/specs/2026-12-20-desirable-v4.3-design.md).
+`Request::spawn_tracked` admits work until drain starts and returns a Tokio
+join handle. [Socket tests](tests/tracked_tasks.rs) cover task outcomes,
+cooperative shutdown, deadline expiry, listener cancellation and multiple
+listeners. The README demonstrates one bounded cache cleanup job.
 
-- Prototype `Request::spawn_tracked` with a join handle and cooperative
-  cancellation through `Request::shutdown()`. Specify behavior without a
-  tracker, including direct dispatch and TestClient. Never silently detach.
-- Define the cutoff for new tasks and synchronize admission with drain start.
-  Reuse the server drain deadline across connections and tasks. Explicitly
-  document what survives timeout and who may abort a task.
-- Gate on deterministic start/shutdown races, task panic, early completion,
-  cooperative cancellation, timeout and multiple listeners. Demonstrate one
-  bounded cleanup job. Durable queues, retries and scheduling remain external.
+### 4.4.0 — Routing contracts and measurement
 
-### 4.4.0 candidate — Media type negotiation
+The [dependency review](docs/dependency-review-4.2.md) identified five
+matcher differences and a public parameter type tied to route-recognizer.
+The initial [contract tests](tests/route_contract.rs) and
+[private adapter](src/router/matcher.rs) are in place. Extend generated
+coverage to registration permutations, nested shadowing, encoded paths,
+and arbitrary UTF-8. Measure allocation counts and end-to-end latency for
+hits, misses and 405 responses using the same workloads for each candidate.
+
+### 4.5.0 — Backend decision
+
+The [experimental segment index](docs/experiments/segment_probe.rs) stays
+outside Cargo targets. Evaluate memory, ambiguous patterns and sustained
+performance against matchit and the current engine. Retain the current
+engine if neither alternative meets the gates in the dependency review.
+Keep 4.x syntax and public types intact. Replacing the public Params type
+requires a separate 5.0 decision and downstream migration tests.
+
+### Unassigned candidate — Media type negotiation
 
 Validate JSON/HTML and JSON/plain-text handlers before committing a new API.
 Prototype a helper that selects a caller-supplied representation or reports
@@ -146,6 +159,7 @@ If a recipe suffices, publish the recipe and leave this version unassigned.
 | 4.0.1 | Content coding negotiation | Shared Accept-Encoding parser, explicit refusals, weighted selection and Vary on eligible identity responses |
 | 4.1.0 | Overload protection | ConcurrencyLimit with shared capacity, immediate 503 responses and configurable Retry-After |
 | 4.2.0 | Structured access logs | Route templates, final response status, cancellation events, optional correlation IDs and shared completion timing with metrics |
+| 4.3.0 | Tracked background tasks | Listener-scoped jobs, shared drain deadline, private matcher adapter and reduced parameter copying |
 
 ## Historical baseline at 3.11
 

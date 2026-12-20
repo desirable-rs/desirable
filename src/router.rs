@@ -1,8 +1,13 @@
+mod matcher;
+
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use route_recognizer::Params;
+
+use self::matcher::Matcher;
 use crate::middleware::completion::{Boundary, Completion};
 use crate::{DynEndpoint, Endpoint, IntoResponse, Middleware, Next, Request, Response, Result};
 
@@ -76,7 +81,7 @@ pub struct Router {
   /// Snapshot of `route_middlewares`, shared with scoped endpoints.
   route_middlewares_arc: Arc<Vec<Arc<dyn Middleware>>>,
   /// Merged entries are replayed into one table per method.
-  routes: HashMap<hyper::Method, route_recognizer::Router<Registered>>,
+  routes: HashMap<hyper::Method, Matcher>,
   /// Exact-match fast path for routes without `:param`/`*wildcard`
   /// segments, consulted before the linear pattern tables. Routes are
   /// registered here *and* in `routes`; the fast map only answers first.
@@ -100,6 +105,17 @@ pub struct Router {
   /// Optional router-local error renderer. Overrides the process-wide
   /// [`set_error_handler`](crate::set_error_handler) for this router.
   error_handler: Option<Arc<dyn Fn(crate::Error) -> Response + Send + Sync>>,
+}
+
+// Only nested dispatch with pre-existing captures needs to copy strings.
+fn merge_params(outer: &mut Params, inner: Params) {
+  if outer.iter().next().is_none() {
+    *outer = inner;
+  } else {
+    for (name, value) in inner.iter() {
+      outer.insert(name.to_owned(), value.to_owned());
+    }
+  }
 }
 
 /// One registered route, kept so a router's middleware scope survives merge.
@@ -159,8 +175,8 @@ impl MountPattern {
   /// Returns the remaining path (always starting with `/`, or exactly `/`
   /// when the pattern consumes the whole path) and the parameters captured by
   /// `:param` segments. A `:param` segment never matches an empty segment.
-  fn match_path<'a>(&self, path: &'a str) -> Option<(&'a str, route_recognizer::Params)> {
-    let mut params = route_recognizer::Params::new();
+  fn match_path<'a>(&self, path: &'a str) -> Option<(&'a str, Params)> {
+    let mut params = Params::new();
     if self.segments.is_empty() {
       // Root mount: the child receives the whole path (never empty).
       return Some((if path.is_empty() { "/" } else { path }, params));
@@ -1215,14 +1231,11 @@ impl Router {
     let not_found: &DynEndpoint = &*self.not_found_handler;
     let not_allowed: &DynEndpoint = &*self.method_not_allowed_handler;
 
-    // Match by borrowing the method and path — both matchers only borrow
-    // `self`, so the borrows end before `req` is mutated below and no
-    // per-request allocation is needed.
+    // Keep the handler borrowed and move captured parameters into the request.
     let matched = {
       let path = req.uri().path();
-      let lookup = |method: &hyper::Method| -> Option<(&Registered, route_recognizer::Params)> {
-        self.lookup(method, path)
-      };
+      let lookup =
+        |method: &hyper::Method| -> Option<(&Registered, Params)> { self.lookup(method, path) };
       if is_head {
         lookup(&hyper::Method::HEAD).or_else(|| lookup(&hyper::Method::GET))
       } else {
@@ -1233,9 +1246,7 @@ impl Router {
     let mut template = None;
     let mut fallback_label = None;
     let endpoint: &DynEndpoint = if let Some((handler, matched_params)) = matched {
-      for (name, value) in matched_params.iter() {
-        params.insert(name.to_string(), value.to_string());
-      }
+      merge_params(&mut params, matched_params);
       template = Some(&handler.template);
       &*handler.endpoint
     } else if let Some((nested, mount_params)) = self.lookup_mount(req.uri().path()) {
@@ -1243,9 +1254,7 @@ impl Router {
       // prefix belongs to the nested application. Mount `:param` captures
       // join the request's params; a child route param of the same name
       // overrides them later.
-      for (name, value) in mount_params.iter() {
-        params.insert(name.to_string(), value.to_string());
-      }
+      merge_params(&mut params, mount_params);
       template = Some(&nested.template);
       &*nested.endpoint
     } else {
@@ -1340,8 +1349,8 @@ impl Router {
   /// `:param` segments captured. The longest prefix (most segments) wins; at
   /// equal length more literal segments beat `:param` segments; ties keep the
   /// first registered.
-  fn lookup_mount(&self, path: &str) -> Option<(&Mount, route_recognizer::Params)> {
-    let mut best: Option<(usize, usize, &Mount, route_recognizer::Params)> = None;
+  fn lookup_mount(&self, path: &str) -> Option<(&Mount, Params)> {
+    let mut best: Option<(usize, usize, &Mount, Params)> = None;
     for mount in &self.nested {
       let Some((_, params)) = mount.pattern.match_path(path) else {
         continue;
@@ -1360,17 +1369,13 @@ impl Router {
 
   /// Looks up `method` + `path`: the O(1) static fast map first (exact path,
   /// then trailing-slash-trimmed), then the pattern tables.
-  fn lookup(
-    &self,
-    method: &hyper::Method,
-    path: &str,
-  ) -> Option<(&Registered, route_recognizer::Params)> {
+  fn lookup(&self, method: &hyper::Method, path: &str) -> Option<(&Registered, Params)> {
     let trimmed = path.strip_suffix('/').filter(|t| !t.is_empty());
     let static_hit = self
       .static_exact(method, path)
       .or_else(|| trimmed.and_then(|t| self.static_exact(method, t)));
     if let Some(endpoint) = static_hit {
-      return Some((endpoint, route_recognizer::Params::new()));
+      return Some((endpoint, Params::new()));
     }
     self.match_path(method, path)
   }
@@ -1382,22 +1387,15 @@ impl Router {
   /// Attempts to match `method`'s route tables against `path`, tolerating a
   /// trailing slash: `/users/` falls back to `/users` when no exact route
   /// (or route registered with a trailing slash) matches.
-  fn match_path(
-    &self,
-    method: &hyper::Method,
-    path: &str,
-  ) -> Option<(&Registered, route_recognizer::Params)> {
+  fn match_path(&self, method: &hyper::Method, path: &str) -> Option<(&Registered, Params)> {
     let table = self.routes.get(method)?;
-    let try_one = |p: &str| table.recognize(p).ok();
-    try_one(path)
-      .or_else(|| {
-        let trimmed = path.strip_suffix('/')?;
-        (!trimmed.is_empty()).then(|| try_one(trimmed)).flatten()
-      })
-      .map(|m| {
-        let handler = *m.handler();
-        (handler, m.params().clone())
-      })
+    table.recognize(path).or_else(|| {
+      let trimmed = path.strip_suffix('/')?;
+      if trimmed.is_empty() {
+        return None;
+      }
+      table.recognize(trimmed)
+    })
   }
 
   /// Returns the HTTP methods whose route tables contain a match for `path`,
@@ -1405,9 +1403,8 @@ impl Router {
   /// fast-map hits count as matches too.
   fn matching_methods(&self, path: &str) -> Vec<hyper::Method> {
     let trimmed = path.strip_suffix('/').filter(|t| !t.is_empty());
-    let matches = |table: &route_recognizer::Router<Registered>| {
-      table.recognize(path).is_ok()
-        || trimmed.is_some_and(|trimmed| table.recognize(trimmed).is_ok())
+    let matches = |table: &Matcher| {
+      table.contains(path) || trimmed.is_some_and(|trimmed| table.contains(trimmed))
     };
     let mut methods: Vec<hyper::Method> = self
       .routes
@@ -1524,8 +1521,8 @@ mod tests {
     let mut api = Router::new().prefix("/api");
     api.get("/users", |_| async { "users" });
     let tables = api.routes.get(&hyper::Method::GET).unwrap();
-    assert!(tables.recognize("/api/users").is_ok());
-    assert!(tables.recognize("/users").is_err());
+    assert!(tables.contains("/api/users"));
+    assert!(!tables.contains("/users"));
   }
 
   #[test]
@@ -1552,7 +1549,7 @@ mod tests {
 
     // Scoped middleware survived the merge: chain captured on the endpoint.
     let tables = app.routes.get(&hyper::Method::GET).unwrap();
-    assert!(tables.recognize("/api/ping").is_ok());
+    assert!(tables.contains("/api/ping"));
   }
 
   #[test]
