@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.5.0] - 2026-12-20
+
+- Document how overlapping dynamic routes select a handler and capture values.
+  Pin these cases and their metrics labels with loopback HTTP tests.
+- Compare ordered pattern pairs and measure registration cost, retained heap,
+  overlapping hits and fallback across three engines. Keep the existing
+  matcher after finding dispatch differences in both alternatives.
+
 ## [4.4.0] - 2026-12-20
 
 - Capture parameters only for the winning mount and skip redundant method
@@ -1462,6 +1470,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.5.0]: https://github.com/desirable-rs/desirable/compare/v4.4.0...v4.5.0
 [4.4.0]: https://github.com/desirable-rs/desirable/compare/v4.3.0...v4.4.0
 [4.3.0]: https://github.com/desirable-rs/desirable/compare/v4.2.0...v4.3.0
 [4.2.0]: https://github.com/desirable-rs/desirable/compare/v4.1.0...v4.2.0

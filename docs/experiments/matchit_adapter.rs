@@ -7,7 +7,7 @@ pub(super) struct Matcher(matchit::Router<Registered>);
 
 impl Matcher {
   pub(super) fn add(&mut self, path: &str, endpoint: Registered) {
-    let translated = path.replace("/:id", "/{id}");
+    let translated = path.replace("/:id", "/{id}").replace("/:group", "/{group}");
     self
       .0
       .insert(translated, endpoint)

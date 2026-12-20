@@ -165,3 +165,44 @@ async fn mount_stripping_uses_the_uri_after_outer_middleware() {
   );
   server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn overlapping_dynamic_routes_keep_winner_captures_and_metric_label() {
+  let left = "/a/:id/end";
+  let right = "/a/x/:id";
+  let group = "/:group/x/:id";
+  for (first, second, winner, value) in [
+    (left, right, left, "x"),
+    (right, left, right, "end"),
+    ("/a/:id/:id", group, "/a/:id/:id", "end"),
+    (group, "/a/:id/:id", group, "a/end"),
+    ("/a/*tail", group, group, "a/end"),
+    (group, "/a/*tail", group, "a/end"),
+  ] {
+    let metrics = desirable::Metrics::new().with_route_metrics();
+    let mut app = Router::new();
+    app.with(metrics.clone());
+    for pattern in [first, second] {
+      app.get(pattern, move |req: Request| async move {
+        let params = req.params();
+        let value = match (params.find("group"), params.find("id")) {
+          (Some(group), Some(id)) => format!("{group}/{id}"),
+          (None, Some(id)) => id.to_owned(),
+          _ => params.find("tail").unwrap().to_owned(),
+        };
+        format!("{pattern} {value}")
+      });
+    }
+    let server = TestServer::spawn(app).await;
+    let response = server.get("/a/x/end").await;
+    assert_eq!(
+      response.text(),
+      format!("{winner} {value}"),
+      "{first} then {second}"
+    );
+    server.shutdown().await.unwrap();
+    let rows = metrics.route_snapshots();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].route, winner);
+  }
+}

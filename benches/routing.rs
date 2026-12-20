@@ -14,7 +14,10 @@ struct Counting;
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 
+static LIVE: AtomicU64 = AtomicU64::new(0);
+
 fn record(size: usize) {
+  LIVE.fetch_add(size as u64, Relaxed);
   CALLS.fetch_add(1, Relaxed);
   BYTES.fetch_add(size as u64, Relaxed);
 }
@@ -31,10 +34,12 @@ unsafe impl GlobalAlloc for Counting {
     unsafe { System.alloc_zeroed(layout) }
   }
   unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    LIVE.fetch_sub(layout.size() as u64, Relaxed);
     record(size);
     unsafe { System.realloc(ptr, layout, size) }
   }
   unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    LIVE.fetch_sub(layout.size() as u64, Relaxed);
     unsafe { System.dealloc(ptr, layout) }
   }
 }
@@ -52,6 +57,11 @@ fn routes(count: usize) -> Router {
   for i in 0..count {
     app.get(&format!("/api/r{i}/:id"), item);
   }
+  app.get("/over/:group/:id", |req: Request| async move {
+    assert_eq!(req.params().find("group"), Some("other"));
+    item(req).await
+  });
+  app.get("/over/fixed/:id", item);
   app.get("/health", |_| async { "ok" });
   for i in 0..16 {
     let mut child = Router::new();
@@ -64,9 +74,16 @@ fn routes(count: usize) -> Router {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
   const SAMPLES: usize = 2000;
-  println!("routes,case,allocations,requested_bytes,p50_ns,p99_ns,requests_per_second");
+  println!(
+    "routes,case,allocations,requested_bytes,p50_ns,p99_ns,requests_per_second,build_ns,retained_bytes"
+  );
   for count in [10, 100, 1000] {
-    let server = TestServer::spawn(routes(count)).await;
+    let before = LIVE.load(Relaxed);
+    let start = Instant::now();
+    let app = routes(count);
+    let build = start.elapsed().as_nanos();
+    let retained = LIVE.load(Relaxed) - before;
+    let server = TestServer::spawn(app).await;
     let tcp = TcpStream::connect(server.addr()).await.unwrap();
     tcp.set_nodelay(true).unwrap();
     let (mut client, conn) = http1::handshake::<_, Body>(TokioIo::new(tcp))
@@ -78,6 +95,8 @@ async fn main() {
       ("hit", "GET", "/api/r7/42", 200),
       ("miss", "GET", "/api/absent/42", 404),
       ("method", "POST", "/api/r7/42", 405),
+      ("overlap", "GET", "/over/fixed/42", 200),
+      ("fallback", "GET", "/over/other/42", 200),
       ("nested", "GET", "/teams/acme/v15/items/42?x=y", 200),
     ] {
       let mut times = Vec::with_capacity(SAMPLES);
@@ -110,7 +129,7 @@ async fn main() {
           let bytes = BYTES.load(Relaxed) as f64 / n as f64;
           times.sort_unstable();
           println!(
-            "{count},{case},{calls:.2},{bytes:.1},{},{},{rate:.0}",
+            "{count},{case},{calls:.2},{bytes:.1},{},{},{rate:.0},{build},{retained}",
             times[n / 2],
             times[n * 99 / 100]
           );

@@ -92,9 +92,12 @@ app.get("/users/:id", |req: Request| get_user(req));
 app.get("/users/:id", handler);        // GET /users/42 → 200
 app.get("/users", handler);            // GET /users/  → 200 (trailing slash tolerated)
                                        // DELETE /users → 405 + Allow: GET
+app.get("/a/:id/end", |_| async { "first" });
+app.get("/a/x/:id", |_| async { "second" });
 app.head("/health", handler);          // explicit HEAD; HEAD /users → GET's headers, no body
 # let server = TestServer::spawn(app).await;
 # assert_eq!(server.get("/users/42").await.status(), 200u16);
+# assert_eq!(server.get("/a/x/end").await.text(), "first");
 # assert_eq!(server.get("/users/").await.status(), 200u16);
 # let res = server.request_with("DELETE", "/users", &[], None).await;
 # assert_eq!(res.status(), 405u16);
@@ -105,6 +108,12 @@ app.head("/health", handler);          // explicit HEAD; HEAD /users → GET's h
 # server.shutdown().await.unwrap();
 # }
 ```
+
+For `GET /a/x/end` both example patterns match. The first wins in this
+tie and captures `id=x`. Reversing them changes the capture to `id=end`.
+Identical dynamic shapes behave differently. Registering `/u/:id` and then
+`/u/:key` selects the second handler. Prefer distinct path shapes or add an
+exact route for the intersection when both handlers have different semantics.
 
 **Composition** — `Router::nest(prefix, router)` mounts a sub-application
 whole: its routes live under the prefix, its request path is stripped to be
@@ -988,7 +997,9 @@ Nested routers inspect candidate prefixes without collecting segments and
 materialize captures only for the winning mount.
 
 Run `cargo bench --bench routing` for HTTP/1.1 loopback measurements of
-static and dynamic hits, 404, 405 and nested dispatch. The CSV reports
+static and dynamic hits, overlapping routes, fallback, 404, 405 and nested
+dispatch. The CSV repeats router build time and retained heap bytes for each
+case at the same table size. Per-request measurements cover
 allocation calls, requested bytes, p50, p99 and throughput. Both ends of the
 connection run in one process, so these counts include the client. For
 middleware overhead use `cargo bench --bench middleware_overhead`.

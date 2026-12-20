@@ -153,3 +153,9 @@ index now owns registration strings so it can run inside the HTTP server.
 The standalone comparison still agreed on all 448 cases. See the
 [dispatch comparison](superpowers/specs/2026-12-20-desirable-v4.4-design.md)
 for measurements and the limits of the candidate adapters.
+
+## Decision during 4.5 development
+
+Keep the existing matcher. The [ordered-pair probe and three-round HTTP comparison](superpowers/specs/2026-12-20-desirable-v4.5-design.md)
+found different handler selections in both alternatives. The 448 cases above
+use a single registration order and do not establish equivalence.

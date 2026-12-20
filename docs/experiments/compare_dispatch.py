@@ -1,6 +1,7 @@
 """Run the routing bench in disposable source copies, printing CSV to stdout."""
 from pathlib import Path
 from shutil import copy2, copytree
+import json
 from subprocess import run
 from tempfile import TemporaryDirectory
 import os
@@ -16,7 +17,8 @@ def compare(work):
         if (ROOT / name).exists():
             copy2(ROOT / name, work / name)
     adapter = work / "src/router/matcher.rs"
-    print("engine,routes,case,allocations,requested_bytes,p50_ns,p99_ns,requests_per_second")
+    print("round,engine,routes,case,allocations,requested_bytes,p50_ns,p99_ns,requests_per_second,build_ns,retained_bytes")
+    binaries = []
     for engine in ("current", "segment", "matchit"):
         if engine != "current":
             copy2(HERE / f"{engine}_adapter.rs", adapter)
@@ -28,15 +30,23 @@ def compare(work):
             with (work / "Cargo.toml").open("a") as manifest:
                 manifest.write('\n[dependencies.matchit]\nversion = "=0.9.2"\n')
         result = run(
-            ["cargo", "bench", "--bench", "routing"],
+            ["cargo", "bench", "--bench", "routing", "--no-run", "--message-format=json"],
             cwd=work, check=True, text=True, stdout=-1,
             env={**os.environ, "CARGO_TARGET_DIR": str(work / "target")},
         )
-        rows = [line for line in result.stdout.splitlines() if line[:1].isdigit()]
-        if len(rows) != 15:
-            raise RuntimeError(result.stdout)
-        for row in rows:
-            print(f"{engine},{row}", flush=True)
+        artifacts = (json.loads(line) for line in result.stdout.splitlines())
+        binary = next(a["executable"] for a in artifacts
+                      if a.get("executable") and a["target"]["name"] == "routing")
+        binaries.append((engine, copy2(binary, work / engine)))
+
+    for i in range(len(binaries)):
+        for engine, binary in binaries[i:] + binaries[:i]:
+            result = run([binary], cwd=work, check=True, text=True, stdout=-1)
+            rows = result.stdout.splitlines()[1:]
+            if len(rows) != 21:
+                raise RuntimeError(result.stdout)
+            for row in rows:
+                print(f"{i+1},{engine},{row}", flush=True)
 
 
 if __name__ == "__main__":
