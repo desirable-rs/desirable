@@ -199,11 +199,11 @@ impl<T> Index<T> {
     let mut start = path.len() - body.len();
     let mut active = InlineFirst::default();
     active.push(State::default());
-    let mut next = InlineFirst::default();
+    let mut next = InlineFirst::<State>::default();
     let mut seen = HashSet::new();
     for token in tokens(body) {
       let end = start + token.len();
-      let branching = !active.rest.is_empty();
+      let width = 1 + active.rest.len();
       seen.clear();
       for state in active.drain() {
         let node = &self.nodes[state.node];
@@ -213,16 +213,25 @@ impl<T> Index<T> {
           (node.tail, Edge::Tail),
         ];
         edges.sort_unstable_by_key(|e| e.0.unwrap_or(usize::MAX));
-        // Earlier arrivals have the same possible suffixes and win ties.
         let mut edges = edges
           .into_iter()
-          .filter_map(|(id, kind)| {
-            let id = id?;
-            (!branching || seen.insert(id)).then_some((id, kind))
-          })
+          .filter_map(|(id, kind)| id.map(|id| (id, kind)))
           .peekable();
         let mut spans = state.spans;
         while let Some((id, kind)) = edges.next() {
+          // Only capture nodes have two incoming edges (parent and self).
+          // Keep the earliest arrival. Small frontiers can reuse their
+          // output buffer for membership checks without allocating a set.
+          if width > 1 && kind != Edge::Literal {
+            let duplicate = if width <= 4 {
+              next.first.iter().chain(&next.rest).any(|s| s.node == id)
+            } else {
+              !seen.insert(id)
+            };
+            if duplicate {
+              continue;
+            }
+          }
           let mut ranges = if edges.peek().is_some() {
             spans.clone()
           } else {
@@ -268,6 +277,10 @@ mod tests {
 
   // Compare both handler identity and the complete public parameter map.
   fn compare(patterns: &[&str], paths: &[String]) {
+    compare_seeded(patterns, paths, None);
+  }
+
+  fn compare_seeded(patterns: &[&str], paths: &[String], seed: Option<u64>) {
     let mut old = route_recognizer::Router::new();
     let mut index = Index::default();
     for (id, pattern) in patterns.iter().enumerate() {
@@ -283,9 +296,63 @@ mod tests {
       assert_eq!(
         index.contains(path),
         expected.is_some(),
-        "{patterns:?} {path}"
+        "seed={seed:?} {patterns:?} {path}"
       );
-      assert_eq!(actual, expected, "{patterns:?} {path}");
+      assert_eq!(actual, expected, "seed={seed:?} {patterns:?} {path}");
+    }
+  }
+
+  #[test]
+  fn generated_routes_match_legacy_dispatch() {
+    use rand::{RngExt, SeedableRng, rngs::SmallRng};
+
+    // Replay one seed with DESIRABLE_ROUTE_SEED=N. Keep the oracle inputs
+    // short since the legacy matcher enumerates wildcard splits.
+    let seeds = match std::env::var("DESIRABLE_ROUTE_SEED") {
+      Ok(value) => {
+        let seed = value.parse::<u64>().expect("expected a u64 seed");
+        seed..=seed
+      }
+      Err(_) => {
+        let last = std::env::var("DESIRABLE_ROUTE_LAST_SEED")
+          .map(|value| value.parse::<u64>().expect("expected a u64 upper bound"))
+          .unwrap_or(255);
+        0..=last
+      }
+    };
+    for seed in seeds {
+      let mut rng = SmallRng::seed_from_u64(seed);
+      let mut patterns = Vec::new();
+      let mut paths = Vec::new();
+      for _ in 0..12 {
+        let mut pattern = String::from("/api");
+        let mut path = pattern.clone();
+        for _ in 0..rng.random_range(1..=5) {
+          let separator = if rng.random_ratio(1, 4) { '.' } else { '/' };
+          let choices = [
+            ("x", "x"),
+            ("end", "end"),
+            ("", ""),
+            (":id", "x"),
+            (":id", "a%2Fb"),
+            (":name", "東.🙂"),
+            (":", "x"),
+            ("*tail", "x/y"),
+            ("*", "x"),
+            ("*other", "x//end"),
+          ];
+          let (part, value) = choices[rng.random_range(0..choices.len())];
+          pattern.push(separator);
+          pattern.push_str(part);
+          path.push(separator);
+          path.push_str(value);
+        }
+        patterns.push(pattern);
+        paths.push(format!("{path}/missing"));
+        paths.push(path);
+      }
+      let refs: Vec<_> = patterns.iter().map(String::as_str).collect();
+      compare_seeded(&refs, &paths, Some(seed));
     }
   }
 

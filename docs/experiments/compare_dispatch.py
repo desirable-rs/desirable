@@ -13,6 +13,7 @@ ROOT = HERE.parents[1]
 def compare(work):
     for folder in ("src", "benches"):
         copytree(ROOT / folder, work / folder)
+    copytree(ROOT / "tests/support", work / "tests/support")
     for name in ("README.md", "Cargo.toml", "Cargo.lock"):
         if (ROOT / name).exists():
             copy2(ROOT / name, work / name)

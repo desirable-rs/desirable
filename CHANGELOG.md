@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.7.0] - 2026-12-20
+
+- Avoid a temporary hash set for small groups of competing route matches.
+  Preserve first-arrival precedence when wildcard splits converge.
+- Add replayable randomized comparisons against the previous matcher.
+- Check capture isolation, fallback and method handling over concurrent
+  HTTP connections. Add `cargo bench --bench routing_load` for mixed traffic.
+
 ## [4.6.0] - 2026-12-20
 
 - Compile dynamic routes into a framework-owned segment trie. Keep static
@@ -1480,6 +1488,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.7.0]: https://github.com/desirable-rs/desirable/compare/v4.6.0...v4.7.0
 [4.6.0]: https://github.com/desirable-rs/desirable/compare/v4.5.0...v4.6.0
 [4.5.0]: https://github.com/desirable-rs/desirable/compare/v4.4.0...v4.5.0
 [4.4.0]: https://github.com/desirable-rs/desirable/compare/v4.3.0...v4.4.0

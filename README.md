@@ -1008,6 +1008,11 @@ allocation calls, requested bytes, p50, p99 and throughput. Both ends of the
 connection run in one process, so these counts include the client. For
 middleware overhead use `cargo bench --bench middleware_overhead`.
 
+Use `cargo bench --bench routing_load` for mixed HTTP/1.1 traffic on 1, 8
+and 32 persistent connections. The benchmark checks client-specific captures,
+fallback routes, wildcard splits, HEAD, 404 and 405 before reporting requests
+per second and p50/p99 latency in microseconds. Run on an idle machine.
+
 ## References
 
 This framework draws inspiration from:
