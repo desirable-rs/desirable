@@ -69,6 +69,6 @@ mod tests {
     let mut router = Router::new();
     router.get("/", |_| async { "ok" });
     router.with(Logger);
-    assert_eq!(router.middlewares.len(), 1);
+    assert_eq!(router.middleware_count(), 1);
   }
 }

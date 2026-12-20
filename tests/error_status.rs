@@ -96,3 +96,16 @@ fn error_any_displays_the_inner_message() {
   assert_eq!(msg.to_string(), "error msg \"boom\"");
   assert_eq!(msg.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+#[test]
+fn explicit_status_and_response_round_trip() {
+  let err = Error::with_status(StatusCode::CONFLICT, "taken");
+  assert!(matches!(err,Error::Status{status:StatusCode::CONFLICT,message} if message=="taken"));
+  let mut response = Response::from("ok");
+  *response.as_inner_mut().status_mut() = StatusCode::CREATED;
+  assert_eq!(response.as_inner().status(), StatusCode::CREATED);
+  assert_eq!(
+    Response::from(response.into_inner()).status(),
+    StatusCode::CREATED
+  );
+}

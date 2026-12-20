@@ -1,10 +1,10 @@
 //! The serializable payload stored inside a session cookie.
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use time::OffsetDateTime;
 
 pub(super) const DEFAULT_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 pub(super) const SESSION_ID_LENGTH: usize = 32;
@@ -36,13 +36,15 @@ pub struct SessionData {
   /// The timestamp when the session was created.
   ///
   /// Set once during session creation and never modified.
-  pub created: DateTime<Utc>,
+  #[serde(with = "time::serde::rfc3339")]
+  pub created: OffsetDateTime,
 
   /// The timestamp of the last session access.
   ///
   /// Updated whenever the session is accessed or modified.
   /// Used for session expiration and activity tracking.
-  pub accessed: DateTime<Utc>,
+  #[serde(with = "time::serde::rfc3339")]
+  pub accessed: OffsetDateTime,
 
   /// The session data stored as key-value pairs.
   ///
@@ -54,7 +56,7 @@ pub struct SessionData {
 
 impl SessionData {
   pub fn new() -> Self {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let mut bytes = [0u8; SESSION_ID_LENGTH];
     rand::rng().fill_bytes(&mut bytes);
     let id = base64::engine::general_purpose::URL_SAFE.encode(bytes);

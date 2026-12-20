@@ -79,7 +79,7 @@ jobs:
       run: cargo clippy --workspace --all-targets -- -D warnings
 
   # A minor release must not change the public API in a breaking way. The
-  # baseline is the latest release tag reachable from the current commit.
+  # baseline is the latest release tag reachable from the parent commit.
   semver-checks:
 
     runs-on: ubuntu-latest
@@ -92,7 +92,7 @@ jobs:
     - uses: taiki-e/install-action@cargo-semver-checks
     - name: Check the public API against the latest release
       run: |
-        baseline="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+        baseline="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)"
         if [ -z "$baseline" ]; then
           echo "No release tag found; skipping."
           exit 0
@@ -100,8 +100,7 @@ jobs:
         echo "Baseline: $baseline"
         cargo semver-checks --all-features --baseline-rev "$baseline"
 
-  # Known vulnerabilities in the dependency tree fail the build; unmaintained
-  # and yanked crates only warn (see deny.toml).
+  # Vulnerabilities and unmaintained crates fail CI. Yanked crates warn.
   audit:
 
     runs-on: ubuntu-latest

@@ -101,17 +101,11 @@ async fn event_stream_wrapper_sets_headers_for_manual_bodies() {
   let response = Response::event_stream(desirable::Body::full("data: hi\n\n"));
   assert_eq!(response.status(), hyper::StatusCode::OK);
   assert_eq!(
-    response.inner.headers().get("content-type").unwrap(),
+    response.headers().get("content-type").unwrap(),
     "text/event-stream"
   );
-  assert_eq!(
-    response.inner.headers().get("cache-control").unwrap(),
-    "no-cache"
-  );
-  assert_eq!(
-    response.inner.headers().get("x-accel-buffering").unwrap(),
-    "no"
-  );
+  assert_eq!(response.headers().get("cache-control").unwrap(), "no-cache");
+  assert_eq!(response.headers().get("x-accel-buffering").unwrap(), "no");
 }
 
 #[tokio::test]
@@ -217,7 +211,7 @@ async fn heartbeat_does_not_hold_the_response_open_after_sender_drop() {
   let mut app = Router::new();
   app.get("/", |req: Request| async move {
     let (sender, response) = Sse::new_with_heartbeat(&req, 1, Duration::from_millis(5));
-    let mut body = response.inner.into_body();
+    let mut body = response.into_inner().into_body();
     let beat = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(beat, ": keep-alive\n\n");
     assert!(sender.send_data("final").await);

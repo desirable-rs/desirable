@@ -288,7 +288,7 @@ async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
   let Ok(res) = &mut response else {
     return response;
   };
-  let headers = res.inner.headers();
+  let headers = res.headers();
   let status_ok = res.status().is_success()
     // A range addresses the coded representation: encoding the slice
     // afterwards would yield gzip(range), not range(gzip).
@@ -296,7 +296,7 @@ async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
   let already_encoded = headers.contains_key(header::CONTENT_ENCODING);
   let compressible_type = compressible(headers);
   let is_event_stream = content_type_is(headers, "text/event-stream");
-  let exact_size = res.inner.body().size_hint().exact();
+  let exact_size = res.as_inner().body().size_hint().exact();
   let stream_eligible = settings.streaming
     && compressible_type
     && !is_event_stream
@@ -305,32 +305,33 @@ async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
     return response;
   }
 
-  let body = std::mem::take(res.inner.body_mut());
+  let body = std::mem::take(res.as_inner_mut().body_mut());
   match body {
     Body::Full(data) if data.len() >= MIN_SIZE => {
       match gzip_bytes(&data).await {
         Some(compressed) => {
-          let headers = res.inner.headers_mut();
+          let headers = res.headers_mut();
           headers.insert(
             header::CONTENT_LENGTH,
             HeaderValue::from_str(&compressed.len().to_string())
               .expect("a byte count is a valid header value"),
           );
           mark_encoded(headers);
-          *res.inner.body_mut() = Body::Full(Bytes::from(compressed));
+          *res.as_inner_mut().body_mut() = Body::Full(Bytes::from(compressed));
         }
         // Compression failed: serve the original body unchanged.
-        None => *res.inner.body_mut() = Body::Full(data),
+        None => *res.as_inner_mut().body_mut() = Body::Full(data),
       }
     }
     Body::Streaming(inner) if stream_eligible => {
-      *res.inner.body_mut() = Body::Streaming(BoxBody::new(GzipBody::new(Body::Streaming(inner))));
-      let headers = res.inner.headers_mut();
+      *res.as_inner_mut().body_mut() =
+        Body::Streaming(BoxBody::new(GzipBody::new(Body::Streaming(inner))));
+      let headers = res.headers_mut();
       // The encoded size is not known in advance.
       headers.remove(header::CONTENT_LENGTH);
       mark_encoded(headers);
     }
-    other => *res.inner.body_mut() = other,
+    other => *res.as_inner_mut().body_mut() = other,
   }
 
   response

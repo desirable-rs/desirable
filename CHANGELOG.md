@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.0.0] - 2026-12-20
+
+> **Upgrade note** — Review the [migration guide](docs/migration-4.md) for
+> private fields, extensible enums and session timestamp changes. Rust 1.88
+> remains supported.
+
+- Store explicit HTTP errors in `Error::Status` and keep default 5xx masking.
+- Expose read-only route registrations and response accessors. Remove the
+  single state slot and hidden endpoint metadata hook. Dispatch now reads
+  templates directly from private tables.
+- Replace chrono with time, retaining RFC 3339 cookie compatibility.
+- Share `ServeOptions` between static file and directory handlers.
+- Replace rustls-pemfile with rustls pki-types and reject unmaintained
+  dependencies in CI.
+
 ## [3.14.0] - 2026-12-20
 
 > **Upgrade note** — Static endpoints now enforce If-Match and
@@ -1399,6 +1414,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.0.0]: https://github.com/desirable-rs/desirable/compare/v3.14.0...v4.0.0
 [3.14.0]: https://github.com/desirable-rs/desirable/compare/v3.13.0...v3.14.0
 [3.13.0]: https://github.com/desirable-rs/desirable/compare/v3.12.0...v3.13.0
 [3.12.0]: https://github.com/desirable-rs/desirable/compare/v3.11.0...v3.12.0

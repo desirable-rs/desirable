@@ -1207,7 +1207,8 @@ async fn tls_serves_http1_and_alpn_negotiates_h2() {
   // Client TLS setup: trust the test CA, request ALPN h2.
   let cert_pem = std::fs::read("tests/certs/ca-cert.pem").unwrap();
   let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-  for cert in rustls_pemfile::certs(&mut cert_pem.as_slice()) {
+  use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+  for cert in CertificateDer::pem_slice_iter(&cert_pem) {
     roots.add(cert.unwrap()).unwrap();
   }
   let mut client_config = tokio_rustls::rustls::ClientConfig::builder()

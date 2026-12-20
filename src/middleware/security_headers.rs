@@ -147,7 +147,7 @@ impl Middleware for SecurityHeaders {
   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
     let mut response = next.run(req).await;
     if let Ok(res) = &mut response {
-      let headers = res.inner.headers_mut();
+      let headers = res.headers_mut();
       for (name, value) in &self.headers {
         headers.insert(name.clone(), value.clone());
       }

@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 3.14.0.
+Last updated 2026-12-20, against 4.0.0.
 
 ## Released
 
@@ -52,8 +52,9 @@ Last updated 2026-12-20, against 3.14.0.
 | 3.12.0 | Observability and shared quotas | Final response accounting, bounded route metrics and Prometheus histograms, TraceContext, custom rate limit keys and shared RateLimitStore |
 | 3.13.0 | Session lifetime and browser policies | Sliding renewal, idle expiry, store TTL and cleanup, cookie prefix validation, origin-aware CSRF, dynamic CORS, isolation headers and pre-bound TestServer listeners |
 | 3.14.0 | Static hosting and real-time streams | Reader bodies, UTF-8 downloads, static preconditions and indexes, optional MIME detection, SSE replay and heartbeats, split WebSocket IO and HTTP/2 extended CONNECT |
+| 4.0.0 | API cleanup and dependency migrations | Private router and response storage, route introspection, extensible enums, explicit HTTP errors, shared static options, time sessions and rustls PEM loading |
 
-## Where 3.11 leaves us
+## Historical baseline at 3.11
 
 3.11.0 closed the app-composition and error-ergonomics gaps identified against
 the 3.10.0 tree. The table below re-measures the tree; it is the evidence base
@@ -84,7 +85,7 @@ for the milestones that follow, not a wish list.
 | 3.12 | Observability that scales | none |
 | 3.13 | Sessions & security depth | none |
 | 3.14 | Static hosting & real-time completion | none (`mime-guess` optional) |
-| 4.0 | Breaking budget | — |
+| 4.0 | API cleanup and dependency migrations | Released |
 
 How to read it:
 
@@ -224,27 +225,19 @@ Smaller items that fit the next milestone with room to spare, or wait for a
 real request: a `ConcurrencyLimit` middleware (request-level semaphore,
 `503` + `Retry-After`); a structured `Logger` mode emitting fields instead of
 a formatted line; background tasks tracked by graceful shutdown; opt-in
-directory listing; an `Accept` negotiation helper; replacing the unmaintained
-`rustls-pemfile` (feature `tls`, RUSTSEC-2025-0134) with an internal PEM
-loader or its maintained successor — no public API change.
+directory listing; an `Accept` negotiation helper.
 
 ### v4.0 — Breaking budget
 
-There is no date for 4.0. It happens when two or more of these are worth a
-major release, or when an ecosystem change forces one — not by calendar.
+**Released 2026-12-20** [Design](docs/superpowers/specs/2026-12-20-desirable-v4.0-design.md)
+and [migration guide](docs/migration-4.md).
 
-- `#[non_exhaustive]` on the public enums (`Error`, …) so later variants stop
-  being breaking, and a first-class `Error::Status` variant.
-- `Router` public fields (`prefix`, `middlewares`, `routes`,
-  `not_found_handler`, `method_not_allowed_handler`, `state`) become private
-  behind the setters added in 3.8, with a read-only `Router::routes()` for
-  introspection.
-- `Response::inner`: evaluate an accessor in place of the public field.
-- `chrono` → `time` for sessions: `chrono` is unmaintained, and
-  `SessionData.created` is a public `DateTime<Utc>` field, so the swap is
-  breaking.
-- One option surface for `ServeFile` / `ServeDir`.
-- MSRV bump, if a dependency requires it.
+- Make public enums non-exhaustive and give explicit HTTP errors their own variant.
+- Encapsulate router tables, typed state and response storage. List mounted
+  registrations with `Router::routes()`. Store labels in the dispatch table.
+- Use `time` for sessions and preserve existing RFC 3339 cookies.
+- Share `ServeOptions` across file and directory endpoints.
+- Load PEM through rustls pki-types and keep Rust 1.88.
 
 ## Settled decisions
 
@@ -278,19 +271,17 @@ evidence.
 
 ## Dependency policy (3.x and beyond)
 
-Default builds stay dependency-light: 25 direct dependencies at 3.11.0
-(unchanged since the unused `mime` dependency was removed in 3.10.0). New capabilities ship
-behind cargo features (`compression`, `websocket`, `tls`, `multipart` today;
-`mime-guess` proposed). An ungated addition must already be in the dependency
+Default builds stay dependency-light. Optional features include
+`compression`, `websocket`, `tls`, `multipart` and `mime-guess`.
+An ungated addition must already be in the dependency
 tree or be justified in the release's design doc, and every gated dependency
 must be a mature, widely-audited crate. Tooling that runs only in CI
 (semver-checks, advisory scanning) does not count against this budget.
 
-Advisory policy: `deny.toml` fails CI on vulnerabilities (all features);
-unmaintained advisories are warnings (`unmaintained = "none"`) until the two
-known ones are migrated. `rustls-pemfile` (feature `tls`, RUSTSEC-2025-0134)
-is internal and slated for 3.x; `chrono` (sessions, RUSTSEC-2026-0543) sits in
-the public `SessionData.created` field, so its move to `time` waits for 4.0.
+CI checks all features with cargo-deny. Vulnerable or unmaintained crates
+fail the check. Yanked versions trigger warnings. The 4.0 dependency tree
+removes [chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) and
+[rustls-pemfile](https://rustsec.org/advisories/RUSTSEC-2025-0134.html).
 
 ## Deferred (still conscious trade-offs)
 

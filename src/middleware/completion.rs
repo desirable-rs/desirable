@@ -66,11 +66,7 @@ impl Boundary {
 
   pub fn finish(mut self, response: &mut Response) {
     if let Some(value) = self.0.take().unwrap().drain(Some(response.status())) {
-      response
-        .inner
-        .headers_mut()
-        .entry("traceparent")
-        .or_insert(value);
+      response.headers_mut().entry("traceparent").or_insert(value);
     }
   }
 

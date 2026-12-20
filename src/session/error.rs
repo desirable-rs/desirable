@@ -31,10 +31,12 @@
 ///         SessionError::Serialization(e) => {
 ///             println!("JSON serialization error: {}", e);
 ///         }
+///         other => println!("Session error: {other}"),
 ///     }
 /// }
 /// ```
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SessionError {
   /// The session cookie is malformed, empty, or has an invalid format.
   ///

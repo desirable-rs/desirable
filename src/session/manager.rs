@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use hyper::http;
 use sha2::Sha256;
+use time::OffsetDateTime;
 
 use super::config::SessionConfig;
 use super::error::SessionError;
@@ -23,11 +23,8 @@ struct Window {
   renew_after: Duration,
 }
 
-fn elapsed(now: DateTime<Utc>, start: DateTime<Utc>) -> Duration {
-  now
-    .signed_duration_since(start)
-    .to_std()
-    .unwrap_or_default()
+fn elapsed(now: OffsetDateTime, start: OffsetDateTime) -> Duration {
+  (now - start).try_into().unwrap_or_default()
 }
 
 /// Manages session creation, reading, and cookie generation.
@@ -187,7 +184,7 @@ impl SessionManager {
     self
   }
 
-  fn remaining(&self, data: &SessionData, now: DateTime<Utc>) -> Option<Duration> {
+  fn remaining(&self, data: &SessionData, now: OffsetDateTime) -> Option<Duration> {
     let absolute = self
       .config
       .max_age_secs
@@ -203,12 +200,12 @@ impl SessionManager {
   pub(crate) fn renewal_due(&self, session: &Session) -> bool {
     self
       .window
-      .is_some_and(|w| elapsed(Utc::now(), session.accessed()) >= w.renew_after)
+      .is_some_and(|w| elapsed(OffsetDateTime::now_utc(), session.accessed()) >= w.renew_after)
   }
 
   // A read-only renewal must not overwrite concurrent updates or undo logout.
   pub(crate) async fn renew(&self, mut session: Session) -> Option<http::HeaderValue> {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     if self.remaining(&session.inner, now)?.is_zero() {
       return None;
     }
@@ -394,7 +391,7 @@ impl SessionManager {
         serde_json::from_slice(data_bytes).map_err(|_| SessionError::InvalidCookie)?
       };
 
-      if self.remaining(&session_data, Utc::now()) == Some(Duration::ZERO) {
+      if self.remaining(&session_data, OffsetDateTime::now_utc()) == Some(Duration::ZERO) {
         return Err(SessionError::Expired.into());
       }
 
@@ -464,7 +461,7 @@ impl SessionManager {
   /// * `session` - The session to persist
   pub async fn persist_session(&self, session: &Session) -> http::HeaderValue {
     let mut updated;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let session = if self.window.is_some() {
       if self.remaining(&session.inner, now) == Some(Duration::ZERO) {
         return self.make_deletion_cookie();
@@ -533,10 +530,12 @@ impl SessionManager {
       .http_only(self.config.http_only)
       .same_site(self.config.same_site);
     let max_age = if self.window.is_some() && self.config.max_age_secs.is_some() {
-      self.remaining(&session.inner, Utc::now()).map(|ttl| {
-        let seconds = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
-        seconds as i64
-      })
+      self
+        .remaining(&session.inner, OffsetDateTime::now_utc())
+        .map(|ttl| {
+          let seconds = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
+          seconds as i64
+        })
     } else {
       self.config.max_age_secs
     };

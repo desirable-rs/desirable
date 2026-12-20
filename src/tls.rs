@@ -24,10 +24,9 @@
 //! # }
 //! ```
 
-use std::io::Cursor;
 use std::sync::Arc;
 
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 pub use tokio_rustls::TlsAcceptor;
 pub use tokio_rustls::rustls::ServerConfig;
@@ -41,18 +40,10 @@ pub use tokio_rustls::rustls::ServerConfig;
 // dependency configuration; switching providers is a separate change.
 #[allow(deprecated)]
 pub fn server_config_from_pem(certs_pem: &[u8], key_pem: &[u8]) -> std::io::Result<ServerConfig> {
-  let mut certs_reader = Cursor::new(certs_pem);
-  let certs: Vec<CertificateDer<'static>> =
-    rustls_pemfile::certs(&mut certs_reader).collect::<std::result::Result<Vec<_>, _>>()?;
-
-  let mut key_reader = Cursor::new(key_pem);
-  let key: PrivateKeyDer<'static> =
-    rustls_pemfile::private_key(&mut key_reader)?.ok_or_else(|| {
-      std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "no private key found in PEM",
-      )
-    })?;
+  let certs = CertificateDer::pem_slice_iter(certs_pem)
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .map_err(cert_io_error)?;
+  let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(cert_io_error)?;
 
   let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
   let mut config = ServerConfig::builder_with_provider(provider)

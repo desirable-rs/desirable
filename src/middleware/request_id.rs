@@ -78,7 +78,7 @@ impl Middleware for RequestId {
     let mut response = next.run(req).await;
 
     if let (Ok(res), Ok(value)) = (&mut response, hyper::header::HeaderValue::from_str(&id)) {
-      res.inner.headers_mut().insert(request_header_name(), value);
+      res.headers_mut().insert(request_header_name(), value);
     }
 
     response
@@ -104,6 +104,6 @@ mod tests {
     let mut router = Router::new();
     router.get("/", |_| async { "ok" });
     router.with(RequestId);
-    assert_eq!(router.middlewares.len(), 1);
+    assert_eq!(router.middleware_count(), 1);
   }
 }

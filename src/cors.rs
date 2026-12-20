@@ -232,7 +232,7 @@ impl Middleware for Cors {
     };
 
     if let Ok(ref mut res) = response {
-      let headers = res.inner.headers_mut();
+      let headers = res.headers_mut();
       if self.filter.is_some() {
         if !headers.get_all(header::VARY).iter().any(|v| {
           v.to_str().is_ok_and(|v| {

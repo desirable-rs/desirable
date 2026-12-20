@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 use super::data::SessionData;
 
@@ -50,7 +50,7 @@ pub trait SessionStore: Send + Sync + 'static {
   /// Atomically advance only the access time and expiry of a live entry.
   /// Return false on missing, expired, revoked or unsupported sessions.
   /// Rolling policies require an implementation. Never recreate a missing ID.
-  async fn refresh(&self, _id: &str, _accessed: DateTime<Utc>, _ttl: Duration) -> bool {
+  async fn refresh(&self, _id: &str, _accessed: OffsetDateTime, _ttl: Duration) -> bool {
     false
   }
 
@@ -228,7 +228,7 @@ impl SessionStore for MemorySessionStore {
     );
   }
 
-  async fn refresh(&self, id: &str, accessed: DateTime<Utc>, ttl: Duration) -> bool {
+  async fn refresh(&self, id: &str, accessed: OffsetDateTime, ttl: Duration) -> bool {
     let mut map = self.entries.lock().expect("session store mutex poisoned");
     let now = Instant::now();
     let Some(entry) = Self::live_entry(&mut map, id, now) else {

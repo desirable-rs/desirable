@@ -54,12 +54,6 @@ use std::sync::Arc;
 /// ```
 #[async_trait::async_trait]
 pub trait Endpoint: Send + Sync + 'static {
-  /// Registered route metadata for the framework's dispatch tables.
-  #[doc(hidden)]
-  fn desirable_route_template(&self) -> Option<&Arc<str>> {
-    None
-  }
-
   /// Calls the endpoint with the given request.
   ///
   /// # Arguments

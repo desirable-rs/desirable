@@ -282,7 +282,7 @@ async fn dispatch(
     span.record("http.status", response.status().as_u16());
     span.record("http.duration_ms", started.elapsed().as_millis() as u64);
   }
-  Ok(response.inner)
+  Ok(response.into_inner())
 }
 
 /// Awaits `fut`, turning a panic inside it into `Err(payload)`.
@@ -360,6 +360,7 @@ fn resolve_client_ip(
 /// Whether a connection error occurred during normal serving or while
 /// draining after a shutdown signal (see [`Server::on_connection_error`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConnectionPhase {
   /// The server was still accepting/serving normally.
   Serving,

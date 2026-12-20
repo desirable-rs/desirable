@@ -494,3 +494,30 @@ async fn preconditions_precede_range_and_compare_the_selected_representation() {
   }
   server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_options_preserve_directory_index() {
+  use desirable::{ServeFile, ServeOptions, test::TestClient};
+  let f = Fixture::new("shared-options");
+  let policy = ServeOptions::new()
+    .cache_control("no-cache")
+    .strong_etag(true)
+    .precompressed(true);
+  let mut app = Router::new();
+  app.get(
+    "/file",
+    ServeFile::new(f.dist.join("NOTES.md")).with_options(policy.clone()),
+  );
+  app.fallback(
+    ServeDir::new(f.dist.clone())
+      .index_file("NOTES.md")
+      .with_options(policy),
+  );
+  let client = TestClient::new(app);
+  for path in ["/", "/file"] {
+    let r = client.get(path).await;
+    assert_eq!(r.header_str("cache-control"), Some("no-cache"));
+    assert!(r.header_str("etag").unwrap().starts_with('"'));
+    assert_eq!(r.text(), "# notes\n");
+  }
+}

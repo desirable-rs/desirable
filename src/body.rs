@@ -50,6 +50,7 @@ where
 /// # let _ = body;
 /// # }
 /// ```
+#[non_exhaustive]
 pub enum Body {
   /// A fully buffered body.
   Full(Bytes),

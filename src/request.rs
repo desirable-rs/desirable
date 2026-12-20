@@ -895,13 +895,7 @@ impl Request {
       }
       layer = current.outer.as_deref();
     }
-    // Legacy single-slot state: a value assigned directly to
-    // `Router::state` (or inserted as a bare `Arc<dyn Any>` extension).
-    let state = self
-      .inner
-      .extensions()
-      .get::<Arc<dyn Any + Send + Sync>>()?;
-    Arc::clone(state).downcast::<T>().ok()
+    None
   }
 
   /// Returns the request's session, loaded by the

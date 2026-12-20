@@ -1,13 +1,13 @@
 //! Session renewal and expiry through the HTTP layer.
 use std::time::Duration;
 
-use chrono::Utc;
 use desirable::session::SessionData;
 use desirable::test::{TestClient, TestResponse, TestServer};
 use desirable::{
   MemorySessionStore, Request, Router, Session, SessionConfig, SessionLayer, SessionManager,
   SessionStore,
 };
+use time::OffsetDateTime;
 
 const KEY: &[u8] = b"test-key-32-bytes-0123456789abcd!";
 
@@ -17,8 +17,8 @@ fn config() -> SessionConfig {
 
 fn aged(created: i64, accessed: i64) -> Session {
   let mut data = SessionData::new();
-  data.created -= chrono::Duration::seconds(created);
-  data.accessed -= chrono::Duration::seconds(accessed);
+  data.created -= time::Duration::seconds(created);
+  data.accessed -= time::Duration::seconds(accessed);
   let mut session = Session::new(data);
   session.insert("user", "alice").unwrap();
   session
@@ -190,11 +190,19 @@ async fn refresh_does_not_replace_data_or_revive_a_deleted_entry() {
   data.data.insert("new".into(), "true".into());
   let ttl = Duration::from_secs(60);
   store.save_with_ttl(&data, Some(ttl)).await;
-  assert!(store.refresh(&data.id, Utc::now(), ttl).await);
+  assert!(
+    store
+      .refresh(&data.id, OffsetDateTime::now_utc(), ttl)
+      .await
+  );
   assert!(!store.refresh(&data.id, data.accessed, ttl).await);
   assert_eq!(store.load(&data.id).await.unwrap().data, data.data);
   store.remove(&data.id).await;
-  assert!(!store.refresh(&data.id, Utc::now(), ttl).await);
+  assert!(
+    !store
+      .refresh(&data.id, OffsetDateTime::now_utc(), ttl)
+      .await
+  );
   assert!(store.load(&data.id).await.is_none());
 }
 
@@ -258,4 +266,22 @@ async fn legacy_store_saves_normally_and_declines_unsupported_refresh() {
     .await;
   assert!(r.header("set-cookie").is_none());
   assert_eq!(r.text(), "alice");
+}
+
+// Signed by desirable 3.14.0. Do not regenerate with the current serializer.
+#[tokio::test]
+async fn reads_v3_cookie() {
+  let mut cfg = SessionConfig::new(b"0123456789abcdef0123456789abcdef");
+  cfg.max_age_secs = None;
+  let session=SessionManager::new(cfg).read_session("eyJpZCI6ImxlZ2FjeSIsImNyZWF0ZWQiOiIyMDI2LTAxLTAyVDAzOjA0OjA1LjEyMzQ1Njc4OVoiLCJhY2Nlc3NlZCI6IjIwMjYtMDEtMDJUMDM6MDQ6MDUuMTIzNDU2Nzg5WiIsInVzZXIiOiJcImFsaWNlXCIifXyAe_ZbrD3JzNXbub2NvH_JPo-TBPZ7O0-qkHfLkQ4qAQ==").await.unwrap().unwrap();
+  assert_eq!(session.id(), "legacy");
+  assert_eq!(session.created(), session.accessed());
+  assert_eq!(
+    session.created().unix_timestamp_nanos(),
+    1767323045123456789
+  );
+  assert_eq!(
+    session.get::<String>("user").unwrap().as_deref(),
+    Some("alice")
+  );
 }

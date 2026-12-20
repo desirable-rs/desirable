@@ -73,10 +73,10 @@ pub use manager::SessionManager;
 pub use store::{MemorySessionStore, SessionStore};
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use rand::Rng as _;
 use serde::Serialize;
 use std::collections::HashMap;
+pub use time::OffsetDateTime;
 
 use crate::Result;
 
@@ -195,21 +195,20 @@ impl Session {
   ///
   /// # Returns
   ///
-  /// A `DateTime<Utc>` representing the creation time
+  /// An `OffsetDateTime` representing the creation time
   ///
   /// # Example
   ///
   /// ```rust
   /// use desirable::{SessionManager, SessionConfig};
-  /// use chrono::Duration;
   ///
   /// let manager = SessionManager::with_random_key();
   /// let session = manager.create_session();
-  /// let now = chrono::Utc::now();
-  /// let age = now.signed_duration_since(session.created());
-  /// println!("Session created {} seconds ago", age.num_seconds());
+  /// let now = desirable::session::OffsetDateTime::now_utc();
+  /// let age = now - session.created();
+  /// println!("Session created {} seconds ago", age.whole_seconds());
   /// ```
-  pub fn created(&self) -> DateTime<Utc> {
+  pub fn created(&self) -> OffsetDateTime {
     self.inner.created
   }
 
@@ -220,12 +219,12 @@ impl Session {
   ///
   /// # Returns
   ///
-  /// A `DateTime<Utc>` representing the last access time
+  /// An `OffsetDateTime` representing the last access time
   ///
   /// # See Also
   ///
   /// - [`Session::touch`] - Update the access timestamp
-  pub fn accessed(&self) -> DateTime<Utc> {
+  pub fn accessed(&self) -> OffsetDateTime {
     self.inner.accessed
   }
 
@@ -628,20 +627,17 @@ impl Session {
   /// # Example
   ///
   /// ```rust
-  /// use desirable::{SessionManager, SessionConfig};
-  /// use chrono::Duration;
+  /// use desirable::{Session, session::{SessionData, OffsetDateTime}};
   ///
-  /// let manager = SessionManager::with_random_key();
-  /// let mut session = manager.create_session();
-  /// let original_accessed = session.accessed();
-  ///
-  /// // Simulate some time passing
+  /// let mut data = SessionData::new();
+  /// data.created = OffsetDateTime::UNIX_EPOCH;
+  /// data.accessed = data.created;
+  /// let mut session = Session::new(data);
   /// session.touch();
-  ///
-  /// assert!(session.accessed() > original_accessed);
+  /// assert!(session.accessed() > session.created());
   /// ```
   pub fn touch(&mut self) {
-    self.inner.accessed = Utc::now();
+    self.inner.accessed = OffsetDateTime::now_utc();
   }
 
   /// Consumes the session and returns the underlying `SessionData`.

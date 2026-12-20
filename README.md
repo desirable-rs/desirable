@@ -10,11 +10,13 @@
 
 Built on [hyper](https://github.com/hyperium/hyper) and [tokio](https://github.com/tokio-rs/tokio), desirable keeps the concepts you already know — plain functions as handlers, one-line middleware, typed state — and skips the rest. No macros, no extractor generics, no tower ecosystem required.
 
+Upgrading from 3.x? Read the [4.0 migration guide](docs/migration-4.md).
+
 ## Quick start
 
 ```toml
 [dependencies]
-desirable = "3"
+desirable = "4"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -33,10 +35,12 @@ async fn main() -> Result<()> {
 
     app.get("/", |_| async { "Hello, World!" });
     app.get("/users/:id", |req: Request| async move {
-        let users = req.state::<Vec<User>>().unwrap();
-        let id: i32 = req.param("id").unwrap_or(1);
-        let user = &users[id as usize - 1];
-        desirable::Response::json(user)
+        let users = req.state::<Vec<User>>().ok_or_else(|| desirable::error_msg("missing users"))?;
+        let id: i32 = req.param("id")?;
+        let user = users.iter().find(|user| user.id == id).ok_or_else(|| {
+            desirable::Error::with_status(desirable::http::StatusCode::NOT_FOUND, "user not found")
+        })?;
+        Ok::<_, desirable::Error>(desirable::Response::json(user))
     });
 
     desirable::new("127.0.0.1:3000").run(app).await
@@ -212,6 +216,10 @@ let name = req.state::<Config>().map(|config| config.name).unwrap_or("?");
 # server.shutdown().await.unwrap();
 # }
 ```
+
+Use `ServeOptions::new().cache_control("no-cache").strong_etag(true)` with
+`ServeFile::with_options` or `ServeDir::with_options` to share a policy.
+Directory indexes, fallback files and per-path overrides remain local.
 
 **Static files & SPA hosting** — `ServeFile` / `ServeDir` with extension-based `Content-Type` (including `.webmanifest`, `.avif`, `.map`, `.csv`, `.md`, …), directory `index.html` fallback, path-traversal protection (with public `resolve_within` for custom endpoints), conditional requests (`ETag`, `Last-Modified`, `304`), streaming responses with exact `Content-Length`, precompressed `.gz`/`.br` sibling serving, and `Cache-Control` configuration. `ServeDir::fallback("index.html")` plus `Router::fallback` serves a SPA directly:
 
@@ -830,7 +838,7 @@ throughout).
 
 ```toml
 [dependencies]
-desirable = "3"
+desirable = "4"
 ```
 
 ## Documentation

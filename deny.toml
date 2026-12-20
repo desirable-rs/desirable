@@ -1,12 +1,5 @@
-# Dependency checks run in CI (`cargo deny check advisories`).
-#
-# Vulnerabilities fail the build. Unmaintained and yanked crates only warn:
-# they are worth a look, but they are not a reason to block a release.
-
+# Block vulnerabilities and unmaintained crates in every feature set.
 [advisories]
 version = 2
 yanked = "warn"
-# chrono (sessions) and rustls-pemfile (feature `tls`) currently carry
-# "unmaintained" advisories. Both migrations are tracked in ROADMAP.md; until
-# they land these stay warnings so the audit remains about vulnerabilities.
-unmaintained = "none"
+unmaintained = "all"

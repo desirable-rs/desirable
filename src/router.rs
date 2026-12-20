@@ -61,7 +61,7 @@ use crate::{DynEndpoint, Endpoint, IntoResponse, Middleware, Next, Request, Resp
 /// ```
 pub struct Router {
   /// Optional path prefix for all routes in this router
-  pub prefix: Option<String>,
+  prefix: Option<String>,
   /// Router-wide middleware applied to every request handled by this router:
   /// matched routes, 404 fallbacks, and 405 fallbacks. Registration order
   /// relative to routes does not matter.
@@ -69,22 +69,18 @@ pub struct Router {
   /// Middleware travels with this router's routes through [`Router::merge`]
   /// as a scope: a parent router's middleware runs around everything, while a
   /// child router's middleware runs only for the child's routes.
-  pub middlewares: Vec<Arc<dyn Middleware>>,
+  middlewares: Vec<Arc<dyn Middleware>>,
   /// Explicit registration-order middleware installed via
   /// [`Router::route_layer`]. Applies only to routes registered after it.
   route_middlewares: Vec<Arc<dyn Middleware>>,
   /// Snapshot of `route_middlewares`, shared with scoped endpoints.
   route_middlewares_arc: Arc<Vec<Arc<dyn Middleware>>>,
-  /// Route tables keyed by HTTP method.
-  ///
-  /// Each method holds a *list* of tables: [`Router::merge`] appends the
-  /// target's tables instead of replacing them, so routes registered on both
-  /// routers survive a merge.
-  pub routes: HashMap<hyper::Method, Vec<route_recognizer::Router<Box<DynEndpoint>>>>,
+  /// Merged entries are replayed into one table per method.
+  routes: HashMap<hyper::Method, route_recognizer::Router<Registered>>,
   /// Exact-match fast path for routes without `:param`/`*wildcard`
   /// segments, consulted before the linear pattern tables. Routes are
   /// registered here *and* in `routes`; the fast map only answers first.
-  static_routes: HashMap<hyper::Method, HashMap<String, Box<DynEndpoint>>>,
+  static_routes: HashMap<hyper::Method, HashMap<String, Registered>>,
   /// Canonical route registry used by [`Router::merge`] to re-register a
   /// child router's endpoints wrapped in its middleware scope.
   entries: Vec<RouteEntry>,
@@ -94,14 +90,9 @@ pub struct Router {
   /// matching literal prefix wins.
   nested: Vec<Mount>,
   /// Handler for unmatched routes
-  pub not_found_handler: Box<DynEndpoint>,
+  not_found_handler: Box<DynEndpoint>,
   /// Handler for paths that exist under other methods
-  pub method_not_allowed_handler: Box<DynEndpoint>,
-  /// Shared application state, injected into every request's extensions.
-  /// Set via [`Router::with_state`], read via [`Request::state`](crate::Request::state).
-  /// Holds the most recent `with_state` value; a value assigned to it
-  /// directly keeps working through the legacy single-slot lookup.
-  pub state: Option<Arc<dyn Any + Send + Sync>>,
+  method_not_allowed_handler: Box<DynEndpoint>,
   /// Typed state entries from every [`Router::with_state`] call, keyed by
   /// type. Different types coexist; [`Request::state`](crate::Request::state)
   /// resolves them by type.
@@ -217,6 +208,8 @@ fn path_segments(path: &str) -> Vec<(usize, &str)> {
 /// One mounted sub-application: a compiled prefix pattern plus the endpoint
 /// that dispatches into the nested router.
 struct Mount {
+  template: Arc<str>,
+  router: Arc<Router>,
   pattern: MountPattern,
   endpoint: Arc<DynEndpoint>,
 }
@@ -299,9 +292,6 @@ struct ScopedEndpoint {
 
 #[async_trait::async_trait]
 impl Endpoint for ScopedEndpoint {
-  fn desirable_route_template(&self) -> Option<&Arc<str>> {
-    self.endpoint.as_ref().desirable_route_template()
-  }
   async fn call(&self, req: Request) -> Result {
     Next {
       endpoint: &*self.endpoint,
@@ -318,17 +308,6 @@ impl Endpoint for ScopedEndpoint {
 struct Registered {
   template: Arc<str>,
   endpoint: Arc<DynEndpoint>,
-}
-
-#[async_trait::async_trait]
-impl Endpoint for Registered {
-  fn desirable_route_template(&self) -> Option<&Arc<str>> {
-    Some(&self.template)
-  }
-
-  async fn call(&self, req: Request) -> Result {
-    self.endpoint.as_ref().call(req).await
-  }
 }
 
 #[async_trait::async_trait]
@@ -374,6 +353,39 @@ impl Default for Router {
 }
 
 impl Router {
+  /// Lists explicit registrations, including merged and nested routes.
+  /// Excludes fallbacks and implicit HEAD or OPTIONS handling. Order is not dispatch priority.
+  pub fn routes(&self) -> impl Iterator<Item = (&hyper::Method, String)> {
+    let mut routes = Vec::new();
+    self.collect_routes("", &mut routes);
+    routes.into_iter()
+  }
+
+  fn collect_routes<'a>(&'a self, base: &str, out: &mut Vec<(&'a hyper::Method, String)>) {
+    out.extend(
+      self
+        .entries
+        .iter()
+        .map(|entry| (&entry.method, format!("{base}{}", entry.path))),
+    );
+    for mount in &self.nested {
+      mount.router.collect_routes(
+        &format!("{base}{}", mount.template.trim_end_matches('/')),
+        out,
+      );
+    }
+  }
+
+  /// Prefix applied to new registrations.
+  pub fn path_prefix(&self) -> Option<&str> {
+    self.prefix.as_deref()
+  }
+
+  /// Number of router-wide middleware registrations.
+  pub fn middleware_count(&self) -> usize {
+    self.middlewares.len()
+  }
+
   /// Creates a new empty router.
   ///
   /// # Returns
@@ -392,7 +404,6 @@ impl Router {
       nested: Vec::new(),
       not_found_handler: Box::new(default_handler),
       method_not_allowed_handler: Box::new(default_method_not_allowed_handler),
-      state: None,
       states: Arc::new(HashMap::new()),
       error_handler: None,
     }
@@ -442,8 +453,7 @@ impl Router {
   #[must_use]
   pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
     let state: Arc<dyn Any + Send + Sync> = Arc::new(state);
-    Arc::make_mut(&mut self.states).insert(TypeId::of::<T>(), Arc::clone(&state));
-    self.state = Some(state);
+    Arc::make_mut(&mut self.states).insert(TypeId::of::<T>(), state);
     self
   }
 
@@ -671,31 +681,19 @@ impl Router {
       template: Arc::from(path.as_str()),
       endpoint: endpoint.clone(),
     };
-    let tables = self.routes.entry(method.clone()).or_default();
-    if tables.is_empty() {
-      tables.push(route_recognizer::Router::new());
-    }
     if !path.contains(':') && !path.contains('*') {
-      // Static path: also register in the O(1) fast map. `or_insert` keeps
-      // first-registration-wins; the pattern-table copy stays for public
-      // introspection of `routes` but is never dispatched (the fast map
-      // answers first).
-      tables
-        .last_mut()
-        .unwrap()
-        .add(&path, Box::new(registered.clone()));
       self
         .static_routes
         .entry(method.clone())
         .or_default()
         .entry(path.clone())
-        .or_insert_with(|| Box::new(registered.clone()));
-    } else {
-      tables
-        .last_mut()
-        .unwrap()
-        .add(&path, Box::new(registered.clone()));
+        .or_insert_with(|| registered.clone());
     }
+    self
+      .routes
+      .entry(method.clone())
+      .or_default()
+      .add(&path, registered);
     self.entries.push(RouteEntry {
       method,
       path,
@@ -940,16 +938,19 @@ impl Router {
   pub fn nest(&mut self, prefix: &str, router: Router) -> &mut Self {
     let template = normalize_prefix(prefix).unwrap_or_default();
     let pattern = MountPattern::parse(&template);
+    let router = Arc::new(router);
     let endpoint: Arc<DynEndpoint> = Arc::new(NestedEndpoint {
       pattern: pattern.clone(),
-      router: Arc::new(router),
+      router: Arc::clone(&router),
     });
     let endpoint = self.wrap_route_layer(endpoint);
-    let endpoint = Arc::new(Registered {
-      template: Arc::from(if template.is_empty() { "/" } else { &template }),
+    let template = Arc::from(if template.is_empty() { "/" } else { &template });
+    self.nested.push(Mount {
+      pattern,
       endpoint,
+      template,
+      router,
     });
-    self.nested.push(Mount { pattern, endpoint });
     self
   }
 
@@ -1053,8 +1054,7 @@ impl Router {
   /// Sets the handler for unmatched routes (404 fallback).
   ///
   /// Router-wide middleware installed with [`Router::with`] wraps this
-  /// handler too. The public `not_found_handler` field remains available for
-  /// direct access; this setter is the ergonomic entry point.
+  /// handler too.
   ///
   /// # Example
   ///
@@ -1149,9 +1149,6 @@ impl Router {
         states.entry(*type_id).or_insert_with(|| Arc::clone(value));
       }
     }
-    if self.state.is_none() {
-      self.state = target.state;
-    }
     // The child's routes stay inside the child's middleware scope; the
     // parent's own router-wide middleware is applied at dispatch time to
     // everything, including these merged routes.
@@ -1188,10 +1185,7 @@ impl Router {
         }) as Arc<DynEndpoint>
       };
       let endpoint = self.wrap_route_layer(endpoint);
-      self.nested.push(Mount {
-        pattern: mount.pattern,
-        endpoint,
-      });
+      self.nested.push(Mount { endpoint, ..mount });
     }
     self
   }
@@ -1226,7 +1220,7 @@ impl Router {
     // per-request allocation is needed.
     let matched = {
       let path = req.uri().path();
-      let lookup = |method: &hyper::Method| -> Option<(&DynEndpoint, route_recognizer::Params)> {
+      let lookup = |method: &hyper::Method| -> Option<(&Registered, route_recognizer::Params)> {
         self.lookup(method, path)
       };
       if is_head {
@@ -1236,12 +1230,14 @@ impl Router {
       }
     };
 
+    let mut template = None;
     let mut fallback_label = None;
     let endpoint: &DynEndpoint = if let Some((handler, matched_params)) = matched {
       for (name, value) in matched_params.iter() {
         params.insert(name.to_string(), value.to_string());
       }
-      handler
+      template = Some(&handler.template);
+      &*handler.endpoint
     } else if let Some((nested, mount_params)) = self.lookup_mount(req.uri().path()) {
       // Own routes win for a matching method; everything else under a mount
       // prefix belongs to the nested application. Mount `:param` captures
@@ -1250,7 +1246,8 @@ impl Router {
       for (name, value) in mount_params.iter() {
         params.insert(name.to_string(), value.to_string());
       }
-      nested
+      template = Some(&nested.template);
+      &*nested.endpoint
     } else {
       // No route for this method. If the path exists under other methods,
       // respond 405 Method Not Allowed; otherwise fall back to 404.
@@ -1303,18 +1300,12 @@ impl Router {
         outer,
       });
     }
-    // Legacy single-slot state: kept so `Router::state` assigned directly
-    // and readers of the bare `Arc<dyn Any>` extension keep working.
-    if let Some(state) = &self.state {
-      req.extensions_mut().insert(Arc::clone(state));
-    }
-
     // Direct dispatch has no server renderer. The outermost router then
     // owns completion and uses the error's mapped status.
     let local = (self.may_observe() && req.extensions().get::<Completion>().is_none())
       .then(|| Boundary::install(&mut req, tracing::Span::none()));
     if let Some(scope) = req.extensions().get::<Completion>() {
-      scope.select(endpoint.desirable_route_template(), fallback_label);
+      scope.select(template, fallback_label);
     }
 
     // Router-wide middleware wraps every outcome (matched route, 404, 405);
@@ -1349,8 +1340,8 @@ impl Router {
   /// `:param` segments captured. The longest prefix (most segments) wins; at
   /// equal length more literal segments beat `:param` segments; ties keep the
   /// first registered.
-  fn lookup_mount(&self, path: &str) -> Option<(&DynEndpoint, route_recognizer::Params)> {
-    let mut best: Option<(usize, usize, &DynEndpoint, route_recognizer::Params)> = None;
+  fn lookup_mount(&self, path: &str) -> Option<(&Mount, route_recognizer::Params)> {
+    let mut best: Option<(usize, usize, &Mount, route_recognizer::Params)> = None;
     for mount in &self.nested {
       let Some((_, params)) = mount.pattern.match_path(path) else {
         continue;
@@ -1361,7 +1352,7 @@ impl Router {
         None => true,
       };
       if better {
-        best = Some((rank.0, rank.1, &*mount.endpoint, params));
+        best = Some((rank.0, rank.1, mount, params));
       }
     }
     best.map(|(_, _, endpoint, params)| (endpoint, params))
@@ -1373,7 +1364,7 @@ impl Router {
     &self,
     method: &hyper::Method,
     path: &str,
-  ) -> Option<(&DynEndpoint, route_recognizer::Params)> {
+  ) -> Option<(&Registered, route_recognizer::Params)> {
     let trimmed = path.strip_suffix('/').filter(|t| !t.is_empty());
     let static_hit = self
       .static_exact(method, path)
@@ -1384,12 +1375,8 @@ impl Router {
     self.match_path(method, path)
   }
 
-  fn static_exact(&self, method: &hyper::Method, path: &str) -> Option<&DynEndpoint> {
-    self
-      .static_routes
-      .get(method)?
-      .get(path)
-      .map(|endpoint| &**endpoint)
+  fn static_exact(&self, method: &hyper::Method, path: &str) -> Option<&Registered> {
+    self.static_routes.get(method)?.get(path)
   }
 
   /// Attempts to match `method`'s route tables against `path`, tolerating a
@@ -1399,16 +1386,16 @@ impl Router {
     &self,
     method: &hyper::Method,
     path: &str,
-  ) -> Option<(&DynEndpoint, route_recognizer::Params)> {
-    let tables = self.routes.get(method)?;
-    let try_one = |p: &str| tables.iter().find_map(|table| table.recognize(p).ok());
+  ) -> Option<(&Registered, route_recognizer::Params)> {
+    let table = self.routes.get(method)?;
+    let try_one = |p: &str| table.recognize(p).ok();
     try_one(path)
       .or_else(|| {
         let trimmed = path.strip_suffix('/')?;
         (!trimmed.is_empty()).then(|| try_one(trimmed)).flatten()
       })
       .map(|m| {
-        let handler: &DynEndpoint = &***m.handler();
+        let handler = *m.handler();
         (handler, m.params().clone())
       })
   }
@@ -1418,18 +1405,18 @@ impl Router {
   /// fast-map hits count as matches too.
   fn matching_methods(&self, path: &str) -> Vec<hyper::Method> {
     let trimmed = path.strip_suffix('/').filter(|t| !t.is_empty());
-    let matches = |table: &route_recognizer::Router<Box<DynEndpoint>>| {
+    let matches = |table: &route_recognizer::Router<Registered>| {
       table.recognize(path).is_ok()
         || trimmed.is_some_and(|trimmed| table.recognize(trimmed).is_ok())
     };
     let mut methods: Vec<hyper::Method> = self
       .routes
       .iter()
-      .filter(|(method, tables)| {
+      .filter(|(method, table)| {
         let static_hit = self.static_routes.get(method).is_some_and(|t| {
           t.contains_key(path) || trimmed.is_some_and(|trimmed| t.contains_key(trimmed))
         });
-        static_hit || tables.iter().any(matches)
+        static_hit || matches(table)
       })
       .map(|(method, _)| method.clone())
       .collect();
@@ -1537,8 +1524,8 @@ mod tests {
     let mut api = Router::new().prefix("/api");
     api.get("/users", |_| async { "users" });
     let tables = api.routes.get(&hyper::Method::GET).unwrap();
-    assert!(tables.iter().any(|t| t.recognize("/api/users").is_ok()));
-    assert!(tables.iter().all(|t| t.recognize("/users").is_err()));
+    assert!(tables.recognize("/api/users").is_ok());
+    assert!(tables.recognize("/users").is_err());
   }
 
   #[test]
@@ -1565,7 +1552,7 @@ mod tests {
 
     // Scoped middleware survived the merge: chain captured on the endpoint.
     let tables = app.routes.get(&hyper::Method::GET).unwrap();
-    assert!(tables.iter().any(|t| t.recognize("/api/ping").is_ok()));
+    assert!(tables.recognize("/api/ping").is_ok());
   }
 
   #[test]
@@ -1705,10 +1692,6 @@ mod tests {
 
   #[test]
   fn test_lookup_mount_specificity() {
-    let ptr = |router: &Router, index: usize| -> *const DynEndpoint {
-      &*router.nested[index].endpoint as *const DynEndpoint
-    };
-
     let mut app = Router::new();
     let mut v1 = Router::new();
     v1.get("/thing", |_| async { "v1" });
@@ -1718,10 +1701,10 @@ mod tests {
     app.nest("/api/:version", v2); // index 1: 2 segments, 1 literal
 
     let (endpoint, params) = app.lookup_mount("/api/v2/thing").unwrap();
-    assert_eq!(endpoint as *const DynEndpoint, ptr(&app, 1));
+    assert!(std::ptr::eq(endpoint, &app.nested[1]));
     assert_eq!(params.find("version"), Some("v2"));
     let (endpoint, _) = app.lookup_mount("/api").unwrap();
-    assert_eq!(endpoint as *const DynEndpoint, ptr(&app, 0));
+    assert!(std::ptr::eq(endpoint, &app.nested[0]));
 
     // At equal length, literal segments beat `:param` segments.
     let mut app = Router::new();
@@ -1732,7 +1715,7 @@ mod tests {
     app.nest("/api/:version", param); // index 0
     app.nest("/api/v1", literal); // index 1
     let (endpoint, _) = app.lookup_mount("/api/v1/t").unwrap();
-    assert_eq!(endpoint as *const DynEndpoint, ptr(&app, 1));
+    assert!(std::ptr::eq(endpoint, &app.nested[1]));
 
     // Ties keep the first registered.
     let mut app = Router::new();
@@ -1743,7 +1726,7 @@ mod tests {
     app.nest("/api/:a", first); // index 0
     app.nest("/api/:b", second); // index 1
     let (endpoint, params) = app.lookup_mount("/api/x/t").unwrap();
-    assert_eq!(endpoint as *const DynEndpoint, ptr(&app, 0));
+    assert!(std::ptr::eq(endpoint, &app.nested[0]));
     assert_eq!(params.find("a"), Some("x"));
     assert!(params.find("b").is_none());
   }

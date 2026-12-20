@@ -1,5 +1,4 @@
 use crate::Response;
-use std::fmt;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use thiserror::Error;
@@ -106,7 +105,14 @@ fn default_error_response(err: &Error) -> Response {
 /// }
 /// ```
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
+  /// Explicit HTTP status and display message. The default renderer masks 5xx messages.
+  #[error("{message}")]
+  Status {
+    status: hyper::StatusCode,
+    message: String,
+  },
   /// Hyper I/O error
   #[error("hyper error {0:?}")]
   Hyper(#[from] hyper::Error),
@@ -191,14 +197,11 @@ impl Error {
   /// ([`set_error_handler`] or
   /// [`Router::error_handler`](crate::Router::error_handler)) receives the
   /// error like any other and reads [`Error::status`] and its `Display`.
-  ///
-  /// The status travels inside [`Error::Any`]; 4.0 promotes it to a
-  /// first-class variant (adding a variant in 3.x would be semver-major).
   pub fn with_status(status: hyper::StatusCode, message: impl Into<String>) -> Self {
-    Error::Any(anyhow::Error::new(StatusError {
+    Self::Status {
       status,
       message: message.into(),
-    }))
+    }
   }
 
   /// Returns the HTTP status code that best represents this error.
@@ -217,9 +220,7 @@ impl Error {
       Error::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
       #[cfg(feature = "multipart")]
       Error::Multipart(_) => StatusCode::BAD_REQUEST,
-      Error::Any(err) => err
-        .downcast_ref::<StatusError>()
-        .map_or(StatusCode::INTERNAL_SERVER_ERROR, |err| err.status),
+      Self::Status { status, .. } => *status,
       _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
   }
@@ -231,23 +232,6 @@ impl Error {
     self.status().is_server_error()
   }
 }
-
-/// Error payload behind [`Error::with_status`]: a status plus the message
-/// meant for clients. Private, and carried inside [`Error::Any`], so no
-/// public enum variant is added in 3.x.
-#[derive(Debug)]
-struct StatusError {
-  status: hyper::StatusCode,
-  message: String,
-}
-
-impl fmt::Display for StatusError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.message)
-  }
-}
-
-impl std::error::Error for StatusError {}
 
 /// Creates a `MissingParam` error.
 ///
@@ -409,7 +393,7 @@ mod tests {
     use http_body_util::BodyExt as _;
 
     let response: Response = error_msg("secret-db-password").into();
-    let body = response.inner.collect().await.unwrap().to_bytes();
+    let body = response.into_inner().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert!(!text.contains("secret-db-password"));
     assert_eq!(text, "internal server error");
@@ -420,7 +404,7 @@ mod tests {
     use http_body_util::BodyExt as _;
 
     let response: Response = missing_param("user_id").into();
-    let body = response.inner.collect().await.unwrap().to_bytes();
+    let body = response.into_inner().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert!(text.contains("user_id"), "got: {}", text);
   }

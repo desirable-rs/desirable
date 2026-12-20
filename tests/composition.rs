@@ -402,11 +402,8 @@ async fn nest_child_state_overrides_and_parent_types_stay_visible() {
 }
 
 #[tokio::test]
-async fn legacy_state_field_still_resolves() {
-  use std::sync::Arc;
-
-  let mut app = Router::new();
-  app.state = Some(Arc::new(SubState(9)) as Arc<dyn std::any::Any + Send + Sync>);
+async fn typed_state_survives_other_registrations() {
+  let mut app = Router::new().with_state(SubState(9)).with_state("other");
   app.get("/legacy", |req: Request| async move {
     format!("{}", req.state::<SubState>().map(|s| s.0).unwrap_or(0))
   });
@@ -691,4 +688,21 @@ async fn mount_specificity_longest_then_literal_then_registration() {
   assert_eq!(client.get("/api/v2/thing").await.text(), "versioned:v2");
   // A single segment can only match the shorter mount.
   assert_eq!(client.get("/api").await.text(), "api-root");
+}
+
+#[test]
+fn routes_include_merged_and_mounted_templates() {
+  let mut child = Router::new().prefix("/api");
+  child.get("/items/:id", |_| async { "item" });
+  let mut group = Router::new();
+  group.nest("/tenant/:org", child);
+  let mut app = Router::new();
+  app.merge(group);
+  assert_eq!(
+    app.routes().collect::<Vec<_>>(),
+    vec![(
+      &hyper::Method::GET,
+      "/tenant/:org/api/items/:id".to_string()
+    )]
+  );
 }

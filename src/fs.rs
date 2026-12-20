@@ -146,6 +146,14 @@ pub struct ServeFile {
 }
 
 impl ServeFile {
+  /// Replaces the shared cache, compression and validator policy.
+  /// Directory index, fallback and path overrides are preserved.
+  #[must_use]
+  pub fn with_options(mut self, options: ServeOptions) -> Self {
+    self.options = options;
+    self
+  }
+
   /// Creates a new ServeFile endpoint.
   ///
   /// # Arguments
@@ -174,7 +182,7 @@ impl ServeFile {
   /// ```
   #[must_use]
   pub fn cache_control(mut self, value: &str) -> Self {
-    self.options.cache_control = Some(parse_cache_control(value));
+    self.options = self.options.cache_control(value);
     self
   }
 
@@ -183,7 +191,7 @@ impl ServeFile {
   /// `Vary: Accept-Encoding`.
   #[must_use]
   pub fn precompressed(mut self, yes: bool) -> Self {
-    self.options.precompressed = yes;
+    self.options = self.options.precompressed(yes);
     self
   }
 
@@ -192,7 +200,7 @@ impl ServeFile {
   /// and cached.
   #[must_use]
   pub fn strong_etag(mut self, yes: bool) -> Self {
-    self.options.strong_etag = yes;
+    self.options = self.options.strong_etag(yes);
     self
   }
 }
@@ -308,8 +316,7 @@ impl Endpoint for ServeFile {
 /// Per-endpoint serving options (builder-configured). Parsed eagerly so the
 /// request path never validates or re-parses configuration values.
 #[derive(Clone, Debug, Default)]
-struct ServeOptions {
-  index_file: Option<String>,
+pub struct ServeOptions {
   /// Emits `Cache-Control` on 200/304 when set.
   cache_control: Option<header::HeaderValue>,
   /// Serves `.br`/`.gz` siblings with `Content-Encoding` when the client
@@ -317,6 +324,39 @@ struct ServeOptions {
   precompressed: bool,
   /// Strong content-hash ETag instead of the default weak validator.
   strong_etag: bool,
+}
+
+impl ServeOptions {
+  /// Default policy with weak validators and no precompressed siblings.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Sets Cache-Control. Panics for an invalid header value.
+  #[must_use]
+  pub fn cache_control(mut self, value: &str) -> Self {
+    self.cache_control = Some(parse_cache_control(value));
+    self
+  }
+
+  /// Serves precompressed `.gz`/`.br` siblings when the client accepts
+  /// them (brotli preferred). Responses gain `Content-Encoding` and
+  /// `Vary: Accept-Encoding`.
+  #[must_use]
+  pub fn precompressed(mut self, yes: bool) -> Self {
+    self.precompressed = yes;
+    self
+  }
+
+  /// Uses a strong content-hash ETag instead of the default weak
+  /// `mtime`+`size` validator. The hash is computed once per file version
+  /// and cached.
+  #[must_use]
+  pub fn strong_etag(mut self, yes: bool) -> Self {
+    self.strong_etag = yes;
+    self
+  }
 }
 
 /// Case-insensitive ASCII `starts_with` for a trimmed string — no
@@ -519,7 +559,10 @@ async fn try_serve_file_with_cache(
   cache_source: CacheSource<'_>,
 ) -> Result<Option<Response>> {
   // A missing file is a client-visible 404, not a server error.
-  let index_name = options.index_file.as_deref().unwrap_or("index.html");
+  let index_name = match &cache_source {
+    CacheSource::Default => "index.html",
+    CacheSource::Dir { dir, .. } => dir.index_file.as_deref().unwrap_or("index.html"),
+  };
   let (mut file, mut meta, index_fallback) = match open_for_serve(path, index_name).await {
     Ok(opened) => opened,
     Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -867,6 +910,7 @@ async fn open_for_serve(
 pub struct ServeDir {
   /// The directory to serve files from
   dir: PathBuf,
+  index_file: Option<String>,
   /// Symlink-resolved `dir`, computed once (at construction, or on the
   /// first request when the directory did not exist yet); requests are
   /// required to canonicalize into this base.
@@ -880,6 +924,14 @@ pub struct ServeDir {
 }
 
 impl ServeDir {
+  /// Replaces the shared cache, compression and validator policy.
+  /// Directory index, fallback and path overrides are preserved.
+  #[must_use]
+  pub fn with_options(mut self, options: ServeOptions) -> Self {
+    self.options = options;
+    self
+  }
+
   /// Set the directory index filename. Defaults to index.html.
   /// Panics on empty names, traversal, path separators or NUL.
   #[must_use]
@@ -888,7 +940,7 @@ impl ServeDir {
       !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0', ':']),
       "index must be a single filename"
     );
-    self.options.index_file = Some(name.to_owned());
+    self.index_file = Some(name.to_owned());
     self
   }
 
@@ -913,6 +965,7 @@ impl ServeDir {
       dir,
       canonical_base,
       options: ServeOptions::default(),
+      index_file: None,
       cache_rules: Vec::new(),
       fallback: None,
     }
@@ -930,7 +983,7 @@ impl ServeDir {
   /// ```
   #[must_use]
   pub fn cache_control(mut self, value: &str) -> Self {
-    self.options.cache_control = Some(parse_cache_control(value));
+    self.options = self.options.cache_control(value);
     self
   }
 
@@ -1007,7 +1060,7 @@ impl ServeDir {
   /// `Vary: Accept-Encoding`.
   #[must_use]
   pub fn precompressed(mut self, yes: bool) -> Self {
-    self.options.precompressed = yes;
+    self.options = self.options.precompressed(yes);
     self
   }
 
@@ -1016,7 +1069,7 @@ impl ServeDir {
   /// and cached.
   #[must_use]
   pub fn strong_etag(mut self, yes: bool) -> Self {
-    self.options.strong_etag = yes;
+    self.options = self.options.strong_etag(yes);
     self
   }
 

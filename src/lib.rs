@@ -60,7 +60,7 @@ pub mod websocket;
 pub use body::{Body, BodySender, BoxError};
 pub use cors::Cors;
 pub use error::{Error, error_msg, invalid_param, missing_param, set_error_handler};
-pub use fs::{ServeDir, ServeFile, resolve_within};
+pub use fs::{ServeDir, ServeFile, ServeOptions, resolve_within};
 pub use health::Health;
 pub use into_response::IntoResponse;
 pub use kernel::{DynEndpoint, Endpoint, Middleware, Next};

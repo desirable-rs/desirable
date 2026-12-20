@@ -13,6 +13,7 @@ const BUCKET_IDLE_SECS: u64 = 60;
 
 /// A quota namespace within one store. Use stable identifiers, never raw credentials.
 #[derive(Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum RateLimitKey {
   /// Client address resolved using the server's trusted proxy policy.
   Ip(IpAddr),
@@ -33,6 +34,7 @@ pub struct RateLimitPolicy {
 
 /// Outcome of a single atomic acquisition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RateLimitDecision {
   /// One token was consumed.
   Allow,

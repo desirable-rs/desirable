@@ -39,10 +39,27 @@ pub(crate) static CONTENT_TYPE_OCTET: header::HeaderValue =
 /// ```
 pub struct Response {
   /// The underlying hyper response
-  pub inner: HyperResponse,
+  inner: HyperResponse,
 }
 
 impl Response {
+  /// Borrows the underlying HTTP response.
+  pub fn as_inner(&self) -> &HyperResponse {
+    &self.inner
+  }
+  /// Mutably borrows the underlying HTTP response.
+  pub fn as_inner_mut(&mut self) -> &mut HyperResponse {
+    &mut self.inner
+  }
+  /// Consumes this wrapper, returning the HTTP response.
+  pub fn into_inner(self) -> HyperResponse {
+    self.inner
+  }
+  /// Borrows the response headers.
+  pub fn headers(&self) -> &hyper::HeaderMap {
+    self.inner.headers()
+  }
+
   /// Creates a new Response with the given hyper response.
   fn new(response: HyperResponse) -> Self {
     Self { inner: response }
