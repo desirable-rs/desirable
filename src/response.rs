@@ -4,6 +4,16 @@ use bytes::Bytes;
 use hyper::StatusCode;
 use hyper::header;
 
+/// Inspect all field lines, including comma lists and opaque field values.
+pub(crate) fn varies_on(headers: &hyper::HeaderMap, name: &str) -> bool {
+  headers.get_all(header::VARY).iter().any(|v| {
+    v.as_bytes().split(|&b| b == b',').any(|part| {
+      let field = part.trim_ascii();
+      field == b"*" || field.eq_ignore_ascii_case(name.as_bytes())
+    })
+  })
+}
+
 /// Cached content-type header value for JSON responses.
 pub(crate) static CONTENT_TYPE_JSON: header::HeaderValue =
   header::HeaderValue::from_static("application/json");
@@ -277,6 +287,22 @@ impl Response {
     value: hyper::header::HeaderValue,
   ) {
     self.inner.headers_mut().append(key, value);
+  }
+
+  /// Adds a request header name to Vary unless already covered, including by `*`.
+  /// Preserves existing values and matches header names case-insensitively.
+  ///
+  /// ```
+  /// use desirable::{Response, header};
+  /// let res = Response::html("hello").vary(header::ACCEPT);
+  /// assert_eq!(res.headers()[header::VARY], "accept");
+  /// ```
+  #[must_use]
+  pub fn vary(mut self, name: header::HeaderName) -> Self {
+    if !varies_on(self.headers(), name.as_str()) {
+      self.append_header(header::VARY, header::HeaderValue::from(name));
+    }
+    self
   }
 
   /// Returns a mutable reference to the response headers.

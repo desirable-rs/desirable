@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use super::pattern::{Part, parts, tokens};
 use crate::Params;
 
 #[derive(Default)]
@@ -72,24 +73,6 @@ impl<T> Default for Index<T> {
   }
 }
 
-// All literal transitions end at these boundaries. A capture can consume
-// several tokens, including dots and (for a wildcard) slashes.
-fn tokens(mut path: &str) -> impl Iterator<Item = &str> {
-  std::iter::from_fn(move || {
-    if path.is_empty() {
-      return None;
-    }
-    let end = match path.find(['/', '.']) {
-      Some(0) => 1,
-      Some(n) => n,
-      None => path.len(),
-    };
-    let (token, rest) = path.split_at(end);
-    path = rest;
-    Some(token)
-  })
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Edge {
   Literal,
@@ -137,33 +120,33 @@ impl<T> Index<T> {
     let mut at = 0;
     // Repeated or trailing separators contribute an empty literal.
     let mut separator = false;
-    for token in tokens(path.strip_prefix('/').unwrap_or(path)) {
+    for (part, value) in parts(path) {
       let next = self.nodes.len();
       let node = &mut self.nodes[at];
-      let boundary = matches!(token, "/" | ".");
+      let boundary = matches!(part, Part::Literal("/" | "."));
       if separator && boundary {
         route.rank[0] += 1;
       }
       separator = boundary;
-      at = if let Some(name) = token.strip_prefix(':') {
-        route.names.push(name.into());
+      at = if part == Part::Param {
+        route.names.push(value.into());
         route.rank[1] += 1;
         *node.param.get_or_insert(next)
-      } else if let Some(name) = token.strip_prefix('*') {
-        route.names.push(name.into());
+      } else if part == Part::Tail {
+        route.names.push(value.into());
         route.rank[2] += 1;
         *node.tail.get_or_insert(next)
       } else {
         route.rank[0] += usize::from(!boundary);
-        node.literals.child(token, next)
+        node.literals.child(value, next)
       };
       if at == next {
         // A capture consumes at least one token. Its self edge is
         // older than any suffix, so it wins greedy split ties.
         let mut child = Node::default();
-        if token.starts_with(':') {
+        if part == Part::Param {
           child.param = Some(next);
-        } else if token.starts_with('*') {
+        } else if part == Part::Tail {
           child.tail = Some(next);
         }
         self.nodes.push(child);

@@ -11,6 +11,20 @@ use std::collections::HashMap;
 
 // ===== Router Creation Benchmarks =====
 
+fn route_conflicts_benchmark(c: &mut Criterion) {
+  for size in [10, 100, 1000] {
+    let mut app = Router::new();
+    for i in 0..size {
+      app.get(&format!("/api/r{i}/:id"), |_| async { "ok" });
+    }
+    app.get("/api/r0/:key", |_| async { "replacement" });
+    assert_eq!(app.route_conflicts().len(), 1);
+    c.bench_function(&format!("route_conflicts/{size}"), |b| {
+      b.iter(|| app.route_conflicts())
+    });
+  }
+}
+
 fn router_creation_benchmark(c: &mut Criterion) {
   c.bench_function("router_new", |b| b.iter(Router::new));
 
@@ -208,6 +222,7 @@ criterion_group!(
   benches,
   service_metrics,
   router_creation_benchmark,
+  route_conflicts_benchmark,
   response_creation_benchmark,
   into_response_benchmark,
   params_access_benchmark,

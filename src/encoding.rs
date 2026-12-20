@@ -47,7 +47,7 @@ impl Encodings {
 }
 
 // Thousandths avoid rounding and reject exponents, signs and excess precision.
-fn weight(param: &str) -> Option<u16> {
+pub(crate) fn weight(param: &str) -> Option<u16> {
   let (key, value) = param.trim().split_once('=')?;
   if !key.trim().eq_ignore_ascii_case("q") {
     return None;

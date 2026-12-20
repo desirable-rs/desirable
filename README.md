@@ -117,6 +117,60 @@ can also affect a tie. Identical dynamic shapes behave differently. Registering 
 `/u/:key` selects the second handler. Prefer distinct path shapes or add an
 exact route for the intersection when both handlers have different semantics.
 
+**Route diagnostics** — call `app.route_conflicts()` in a test or at
+startup. Each record names the method, the winning and shadowed templates,
+and their zero-based positions in `app.routes()`. For identical static paths
+the first registration wins. Dynamic shapes that differ only in capture
+names keep the last handler. Merged registrations share a table. Each mount
+has a separate table. Partial overlaps and mount collisions are outside this
+check. Calling it does not change dispatch.
+
+```rust
+use desirable::Router;
+
+let mut app = Router::new();
+app.get("/users/:id", |_| async { "first" });
+app.get("/users/:key", |_| async { "second" });
+let conflicts = app.route_conflicts();
+assert_eq!(conflicts[0].winner(), "/users/:key");
+assert_eq!(conflicts[0].shadowed(), "/users/:id");
+```
+
+**Representation selection** — offer the actual Content-Type values you can
+render. The selected string borrows from your offers. More specific Accept
+ranges take precedence for each offer, including explicit refusals. Equal
+weights across offers keep the supplied order. With no Accept field the
+first valid offer wins. Empty fields alone or no match return `None`.
+Choose your own fallback or 406 and vary the response on Accept either way.
+
+```rust
+use desirable::{Request, Response, Result, header};
+
+async fn status(req: Request) -> Result {
+    const JSON: &str = "application/json";
+    const TEXT: &str = "text/plain; charset=utf-8";
+    let response = match req.preferred_media_type(&[JSON, TEXT]) {
+        Some(JSON) => Response::json(serde_json::json!({ "ready": true })),
+        Some(TEXT) => Response::from("ready"),
+        _ => Response::with_status(406, "Expected JSON or text".into())?,
+    };
+    Ok(response.vary(header::ACCEPT))
+}
+# #[tokio::main]
+# async fn main() {
+# let mut app = desirable::Router::new();
+# app.get("/status", status);
+# let client = desirable::test::TestClient::new(app);
+# let res = client.request_with("GET", "/status", &[("accept", "text/plain")], None).await;
+# assert_eq!(res.header_str("vary"), Some("accept"));
+# assert_eq!(res.text(), "ready");
+# }
+```
+
+`Response::vary` leaves existing values intact and skips names already
+covered by another field or by `*`. See [the composition example](examples/composition/src/main.rs)
+for a second representation pair and a startup check.
+
 **Composition** — `Router::nest(prefix, router)` mounts a sub-application
 whole: its routes live under the prefix, its request path is stripped to be
 mount-relative, and its own 404/405 handlers, middleware, error renderer, and

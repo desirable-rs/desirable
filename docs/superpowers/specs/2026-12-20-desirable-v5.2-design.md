@@ -1,4 +1,4 @@
-# Desirable 5.2 proposal — Diagnose duplicate registrations
+# Desirable 5.2 — Diagnose duplicate registrations
 
 ## User story
 
@@ -9,7 +9,7 @@ An application should be able to catch this in a test without starting the
 server or sending a request. The same check should explain why registering
 a static path twice keeps the first handler.
 
-## Proposed public surface
+## Public surface
 
 ```rust,ignore
 let mut app = Router::new();
@@ -21,7 +21,7 @@ for conflict in app.route_conflicts() {
 }
 ```
 
-Start with one opt-in query, `Router::route_conflicts(&self) -> Vec<RouteConflict>`.
+Use one opt-in query, `Router::route_conflicts(&self) -> Vec<RouteConflict>`.
 The returned records own their templates. Give RouteConflict private fields,
 Debug and Display, and accessors for method, winning template, shadowed
 template and both zero-based positions in the current `routes()` traversal.

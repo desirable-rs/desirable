@@ -88,42 +88,29 @@ fn compressible(headers: &HeaderMap) -> bool {
     .any(|prefix| starts_with_ignore_case(ct, prefix))
 }
 
-/// Whether `Vary` already lists `Accept-Encoding`.
-fn varies_on_accept_encoding(headers: &HeaderMap) -> bool {
-  headers
-    .get_all(header::VARY)
-    .iter()
-    .filter_map(|value| value.to_str().ok())
-    .flat_map(|value| value.split(','))
-    .any(|token| token.trim() == "*" || token.trim().eq_ignore_ascii_case("accept-encoding"))
-}
-
 /// Adds `Accept-Encoding` to `Vary`, keeping whatever else the response
 /// varies on (one header, every token). Without it a shared cache may hand
 /// the gzip variant to a client that never asked for it.
 fn add_vary_accept_encoding(headers: &mut HeaderMap) {
-  if varies_on_accept_encoding(headers) {
-    return;
-  }
-  let existing: Vec<&HeaderValue> = headers.get_all(header::VARY).iter().collect();
-  if existing.is_empty() {
-    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+  if crate::response::varies_on(headers, "Accept-Encoding") {
     return;
   }
   let mut combined = String::new();
-  for value in existing {
-    if let Ok(value) = value.to_str() {
-      if !combined.is_empty() {
-        combined.push_str(", ");
-      }
-      combined.push_str(value.trim());
+  for value in headers.get_all(header::VARY) {
+    let Ok(value) = value.to_str() else {
+      headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+      return;
+    };
+    if !combined.is_empty() {
+      combined.push_str(", ");
     }
+    combined.push_str(value.trim());
   }
-  if !combined.is_empty() {
-    combined.push_str(", ");
+  if combined.is_empty() {
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    return;
   }
-  combined.push_str("Accept-Encoding");
-  headers.remove(header::VARY);
+  combined.push_str(", Accept-Encoding");
   if let Ok(value) = HeaderValue::from_str(&combined) {
     headers.insert(header::VARY, value);
   }
@@ -550,6 +537,19 @@ mod tests {
     let mut headers = HeaderMap::new();
     add_vary_accept_encoding(&mut headers);
     assert_eq!(headers.get(header::VARY).unwrap(), "Accept-Encoding");
+  }
+
+  #[test]
+  fn vary_keeps_non_ascii_fields() {
+    let mut headers = HeaderMap::new();
+    let opaque = HeaderValue::from_bytes(b"x-\xff").unwrap();
+    headers.append(header::VARY, opaque.clone());
+    add_vary_accept_encoding(&mut headers);
+    add_vary_accept_encoding(&mut headers);
+    let mut values = headers.get_all(header::VARY).iter();
+    assert_eq!(values.next(), Some(&opaque));
+    assert_eq!(values.next().unwrap(), "Accept-Encoding");
+    assert!(values.next().is_none());
   }
 
   #[test]

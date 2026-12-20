@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.2.0] - 2026-12-20
+
+- Upgrade note for compression users. Existing Vary fields that cannot be
+  read as text are now preserved when adding Accept-Encoding.
+- Add `Router::route_conflicts()` and `RouteConflict` to identify duplicate
+  registrations, including both positions in `Router::routes()`. No
+  registration or dispatch policy changes.
+- Add `Response::vary()` and share Vary token checks with CORS and compression.
+- Add `Request::preferred_media_type()` for weighted Accept selection.
+  Applications choose the response on no match and explicitly vary on Accept.
+- Extend the composition demo with JSON/HTML and JSON/text representations
+  and a startup check. No new dependency or feature flag.
+
 ## [5.1.0] - 2026-12-20
 
 - Add `Error::public_message()` for custom response renderers. Explicit
@@ -1512,6 +1525,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[5.2.0]: https://github.com/desirable-rs/desirable/compare/v5.1.0...v5.2.0
 [5.1.0]: https://github.com/desirable-rs/desirable/compare/v5.0.0...v5.1.0
 [5.0.0]: https://github.com/desirable-rs/desirable/compare/v4.7.0...v5.0.0
 [4.7.0]: https://github.com/desirable-rs/desirable/compare/v4.6.0...v4.7.0

@@ -116,6 +116,33 @@ impl Request {
     self.inner.uri().path()
   }
 
+  /// Selects a concrete response media type from `offers` using every Accept field.
+  ///
+  /// The return value borrows the original offer, including its parameters.
+  /// An absent header accepts the first valid offer. Empty or invalid fields
+  /// alone, no offers or no acceptable match return `None`. Wildcards and
+  /// quality weights belong in Accept, not in offers.
+  ///
+  /// More specific matching ranges override less specific ones. Equally
+  /// specific ranges for an offer use the lowest weight. Invalid weights
+  /// count as zero. Equal effective weights keep server offer order.
+  /// Media types and charset values match case-insensitively. Other
+  /// parameter values are case-sensitive. Invalid offers are skipped.
+  ///
+  /// ```
+  /// use desirable::Request;
+  /// fn select(req: &Request) -> Option<&'static str> {
+  ///   req.preferred_media_type(&["application/json", "text/html; charset=utf-8"])
+  /// }
+  /// ```
+  ///
+  /// Call [`Response::vary`](crate::Response::vary) on all affected responses,
+  /// including any 406 chosen by the application.
+  #[must_use]
+  pub fn preferred_media_type<'a>(&self, offers: &[&'a str]) -> Option<&'a str> {
+    crate::media::preferred(self.inner.headers(), offers)
+  }
+
   /// Returns a reference to the route parameters.
   ///
   /// Includes `:param` captures from enclosing [`Router::nest`](crate::Router::nest)

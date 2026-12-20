@@ -234,12 +234,7 @@ impl Middleware for Cors {
     if let Ok(ref mut res) = response {
       let headers = res.headers_mut();
       if self.filter.is_some() {
-        if !headers.get_all(header::VARY).iter().any(|v| {
-          v.to_str().is_ok_and(|v| {
-            v.split(',')
-              .any(|s| s.trim() == "*" || s.trim().eq_ignore_ascii_case("origin"))
-          })
-        }) {
+        if !crate::response::varies_on(headers, "Origin") {
           headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
         }
         headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);

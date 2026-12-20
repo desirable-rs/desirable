@@ -6,25 +6,22 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 5.1.0.
+Last updated 2026-12-20, against 5.2.0.
 
 ## Release plan
 
-[5.0.0](https://github.com/desirable-rs/desirable/releases/tag/v5.0.0)
-passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50635220567).
+[5.1.0](https://github.com/desirable-rs/desirable/releases/tag/v5.1.0)
+passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50636018066).
 See the [parameter migration guide](docs/migration-5.md) for 4.x applications.
 
-The next releases focus on mistakes that are easy to miss in ordinary
-handlers. Keep the plain function API, the current matcher and the existing
-dependency budget. Each proposal must work in a real example before its
-public API is finalized.
+Version 5.2 combines startup diagnostics, cache variation and representation
+selection in one additive release. The [composition application](examples/composition/src/main.rs)
+exercises all three APIs with the default feature set.
 
 | Target | Priority | User outcome | Decision |
 | --- | --- | --- | --- |
 | 5.1.0 | P0 | Choose client-facing text in custom error responses | Released |
-| 5.2.0 | P1 | Catch registrations hidden by another handler | Design ready for prototyping |
-| 5.3.0 | P1 | Preserve cache variation across middleware | Validate shared behavior first |
-| 5.4.0 | Conditional | Serve multiple representations of one resource | Prototype two handlers before committing an API |
+| 5.2.0 | P1 | Diagnose duplicate routes and serve cache-aware representations | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -36,60 +33,21 @@ Explicit 4xx messages are application-controlled. A real-socket test covers
 a nested API returning a conflict, a parse failure, an upstream failure,
 a panic and a successful follow-up.
 
-### 5.2.0 — Explain overwritten handlers
+### 5.2.0 — Route diagnostics and representation selection
 
-[Design and test matrix](docs/superpowers/specs/2026-12-20-desirable-v5.2-design.md).
-Prototype `Router::route_conflicts()` for tests and startup checks. Explain
-the winning and shadowed registrations using the real matcher grammar.
-Keep the existing behavior and report only proven duplicates within one
-routing scope. This gives application authors an actionable check without
-adding a mandatory validation step.
+[Combined design and measurements](docs/superpowers/specs/2026-12-20-desirable-v5.2-release.md)
+and [conflict test matrix](docs/superpowers/specs/2026-12-20-desirable-v5.2-design.md).
 
-### 5.3.0 — Preserve Vary across layers
-
-[CORS](src/cors.rs) and [compression](src/middleware/compression.rs) both
-inspect repeated Vary fields and comma-separated tokens, then write them
-differently. Before adding another consumer, extract one private membership
-check. Preserve the wire format of existing middleware and every unrelated
-field value. Preserve `Vary: *` and compare field names case-insensitively.
-Do not drop opaque existing values when another field is added.
-
-Exercise both middleware orders with Origin, Accept-Encoding and an
-application-provided Accept. Include duplicate tokens, repeated fields,
-HEAD, 304 and both compression feature configurations. Test the observable
-response through a socket. Prototype `Response::vary(HeaderName)` only if
-the application example needs the same operation. If the result stays
-internal with no user-facing addition, ship the fix as a patch.
-See [RFC 9110 §12.5.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5).
-
-### 5.4.0 candidate — Choose a representation
-
-Prototype JSON/HTML for a resource and JSON/plain text for a diagnostic
-endpoint. Compare a documented recipe with a borrowed selection helper
-such as `Request::preferred_media_type<'a>(&self, offers: &[&'a str]) -> Option<&'a str>`.
-The caller renders only the selected variant and decides whether no match
-becomes a 406. Both successful and refusal responses must account for
-`Vary: Accept` when selection depends on that header.
-
-Follow [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
-For each offer determine the most specific matching range before comparing
-weights across offers. A specific refusal must beat a wildcard. Reuse the
-integer quality parser where compatible. Do not split quoted parameter
-values at embedded commas. Proposed application tie-break is offer order.
-
-| Accept with JSON offered before HTML | Expected choice |
-| --- | --- |
-| Absent | JSON |
-| `application/json;q=0, */*;q=1` | HTML |
-| `text/*;q=0.8, application/json;q=0.4` | HTML |
-| `text/html, application/json` | JSON by server tie-break |
-| `image/png` or `*/*;q=0` | No match |
-
-Specify malformed input, present-but-empty fields, repeated ranges and
-parameter matching before stabilizing the helper. Require tests for actual
-Content-Type values emitted by Response, repeated Accept fields, HEAD and
-cache variation with compression and CORS. If the recipe remains clearer,
-publish it and leave the release number open.
+- `Router::route_conflicts()` explains which duplicate handlers win within
+  a registration table. Calling it is optional. It shares the matcher grammar
+  and leaves dispatch unchanged.
+- `Response::vary()` adds a request field without duplicating existing names.
+  CORS and compression use the same membership rule across repeated Vary
+  lines. Compression preserves opaque values.
+- `Request::preferred_media_type()` chooses from the application's offers.
+  The handler controls rendering, 406 policy and cache variation. See
+  [socket tests](tests/negotiation.rs) for exclusions, repeated fields,
+  HEAD, 304 and both middleware orders.
 
 ## Previous design decisions
 
@@ -238,6 +196,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 4.7.0 | Matcher hardening | Reduced allocation on competing matches, seeded comparisons and concurrent HTTP load tests |
 | 5.0.0 | Framework-owned parameters | Public Params and Iter, owned nested captures and removal of route-recognizer from the package |
 | 5.1.0 | Client-facing errors | Opt-in public messages for custom renderers and updated JSON examples |
+| 5.2.0 | Route diagnostics and representation selection | Duplicate registrations, Vary handling and weighted Accept selection |
 
 ## Historical baseline at 3.11
 

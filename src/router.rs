@@ -1,4 +1,6 @@
+mod conflicts;
 mod matcher;
+mod pattern;
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -10,6 +12,12 @@ use crate::middleware::completion::{Boundary, Completion};
 use crate::{
   DynEndpoint, Endpoint, IntoResponse, Middleware, Next, Params, Request, Response, Result,
 };
+
+pub use conflicts::RouteConflict;
+
+fn is_static(path: &str) -> bool {
+  !path.contains([':', '*'])
+}
 
 /// The HTTP request router.
 ///
@@ -680,7 +688,7 @@ impl Router {
       template: Arc::from(path.as_str()),
       endpoint: endpoint.clone(),
     };
-    if !path.contains(':') && !path.contains('*') {
+    if is_static(&path) {
       self
         .static_routes
         .entry(method.clone())

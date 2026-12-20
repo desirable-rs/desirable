@@ -8,6 +8,8 @@
 //! curl -i http://127.0.0.1:3000/app-a/deep/link     # SPA A's index.html
 //! curl -i http://127.0.0.1:3000/app-b/anything      # SPA B's index.html
 //! curl -i http://127.0.0.1:3000/api/items/1         # ApiState + JSON
+//! curl -i -H 'Accept: text/html' http://127.0.0.1:3000/api/items/1
+//! curl -i -H 'Accept: text/plain' http://127.0.0.1:3000/ping
 //! curl -i http://127.0.0.1:3000/api/items/99        # 404 via Error::with_status
 //! curl -i -X POST http://127.0.0.1:3000/api/items   # 409 via Error::with_status
 //! curl -i http://127.0.0.1:3000/tenants/acme        # :id mount capture
@@ -29,9 +31,13 @@
 //! - `Error::with_status` raises domain errors with the status they deserve
 //!   through `?`; `error_handler` reads `err.status()` and `err.public_message()`.
 
-use desirable::http::StatusCode;
+use desirable::{header, http::StatusCode};
 use desirable::{Error, Request, Response, Router, ServeDir, error_msg};
 use std::path::Path;
+
+const JSON: &str = "application/json";
+const HTML: &str = "text/html; charset=utf-8";
+const TEXT: &str = "text/plain; charset=utf-8";
 
 /// App-wide state: every handler can resolve it via `req.state::<AppInfo>()`.
 struct AppInfo {
@@ -96,7 +102,13 @@ fn build_app(root: &Path, pings: u32) -> Router {
       .items
       .get(id)
       .ok_or_else(|| Error::with_status(StatusCode::NOT_FOUND, format!("no item {id}")))?;
-    Ok::<Response, Error>(Response::json(serde_json::json!({ "id": id, "name": item })))
+    let response = match req.preferred_media_type(&[JSON, HTML]) {
+      Some(JSON) => Response::json(serde_json::json!({ "id": id, "name": item })),
+      // The demo names are fixed literals. Escape any untrusted HTML content.
+      Some(HTML) => Response::html(format!("<h1>{item}</h1>")),
+      _ => Response::with_status(406, "Expected JSON or HTML".into())?,
+    };
+    Ok::<Response, Error>(response.vary(header::ACCEPT))
   });
   api.post("/items", |_req: Request| async {
     Err::<Response, Error>(Error::with_status(
@@ -117,7 +129,12 @@ fn build_app(root: &Path, pings: u32) -> Router {
   let mut merged = Router::new().with_state(MergedState { pings });
   merged.get("/ping", |req: Request| async move {
     let pings = req.state::<MergedState>().map(|state| state.pings).unwrap_or(0);
-    Ok::<Response, Error>(Response::json(serde_json::json!({ "pings": pings })))
+    let response = match req.preferred_media_type(&[JSON, TEXT]) {
+      Some(JSON) => Response::json(serde_json::json!({ "pings": pings })),
+      Some(TEXT) => Response::from(format!("pings={pings}")),
+      _ => Response::with_status(406, "Expected JSON or text".into())?,
+    };
+    Ok::<Response, Error>(response.vary(header::ACCEPT))
   });
 
   let mut app = Router::new().with_state(AppInfo {
@@ -140,6 +157,8 @@ fn build_app(root: &Path, pings: u32) -> Router {
   app.nest("/app-b", spa("app-b", root));
   app.nest("/tenants/:id", tenants);
   app.merge(merged);
+  let conflicts = app.route_conflicts();
+  assert!(conflicts.is_empty(), "unexpected route conflicts: {conflicts:?}");
   app
 }
 
@@ -204,6 +223,20 @@ mod tests {
       res.json::<serde_json::Value>(),
       serde_json::json!({ "error": "items are read-only in this demo" })
     );
+
+    for (path, accept, status, expected) in [
+      ("/api/items/1", "text/html", 200, "<h1>beta</h1>"),
+      ("/api/items/1", "image/png", 406, "Expected JSON or HTML"),
+      ("/ping", "text/plain", 200, "pings=4"),
+      ("/ping", "image/png", 406, "Expected JSON or text"),
+    ] {
+      let res = client
+        .request_with("GET", path, &[("accept", accept)], None)
+        .await;
+      assert_eq!(res.status(), status);
+      assert_eq!(res.header_str("vary"), Some("accept"));
+      assert_eq!(res.text(), expected);
+    }
 
     // Mount parameter: `:id` reaches the nested handler.
     let res = client.get("/tenants/acme").await;

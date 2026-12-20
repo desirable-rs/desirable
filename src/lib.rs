@@ -38,6 +38,7 @@ pub mod fs;
 pub mod health;
 pub mod into_response;
 pub mod kernel;
+mod media;
 pub mod middleware;
 #[cfg(feature = "multipart")]
 pub mod multipart;
@@ -78,7 +79,7 @@ pub use middleware::{Compression, CompressionBuilder, ConfiguredCompression};
 pub use params::Params;
 pub use request::{Request, RequestBodyStream};
 pub use response::Response;
-pub use router::Router;
+pub use router::{RouteConflict, Router};
 pub use server::Server;
 pub use session::{
   MemorySessionStore, Session, SessionConfig, SessionError, SessionManager, SessionStore,

@@ -4,6 +4,8 @@ mod params;
 pub use params::Params;
 #[path = "../../src/router/matcher/index.rs"]
 mod index;
+#[path = "../../src/router/pattern.rs"]
+mod pattern;
 use index::Index;
 
 // Compare both handler identity and the complete public parameter map.
