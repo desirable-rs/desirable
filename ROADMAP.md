@@ -6,7 +6,110 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 4.0.0.
+Last updated 2026-12-20, against 4.0.1.
+
+## Next releases on 4.x
+
+The baseline is [4.0.0](https://github.com/desirable-rs/desirable/releases/tag/v4.0.0)
+with [six passing CI jobs](https://github.com/desirable-rs/desirable/actions/runs/50566535499).
+With encoding negotiation fixed in 4.0.1, bound work under load,
+make outcomes visible and extend shutdown tracking. Revisit the order after
+each release using downstream bug reports and measurements. Versions express
+priority. API names are provisional until the milestone design is reviewed.
+
+| Target | Priority | User outcome | Release decision |
+| --- | --- | --- | --- |
+| 4.0.1 | P0 | Clients can refuse gzip or Brotli | Released |
+| 4.1.0 | P1 | Protect handlers from concurrent overload | Next minor, independent of logging |
+| 4.2.0 | P1 | Correlate access logs with final status and route metrics | Reuse the existing completion boundary |
+| 4.3.0 | P2 | Drain request-started tasks during shutdown | Require lifecycle tests before stabilizing the API |
+| 4.4.0 | Candidate | Select an acceptable representation consistently | Require two distinct application use cases |
+
+### 4.0.1 — Respect refused encodings
+
+[Design](docs/superpowers/specs/2026-12-20-desirable-v4.0.1-design.md).
+In 4.0.0 [dynamic gzip](src/middleware/compression.rs) and
+[precompressed files](src/fs.rs) used prefix matching on a single field.
+Both now use the [shared parser](src/encoding.rs).
+
+Socket regressions cover dynamic gzip and precompressed files, including
+repeated fields, explicit refusals, wildcards, weights, validators, HEAD and
+ranges. Identity remains the fallback when no supported coding is acceptable.
+
+### 4.1.0 — Bound concurrent handlers
+
+Connection limits do not bound simultaneous HTTP/2 requests. Rate limiting
+controls arrival rate while slow handlers can still accumulate.
+
+- Add opt-in `ConcurrencyLimit` using Tokio permits. Reject a zero limit at
+  configuration time. Clones share capacity and independent instances isolate
+  route groups. Fail fast with 503 and configurable Retry-After, without a queue.
+- Hold a permit until the downstream future completes or is dropped. Document
+  how ordering with Timeout and RateLimit affects accounting. Streaming bodies
+  and upgraded connections have separate lifetimes and consume no handler
+  permit after response handoff.
+- Gate with a barrier holding N handlers. Request N+1 must return 503 without
+  entering the handler. Verify recovery after success, error, panic, timeout
+  and cancellation. Exercise HTTP/1.1, multiplexed HTTP/2 and nested scopes.
+  Record throughput and latency against the existing middleware benchmark.
+
+### 4.2.0 — Structured access logs
+
+[Logger](src/middleware/logger.rs) observes the handler result before outer
+error rendering. [Completion](src/middleware/completion.rs) already holds the
+selected template and final response status for metrics.
+
+- Preserve the existing Logger syntax. Add opt-in `Logger::structured()`
+  with method, normalized route, status, elapsed time, outcome and optional
+  correlation IDs. Keep raw paths, query values, headers and error text out
+  of default fields. Avoid collecting log data when disabled.
+- Register with the shared completion boundary. Emit once per registration
+  even when the request object outlives dispatch. Distinguish cancellation
+  from a rendered 500. Measure response handoff separately from body delivery.
+- Capture events in tests and compare against client status and metrics for
+  nested routes, custom error renderers, 404/405, panic, timeout, overload and
+  upgrades. Include a privacy regression with distinctive user input.
+
+### 4.3.0 — Track background work through shutdown
+
+[Server](src/server.rs) tracks connections and [WebSocket](src/websocket.rs)
+sessions. Expose the same lifecycle to work started by a handler.
+
+- Prototype `Request::spawn_tracked` with a join handle and cooperative
+  cancellation through `Request::shutdown()`. Specify behavior without a
+  tracker, including direct dispatch and TestClient. Never silently detach.
+- Define the cutoff for new tasks and synchronize admission with drain start.
+  Reuse the server drain deadline across connections and tasks. Explicitly
+  document what survives timeout and who may abort a task.
+- Gate on deterministic start/shutdown races, task panic, early completion,
+  cooperative cancellation, timeout and multiple listeners. Demonstrate one
+  bounded cleanup job. Durable queues, retries and scheduling remain external.
+
+### 4.4.0 candidate — Media type negotiation
+
+Validate JSON/HTML and JSON/plain-text handlers before committing a new API.
+Prototype a helper that selects a caller-supplied representation or reports
+no match. Keep 406 rendering under application control. Reuse weight parsing
+where compatible, with separate media-range and content-coding rules.
+
+Test exact and wildcard ranges, specificity, exclusions, repeated fields,
+quoted parameters, missing headers, stable server-order ties and Vary merging.
+If a recipe suffices, publish the recipe and leave this version unassigned.
+
+### Release gates and scope
+
+- Keep Rust 1.88, edition 2024 and additive 4.x APIs. No new default dependency
+  is planned. Compare against the previous released tag. Record breaking
+  proposals separately until a migration benefit justifies 5.0.
+- Before implementation, write a milestone design in `docs/superpowers/specs/`
+  covering public behavior, failure modes, compatibility and test cases.
+  Add real-socket regressions and usage examples with each feature.
+- Apply the [release process](#release-process) plus MSRV, docs with warnings
+  denied, advisory checks, package verification and the affected feature alone.
+  Keep the signed 3.14 cookie fixture in the regression suite.
+- Patch confirmed regressions promptly without waiting for the next feature.
+  Directory listing, HTTP/3, Tower interop and backend integrations remain
+  subject to the [deferred decisions](#deferred-still-conscious-trade-offs).
 
 ## Released
 
@@ -53,6 +156,7 @@ Last updated 2026-12-20, against 4.0.0.
 | 3.13.0 | Session lifetime and browser policies | Sliding renewal, idle expiry, store TTL and cleanup, cookie prefix validation, origin-aware CSRF, dynamic CORS, isolation headers and pre-bound TestServer listeners |
 | 3.14.0 | Static hosting and real-time streams | Reader bodies, UTF-8 downloads, static preconditions and indexes, optional MIME detection, SSE replay and heartbeats, split WebSocket IO and HTTP/2 extended CONNECT |
 | 4.0.0 | API cleanup and dependency migrations | Private router and response storage, route introspection, extensible enums, explicit HTTP errors, shared static options, time sessions and rustls PEM loading |
+| 4.0.1 | Content coding negotiation | Shared Accept-Encoding parser, explicit refusals, weighted selection and Vary on eligible identity responses |
 
 ## Historical baseline at 3.11
 
@@ -76,7 +180,7 @@ for the milestones that follow, not a wish list.
 | Testing | `TestServer` over real TCP (`spawn_with`, `request_with`); `TestClient` in memory (duplex pipe, no socket; loopback peer, `body_limit`/`no_body_limit`/`trusted_proxies`); opt-in cookie jar on both (`Max-Age`/`Expires`); `request_stream` chunked uploads; `TestResponse::header_str` | No WebSocket/TLS helpers beyond raw sockets; `TestClient` speaks HTTP/1.1 only and covers no accept-loop knobs (timeouts, connection caps — `TestServer`'s domain) |
 | Docs & CI | CI: build/test/clippy/fmt, msrv (1.88), docs `-D warnings` (all features), examples check + clippy, semver-checks, advisory audit, dependabot; every rustdoc example and every README snippet compiles as a doctest (152 with default features, 158 with `--all-features`), zero `rust,ignore` left; the ratchet covers `src/` + `README.md` with budget 0 | None for coverage — the feature-gated README blocks compile under `--all-features` (CI runs it); runtime behavior is covered by the integration suites, not by doctests |
 
-## Roadmap: 3.10 → 4.0
+## Archived plan for 3.10 through 4.0
 
 | Milestone | Theme | New default dependencies |
 |-----------|-------|--------------------------|
@@ -85,23 +189,9 @@ for the milestones that follow, not a wish list.
 | 3.12 | Observability that scales | none |
 | 3.13 | Sessions & security depth | none |
 | 3.14 | Static hosting & real-time completion | none (`mime-guess` optional) |
-| 4.0 | API cleanup and dependency migrations | Released |
+| 4.0 | API cleanup and dependency migrations | none |
 
-How to read it:
-
-- **3.x stays additive.** Every minor ships on its own; nothing is removed or
-  renamed. A change that would be semver-major goes into the
-  [4.0 budget](#v40--breaking-budget) until the budget is worth a major.
-- **Robustness before features.** The order follows what fails or hurts in
-  production: a dropped connection or a leaked error body costs more than any
-  missing convenience.
-- **Near-term is scoped, far-term is themed.** 3.14 shipped on 2026-12-20.
-  Later candidates are re-prioritized after downstream integration reports.
-- **Evidence before implementation.** Each milestone is finalized in a design
-  doc under `docs/superpowers/specs/` before coding starts. API names below
-  are working names.
-- **Behavior changes ship with an upgrade note** at the top of their
-  CHANGELOG entry (as 3.2.0 and 3.8.0 did), even when they are fixes.
+These milestones have shipped. The following notes preserve the original scope.
 
 ### v3.10 — shipped (2026-12-19)
 
@@ -218,14 +308,6 @@ See the [Redis adapter guide](docs/redis-stores.md).
 - **WebSocket over HTTP/2.** Hyper supports RFC 8441 extended CONNECT.
   Socket tests cover negotiation, bidirectional frames and close.
   `WebSocketConn::split()` supports concurrent send and receive on both transports.
-
-### Candidate pool (unassigned)
-
-Smaller items that fit the next milestone with room to spare, or wait for a
-real request: a `ConcurrencyLimit` middleware (request-level semaphore,
-`503` + `Retry-After`); a structured `Logger` mode emitting fields instead of
-a formatted line; background tasks tracked by graceful shutdown; opt-in
-directory listing; an `Accept` negotiation helper.
 
 ### v4.0 — Breaking budget
 

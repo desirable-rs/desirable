@@ -118,7 +118,7 @@ async fn stream_without_gzip_support_is_untouched() {
   let server = TestServer::spawn(app).await;
   let res = server.get("/stream").await;
   assert!(res.header("content-encoding").is_none());
-  assert!(res.header("vary").is_none());
+  assert_eq!(res.header_str("vary"), Some("Accept-Encoding"));
   assert_eq!(res.bytes().to_vec(), stream_text());
   server.shutdown().await.unwrap();
 }
@@ -434,4 +434,38 @@ async fn client_disconnect_stops_the_producer() {
     .await
     .expect("the server must drain")
     .unwrap();
+}
+
+#[tokio::test]
+async fn negotiate_dynamic_encoding() {
+  let mut app = Router::new();
+  app.with(Compression);
+  app.get("/", |_| async { "x".repeat(4096) });
+  let server = TestServer::spawn(app).await;
+  for value in [
+    "gzip;q=0",
+    "gzipfoo",
+    "gzip;q=0, *;q=1",
+    "identity;q=1,gzip;q=0.5",
+    "gzip;q=bad",
+  ] {
+    let r = server
+      .request_with("GET", "/", &[("accept-encoding", value)], None)
+      .await;
+    assert!(r.header("content-encoding").is_none(), "{value}");
+    assert_eq!(r.header_str("vary"), Some("Accept-Encoding"));
+    assert_eq!(r.text(), "x".repeat(4096));
+  }
+  for value in ["*", "GZip ; Q=0.001"] {
+    let r = server
+      .request_with(
+        "GET",
+        "/",
+        &[("accept-encoding", "br"), ("accept-encoding", value)],
+        None,
+      )
+      .await;
+    assert_eq!(r.header_str("content-encoding"), Some("gzip"));
+  }
+  server.shutdown().await.unwrap();
 }

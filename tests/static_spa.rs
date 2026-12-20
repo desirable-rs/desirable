@@ -521,3 +521,65 @@ async fn shared_options_preserve_directory_index() {
     assert_eq!(r.text(), "# notes\n");
   }
 }
+
+#[tokio::test]
+async fn negotiate_static_encoding() {
+  let f = Fixture::new("coding");
+  for (name, data) in [
+    ("a.txt", "plain"),
+    ("a.txt.br", "brotli"),
+    ("a.txt.gz", "zipped"),
+  ] {
+    std::fs::write(f.dist.join(name), data).unwrap();
+  }
+  let mut app = Router::new();
+  app.fallback(
+    ServeDir::new(f.dist.clone())
+      .precompressed(true)
+      .strong_etag(true),
+  );
+  let server = TestServer::spawn(app).await;
+  let plain = server.get("/a.txt").await;
+  let plain_tag = plain.header_str("etag").unwrap();
+  for (value, encoding, body) in [
+    ("br;q=0, gzip;q=0", None, "plain"),
+    ("bravo,gzipfoo", None, "plain"),
+    ("br;q=0, *", Some("gzip"), "zipped"),
+    ("gzip, br;q=0.1", Some("gzip"), "zipped"),
+    ("gzip, BR", Some("br"), "brotli"),
+    ("gzip;q=0.3, identity", None, "plain"),
+  ] {
+    let r = server
+      .request_with("GET", "/a.txt", &[("accept-encoding", value)], None)
+      .await;
+    assert_eq!(r.header_str("content-encoding"), encoding, "{value}");
+    assert_eq!(r.header_str("vary"), Some("Accept-Encoding"));
+    assert_eq!(r.text(), body);
+  }
+  let fields = [("accept-encoding", "br;q=0"), ("accept-encoding", "gzip")];
+  let head = server.request_with("HEAD", "/a.txt", &fields, None).await;
+  assert_eq!(head.header_str("content-encoding"), Some("gzip"));
+  let tag = head.header_str("etag").unwrap();
+  assert_ne!(tag, plain_tag);
+  let cached = server
+    .request_with(
+      "GET",
+      "/a.txt",
+      &[fields[0], fields[1], ("if-none-match", tag)],
+      None,
+    )
+    .await;
+  assert_eq!(cached.status(), 304);
+  assert_eq!(cached.header_str("vary"), Some("Accept-Encoding"));
+  let partial = server
+    .request_with(
+      "GET",
+      "/a.txt",
+      &[fields[0], fields[1], ("range", "bytes=1-3")],
+      None,
+    )
+    .await;
+  assert_eq!(partial.status(), 206);
+  assert_eq!(partial.text(), "ipp");
+  server.shutdown().await.unwrap();
+}

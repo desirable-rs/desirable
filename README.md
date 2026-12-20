@@ -172,6 +172,14 @@ For the rare explicit registration-order scope, use `Router::route_layer`
 (which never wraps fallbacks); the 404/405 handlers themselves have ergonomic
 setters: `app.fallback(handler)` and `app.method_not_allowed(handler)`.
 
+Dynamic gzip and precompressed files honor `Accept-Encoding` weights across
+multiple fields. An explicit refusal such as `gzip;q=0` overrides `*`.
+Duplicate entries use the lowest weight. Invalid weights count as zero.
+Static files prefer the highest accepted available encoding, with Brotli
+winning ties. An explicitly higher `identity` weight favors plain content.
+Missing or empty fields and requests with no usable coding fall back to
+plain content. The framework does not automatically return 406.
+
 `Compression` gzips buffered **and** streamed responses (streams go out
 chunked, without `Content-Length`), adds `Vary: Accept-Encoding`, never
 touches `206` or `text/event-stream`, and weakens a strong `ETag` on encoded

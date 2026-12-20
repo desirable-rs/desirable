@@ -32,6 +32,7 @@
 
 pub mod body;
 pub mod cors;
+mod encoding;
 pub mod error;
 pub mod fs;
 pub mod health;

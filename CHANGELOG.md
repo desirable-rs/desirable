@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.0.1] - 2026-12-20
+
+> **Upgrade note** — Compression and static files now respect coding weights.
+> Clients refusing gzip or Brotli may receive different bytes and validators.
+> Eligible uncompressed dynamic responses now carry `Vary: Accept-Encoding`.
+
+- Match complete coding names across repeated fields. Honor explicit exclusions
+  over wildcards, and prefer the available sibling with the highest weight.
+- Keep identity as the fallback when no supported coding is acceptable.
+
 ## [4.0.0] - 2026-12-20
 
 > **Upgrade note** — Review the [migration guide](docs/migration-4.md) for
@@ -1414,6 +1424,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.0.1]: https://github.com/desirable-rs/desirable/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/desirable-rs/desirable/compare/v3.14.0...v4.0.0
 [3.14.0]: https://github.com/desirable-rs/desirable/compare/v3.13.0...v3.14.0
 [3.13.0]: https://github.com/desirable-rs/desirable/compare/v3.12.0...v3.13.0

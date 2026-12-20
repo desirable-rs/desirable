@@ -95,7 +95,7 @@ fn varies_on_accept_encoding(headers: &HeaderMap) -> bool {
     .iter()
     .filter_map(|value| value.to_str().ok())
     .flat_map(|value| value.split(','))
-    .any(|token| token.trim().eq_ignore_ascii_case("accept-encoding"))
+    .any(|token| token.trim() == "*" || token.trim().eq_ignore_ascii_case("accept-encoding"))
 }
 
 /// Adds `Accept-Encoding` to `Vary`, keeping whatever else the response
@@ -144,11 +144,9 @@ fn weaken_etag(headers: &mut HeaderMap) {
   }
 }
 
-/// Marks a response as gzip-coded: the `Content-Encoding`, the `Vary`, and
-/// the weakened `ETag`.
+/// Sets the gzip coding and weakens the ETag after successful encoding.
 fn mark_encoded(headers: &mut HeaderMap) {
   headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-  add_vary_accept_encoding(headers);
   weaken_etag(headers);
 }
 
@@ -216,18 +214,6 @@ impl Compression {
   pub fn builder() -> CompressionBuilder {
     CompressionBuilder::default()
   }
-
-  /// Returns true when the request's `Accept-Encoding` mentions gzip.
-  fn accepts_gzip(req: &Request) -> bool {
-    req
-      .header("accept-encoding")
-      .and_then(|v| v.to_str().ok())
-      // Simplified negotiation: presence of the token, ignoring q-values.
-      .is_some_and(|v| {
-        v.split(',')
-          .any(|part| starts_with_ignore_case(part, "gzip"))
-      })
-  }
 }
 
 impl CompressionBuilder {
@@ -279,12 +265,9 @@ async fn gzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
-  let accepts = Compression::accepts_gzip(&req);
+  let accepts = crate::encoding::Encodings::parse(req.inner.headers()).gzip > 0;
   let mut response = next.run(req).await;
 
-  if !accepts {
-    return response;
-  }
   let Ok(res) = &mut response else {
     return response;
   };
@@ -294,20 +277,31 @@ async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
     // afterwards would yield gzip(range), not range(gzip).
     && res.status() != hyper::StatusCode::PARTIAL_CONTENT;
   let already_encoded = headers.contains_key(header::CONTENT_ENCODING);
-  let compressible_type = compressible(headers);
-  let is_event_stream = content_type_is(headers, "text/event-stream");
-  let exact_size = res.as_inner().body().size_hint().exact();
-  let stream_eligible = settings.streaming
-    && compressible_type
-    && !is_event_stream
-    && exact_size.is_none_or(|len| len >= MIN_SIZE as u64);
-  if !status_ok || already_encoded || !compressible_type {
+  if !status_ok || already_encoded || !compressible(headers) {
     return response;
   }
-
+  let eligible = match res.as_inner().body() {
+    Body::Full(data) => data.len() >= MIN_SIZE,
+    Body::Streaming(body) => {
+      settings.streaming
+        && !content_type_is(headers, "text/event-stream")
+        && body
+          .size_hint()
+          .exact()
+          .is_none_or(|len| len >= MIN_SIZE as u64)
+    }
+  };
+  if !eligible {
+    return response;
+  }
+  // Caches must distinguish both representations even when identity wins.
+  add_vary_accept_encoding(res.headers_mut());
+  if !accepts {
+    return response;
+  }
   let body = std::mem::take(res.as_inner_mut().body_mut());
   match body {
-    Body::Full(data) if data.len() >= MIN_SIZE => {
+    Body::Full(data) => {
       match gzip_bytes(&data).await {
         Some(compressed) => {
           let headers = res.headers_mut();
@@ -323,7 +317,7 @@ async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
         None => *res.as_inner_mut().body_mut() = Body::Full(data),
       }
     }
-    Body::Streaming(inner) if stream_eligible => {
+    Body::Streaming(inner) => {
       *res.as_inner_mut().body_mut() =
         Body::Streaming(BoxBody::new(GzipBody::new(Body::Streaming(inner))));
       let headers = res.headers_mut();
@@ -331,7 +325,6 @@ async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
       headers.remove(header::CONTENT_LENGTH);
       mark_encoded(headers);
     }
-    other => *res.as_inner_mut().body_mut() = other,
   }
 
   response
