@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 4.0.1.
+Last updated 2026-12-20, against 4.1.0.
 
 ## Next releases on 4.x
 
@@ -20,7 +20,7 @@ priority. API names are provisional until the milestone design is reviewed.
 | Target | Priority | User outcome | Release decision |
 | --- | --- | --- | --- |
 | 4.0.1 | P0 | Clients can refuse gzip or Brotli | Released |
-| 4.1.0 | P1 | Protect handlers from concurrent overload | Next minor, independent of logging |
+| 4.1.0 | P1 | Protect handlers from concurrent overload | Released |
 | 4.2.0 | P1 | Correlate access logs with final status and route metrics | Reuse the existing completion boundary |
 | 4.3.0 | P2 | Drain request-started tasks during shutdown | Require lifecycle tests before stabilizing the API |
 | 4.4.0 | Candidate | Select an acceptable representation consistently | Require two distinct application use cases |
@@ -41,17 +41,12 @@ ranges. Identity remains the fallback when no supported coding is acceptable.
 Connection limits do not bound simultaneous HTTP/2 requests. Rate limiting
 controls arrival rate while slow handlers can still accumulate.
 
-- Add opt-in `ConcurrencyLimit` using Tokio permits. Reject a zero limit at
-  configuration time. Clones share capacity and independent instances isolate
-  route groups. Fail fast with 503 and configurable Retry-After, without a queue.
-- Hold a permit until the downstream future completes or is dropped. Document
-  how ordering with Timeout and RateLimit affects accounting. Streaming bodies
-  and upgraded connections have separate lifetimes and consume no handler
-  permit after response handoff.
-- Gate with a barrier holding N handlers. Request N+1 must return 503 without
-  entering the handler. Verify recovery after success, error, panic, timeout
-  and cancellation. Exercise HTTP/1.1, multiplexed HTTP/2 and nested scopes.
-  Record throughput and latency against the existing middleware benchmark.
+[Design and measurements](docs/superpowers/specs/2026-12-20-desirable-v4.1-design.md).
+The opt-in `ConcurrencyLimit` shares capacity across clones. A saturated
+scope returns 503 with Retry-After immediately. Slots cover downstream
+execution through response handoff. [Socket tests](tests/concurrency.rs)
+exercise shared pools, isolation, errors, timeouts, panic, HTTP/2 reset
+and long-lived response bodies.
 
 ### 4.2.0 — Structured access logs
 
@@ -157,6 +152,7 @@ If a recipe suffices, publish the recipe and leave this version unassigned.
 | 3.14.0 | Static hosting and real-time streams | Reader bodies, UTF-8 downloads, static preconditions and indexes, optional MIME detection, SSE replay and heartbeats, split WebSocket IO and HTTP/2 extended CONNECT |
 | 4.0.0 | API cleanup and dependency migrations | Private router and response storage, route introspection, extensible enums, explicit HTTP errors, shared static options, time sessions and rustls PEM loading |
 | 4.0.1 | Content coding negotiation | Shared Accept-Encoding parser, explicit refusals, weighted selection and Vary on eligible identity responses |
+| 4.1.0 | Overload protection | ConcurrencyLimit with shared capacity, immediate 503 responses and configurable Retry-After |
 
 ## Historical baseline at 3.11
 

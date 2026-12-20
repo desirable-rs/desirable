@@ -132,5 +132,29 @@ fn middleware_boxing_benchmark(c: &mut Criterion) {
   group.finish();
 }
 
-criterion_group!(benches, middleware_boxing_benchmark);
+// Compare actual HTTP dispatch under identical in-memory transport costs.
+fn admission_benchmark(c: &mut Criterion) {
+  use desirable::{ConcurrencyLimit, Router, test::TestClient};
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .unwrap();
+  let mut group = c.benchmark_group("request_admission");
+  group.throughput(criterion::Throughput::Elements(1));
+  for limited in [false, true] {
+    let mut app = Router::new();
+    if limited {
+      app.with(ConcurrencyLimit::new(16));
+    }
+    app.get("/", |_| async { "ok" });
+    let client = TestClient::new(app);
+    group.bench_function(if limited { "limited" } else { "baseline" }, |b| {
+      b.to_async(&rt).iter(|| client.get("/"))
+    });
+  }
+  group.finish();
+}
+
+criterion_group!(benches, middleware_boxing_benchmark, admission_benchmark);
 criterion_main!(benches);

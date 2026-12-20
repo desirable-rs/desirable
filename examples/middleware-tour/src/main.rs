@@ -1,4 +1,4 @@
-//! Every built-in middleware, one line each.
+//! Combining request limits with logging and compression.
 //!
 //! Run: `cargo run -p example-middleware-tour`, then try:
 //!
@@ -9,13 +9,20 @@
 //! curl -i -X POST --data-binary @bigfile http://127.0.0.1:3000/upload   # → 413
 //! ```
 //!
-//! Middleware is order-dependent: `with` applies to routes registered after
-//! it. Each middleware travels with its routes through `merge`.
+//! Try two overlapping requests on a fresh server. One gets a 503 immediately.
+//! ```sh
+//! curl -i http://127.0.0.1:3000/slow &
+//! curl -i http://127.0.0.1:3000/slow
+//! wait
+//! ```
+//!
+//! `with` covers the entire router. `route_layer` covers subsequent routes only.
 
 use std::time::Duration;
 
 use desirable::{
-  BodyLimit, Cors, Logger, RateLimit, Request, RequestId, Response, Router, Timeout,
+  BodyLimit, ConcurrencyLimit, Cors, Logger, RateLimit, Request, RequestId, Response, Router,
+  Timeout,
 };
 
 #[tokio::main]
@@ -35,6 +42,13 @@ async fn main() -> desirable::Result<()> {
   app.post("/upload", |mut req: Request| async move {
     let _bytes = req.body::<serde_json::Value>().await?;
     Ok::<_, desirable::Error>(Response::builder().text("uploaded"))
+  });
+
+  // Only this route uses the single worker. The homepage stays responsive.
+  app.route_layer(ConcurrencyLimit::new(1));
+  app.get("/slow", |_| async {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    "finished"
   });
 
   desirable::new("127.0.0.1:3000").run(app).await

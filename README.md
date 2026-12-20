@@ -152,12 +152,13 @@ optional `compression` feature; everything else dependency-free):
 # #[tokio::main]
 # async fn main() {
 # let mut app = desirable::Router::new();
+app.with(desirable::RequestId);                  // X-Request-Id on every response
 app.with(desirable::Logger);                    // GET /users → 200 3ms (tracing)
 app.with(desirable::Cors::new());               // CORS, builder-configurable
 app.with(desirable::Timeout::new(Duration::from_secs(30)));   // → 408
 app.with(desirable::BodyLimit::new(1024 * 1024));             // → 413
+app.with(desirable::ConcurrencyLimit::new(32));               // → 503 + Retry-After
 app.with(desirable::RateLimit::per_second(100));              // → 429 + Retry-After
-app.with(desirable::RequestId);                  // X-Request-Id on every response
 // feature = "compression":
 # #[cfg(feature = "compression")]
 app.with(desirable::Compression::new());          // gzip eligible responses
@@ -171,6 +172,45 @@ scoped to the child's routes while the parent's middleware wraps everything.
 For the rare explicit registration-order scope, use `Router::route_layer`
 (which never wraps fallbacks); the 404/405 handlers themselves have ergonomic
 setters: `app.fallback(handler)` and `app.method_not_allowed(handler)`.
+
+**Protect a slow dependency**
+
+Suppose a report service has eight workers. Both preview and export call it.
+Give those routes one shared limit and keep health checks available when all
+eight workers are busy.
+
+```rust
+use desirable::{ConcurrencyLimit, Health, Router};
+use std::time::Duration;
+
+let workers = ConcurrencyLimit::new(8).retry_after(Duration::from_secs(2));
+let mut reports = Router::new();
+reports.with(workers);
+reports.get("/preview", |_| async { "preview" });
+reports.post("/export", |_| async { "export" });
+
+let mut app = Router::new();
+app.get("/health", Health::live());
+app.nest("/reports", reports);
+```
+
+The ninth simultaneous request gets **503 Service Unavailable** immediately,
+with `Retry-After: 2` and `Cache-Control: no-store`. The default hint is one
+second. Clone the limit to share slots across sibling routers. Create a new
+limit for a different resource. Each installation takes one slot, so avoid
+installing the same pool on both a parent and its child.
+
+The first middleware registered runs first. Put `ConcurrencyLimit` before
+`RateLimit` to avoid spending rate quota on overload rejections. Reverse
+them to charge every attempt. An outer `Timeout` cancels downstream work
+and frees its slot. Put logging and request IDs outside the limit to include
+rejected requests.
+
+A slot covers the downstream future through response creation. Streaming a
+body, holding a WebSocket open and running a detached task need separate
+limits if those activities consume the scarce resource.
+
+**Response compression**
 
 Dynamic gzip and precompressed files honor `Accept-Encoding` weights across
 multiple fields. An explicit refusal such as `gzip;q=0` overrides `*`.

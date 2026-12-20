@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.1.0] - 2026-12-20
+
+- Add opt-in `ConcurrencyLimit` middleware. It immediately returns 503 with
+  a configurable Retry-After hint and Cache-Control no-store when full.
+  Clones share capacity across route groups. Slots are released on response
+  handoff, cancellation or unwind, including for multiplexed HTTP/2 requests.
+- Demonstrate a single-worker route in the middleware tour and correct its
+  description of router-wide middleware. No new dependencies or defaults.
+
 ## [4.0.1] - 2026-12-20
 
 > **Upgrade note** — Compression and static files now respect coding weights.
@@ -1424,6 +1433,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.1.0]: https://github.com/desirable-rs/desirable/compare/v4.0.1...v4.1.0
 [4.0.1]: https://github.com/desirable-rs/desirable/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/desirable-rs/desirable/compare/v3.14.0...v4.0.0
 [3.14.0]: https://github.com/desirable-rs/desirable/compare/v3.13.0...v3.14.0

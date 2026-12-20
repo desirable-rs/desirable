@@ -2,6 +2,7 @@ pub mod body_limit;
 pub(crate) mod completion;
 #[cfg(feature = "compression")]
 pub mod compression;
+pub mod concurrency_limit;
 pub mod csrf;
 pub mod logger;
 pub mod metrics;
@@ -15,6 +16,7 @@ pub mod trace_context;
 pub use body_limit::BodyLimit;
 #[cfg(feature = "compression")]
 pub use compression::{Compression, CompressionBuilder, ConfiguredCompression};
+pub use concurrency_limit::ConcurrencyLimit;
 pub use csrf::Csrf;
 pub use logger::Logger;
 pub use metrics::{Metrics, MetricsSnapshot, ROUTE_BOUNDS_US, RouteSnapshot};
