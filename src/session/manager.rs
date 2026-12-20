@@ -1,18 +1,34 @@
 //! Session lifecycle management: creation, cookie round-trip, deletion.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, KeyInit, Mac};
+use hyper::http;
+use sha2::Sha256;
+
 use super::config::SessionConfig;
 use super::error::SessionError;
 use super::store::SessionStore;
 use super::{Session, SessionData};
 use crate::Result;
-use base64::Engine as _;
-use chrono::Utc;
-use hmac::{Hmac, KeyInit, Mac};
-use hyper::http;
-use sha2::Sha256;
-use std::sync::Arc;
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Clone, Copy)]
+struct Window {
+  lifetime: Duration,
+  renew_after: Duration,
+}
+
+fn elapsed(now: DateTime<Utc>, start: DateTime<Utc>) -> Duration {
+  now
+    .signed_duration_since(start)
+    .to_std()
+    .unwrap_or_default()
+}
 
 /// Manages session creation, reading, and cookie generation.
 ///
@@ -71,6 +87,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub struct SessionManager {
   /// The session configuration
   config: Arc<SessionConfig>,
+  window: Option<Window>,
   /// The deletion cookie, precomputed on first use — it is constant for a
   /// given configuration.
   deletion_cookie: std::sync::OnceLock<http::HeaderValue>,
@@ -110,12 +127,99 @@ impl SessionManager {
   /// let config = SessionConfig::new(key);
   /// let manager = SessionManager::new(config);
   /// ```
+  ///
+  /// # Panics
+  /// Panics if a reserved cookie prefix conflicts with the configuration.
+  /// Use [`Self::try_new`] for fallible configuration.
   pub fn new(config: SessionConfig) -> Self {
-    Self {
+    Self::try_new(config).expect("invalid session cookie configuration")
+  }
+
+  /// Validate the complete cookie configuration after all builders.
+  /// Returns an error for insecure reserved prefixes or a non-host-only
+  /// `__Host-` cookie.
+  pub fn try_new(config: SessionConfig) -> std::result::Result<Self, &'static str> {
+    let name = config.cookie_name.to_ascii_lowercase();
+    let host = name.starts_with("__host-");
+    if (host || name.starts_with("__secure-")) && !config.secure {
+      return Err("prefixed session cookies require Secure");
+    }
+    if host && (config.path != "/" || config.domain.is_some()) {
+      return Err("__Host- requires Path=/ and no Domain");
+    }
+    Ok(Self {
       config: Arc::new(config),
+      window: None,
       deletion_cookie: std::sync::OnceLock::new(),
       store: None,
+    })
+  }
+
+  /// Renew an existing session after half this window has elapsed, up to
+  /// the original absolute max age. Replaces any idle policy.
+  /// Panics on zero or values above i64::MAX.
+  #[must_use]
+  pub fn sliding_expiration_secs(mut self, seconds: u64) -> Self {
+    assert!(
+      seconds > 0 && seconds <= i64::MAX as u64,
+      "invalid sliding window"
+    );
+    let lifetime = Duration::from_secs(seconds);
+    self.window = Some(Window {
+      lifetime,
+      renew_after: lifetime / 2,
+    });
+    self
+  }
+
+  /// Reset the idle deadline on each successful request with a live session.
+  /// Replaces any sliding policy. Panics on zero or values above i64::MAX.
+  #[must_use]
+  pub fn idle_timeout_secs(mut self, seconds: u64) -> Self {
+    assert!(
+      seconds > 0 && seconds <= i64::MAX as u64,
+      "invalid idle timeout"
+    );
+    self.window = Some(Window {
+      lifetime: Duration::from_secs(seconds),
+      renew_after: Duration::ZERO,
+    });
+    self
+  }
+
+  fn remaining(&self, data: &SessionData, now: DateTime<Utc>) -> Option<Duration> {
+    let absolute = self
+      .config
+      .max_age_secs
+      .map(|s| Duration::from_secs(s.max(0) as u64).saturating_sub(elapsed(now, data.created)));
+    if let Some(window) = self.window {
+      let rolling = window.lifetime.saturating_sub(elapsed(now, data.accessed));
+      Some(absolute.map_or(rolling, |a| a.min(rolling)))
+    } else {
+      absolute
     }
+  }
+
+  pub(crate) fn renewal_due(&self, session: &Session) -> bool {
+    self
+      .window
+      .is_some_and(|w| elapsed(Utc::now(), session.accessed()) >= w.renew_after)
+  }
+
+  // A read-only renewal must not overwrite concurrent updates or undo logout.
+  pub(crate) async fn renew(&self, mut session: Session) -> Option<http::HeaderValue> {
+    let now = Utc::now();
+    if self.remaining(&session.inner, now)?.is_zero() {
+      return None;
+    }
+    session.inner.accessed = now;
+    let ttl = self.remaining(&session.inner, now)?;
+    if let Some(store) = &self.store
+      && !store.refresh(session.id(), now, ttl).await
+    {
+      return None;
+    }
+    Some(self.make_cookie_header(&session))
   }
 
   /// Installs server-side session storage: the cookie carries only the
@@ -290,15 +394,8 @@ impl SessionManager {
         serde_json::from_slice(data_bytes).map_err(|_| SessionError::InvalidCookie)?
       };
 
-      // Server-side expiry: the cookie Max-Age only makes the browser drop
-      // the cookie; without this check an exfiltrated cookie would be
-      // replayable forever. `max_age_secs = None` (browser-session cookie)
-      // means no server-side expiry.
-      if let Some(max_age) = self.config.max_age_secs {
-        let age = Utc::now().signed_duration_since(session_data.created);
-        if age > chrono::Duration::seconds(max_age) {
-          return Err(SessionError::Expired.into());
-        }
+      if self.remaining(&session_data, Utc::now()) == Some(Duration::ZERO) {
+        return Err(SessionError::Expired.into());
       }
 
       Ok(Some(Session::new(session_data)))
@@ -359,15 +456,29 @@ impl SessionManager {
   }
 
   /// Saves a modified session to the configured store (store mode) and
-  /// returns the complete `Set-Cookie` header value. In default cookie mode
-  /// this is an alias for [`SessionManager::make_cookie_header`].
+  /// returns the complete `Set-Cookie` header value. Rolling policies update
+  /// the access time on a snapshot and return a deletion cookie on expiry.
   ///
   /// # Arguments
   ///
   /// * `session` - The session to persist
   pub async fn persist_session(&self, session: &Session) -> http::HeaderValue {
+    let mut updated;
+    let now = Utc::now();
+    let session = if self.window.is_some() {
+      if self.remaining(&session.inner, now) == Some(Duration::ZERO) {
+        return self.make_deletion_cookie();
+      }
+      updated = session.clone();
+      updated.inner.accessed = now;
+      &updated
+    } else {
+      session
+    };
     if let Some(store) = &self.store {
-      store.save(&session.inner).await;
+      store
+        .save_with_ttl(&session.inner, self.remaining(&session.inner, now))
+        .await;
     }
     self.make_cookie_header(session)
   }
@@ -421,8 +532,16 @@ impl SessionManager {
       .path(self.config.path.clone())
       .http_only(self.config.http_only)
       .same_site(self.config.same_site);
-    if let Some(max_age) = self.config.max_age_secs {
-      builder = builder.max_age(time::Duration::seconds(max_age));
+    let max_age = if self.window.is_some() && self.config.max_age_secs.is_some() {
+      self.remaining(&session.inner, Utc::now()).map(|ttl| {
+        let seconds = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
+        seconds as i64
+      })
+    } else {
+      self.config.max_age_secs
+    };
+    if let Some(seconds) = max_age {
+      builder = builder.max_age(time::Duration::seconds(seconds));
     }
     if self.config.secure {
       builder = builder.secure(true);

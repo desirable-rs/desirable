@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.13.0] - 2026-12-20
+
+> **Upgrade note** — Invalid `__Host-` and `__Secure-` session settings now
+> fail at manager construction. Both require Secure. Host cookies also
+> require Path=/ and no Domain. Prefix matching ignores ASCII case. Use
+> `SessionManager::try_new` for a configuration error instead of a panic.
+> Empty and duplicate CSRF token headers are rejected. Memory store updates
+> at capacity preserve unrelated entries. Zero capacity disables storage.
+
+- SessionManager supports sliding or exact idle windows bounded by absolute
+  max age. Existing SessionStore implementations retain their three required
+  methods. Override `save_with_ttl` for backend expiry and `refresh` for
+  read-only renewals. MemorySessionStore offers optional background cleanup.
+- Csrf supports strict browser origin checks, custom headers and exact path
+  exemptions. Cors supports allowlists and predicates with Vary handling.
+- SecurityHeaders adds Permissions-Policy, COOP, COEP and CORP.
+- TestServer keeps its bound listener, avoiding a startup connection that
+  could temporarily consume a connection permit.
+- Added a [Redis adapter guide](docs/redis-stores.md) for both store traits.
+
+---
+
 ## [3.12.0] - 2026-12-20
 
 > **Upgrade note** — Metrics now classifies the final rendered response,
@@ -1355,5 +1377,6 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[3.13.0]: https://github.com/desirable-rs/desirable/compare/v3.12.0...v3.13.0
 [3.12.0]: https://github.com/desirable-rs/desirable/compare/v3.11.0...v3.12.0
 [3.11.0]: https://github.com/desirable-rs/desirable/compare/v3.10.0...v3.11.0

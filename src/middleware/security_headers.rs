@@ -96,6 +96,42 @@ impl SecurityHeaders {
     )
   }
 
+  /// Sets `Cross-Origin-Resource-Policy`. Panics on an invalid header value.
+  #[must_use]
+  pub fn cross_origin_resource_policy(self, value: &str) -> Self {
+    self.with(
+      hyper::header::HeaderName::from_static("cross-origin-resource-policy"),
+      parse_value("Cross-Origin-Resource-Policy", value),
+    )
+  }
+
+  /// Sets `Cross-Origin-Embedder-Policy`. Panics on an invalid header value.
+  #[must_use]
+  pub fn cross_origin_embedder_policy(self, value: &str) -> Self {
+    self.with(
+      hyper::header::HeaderName::from_static("cross-origin-embedder-policy"),
+      parse_value("Cross-Origin-Embedder-Policy", value),
+    )
+  }
+
+  /// Sets `Cross-Origin-Opener-Policy`. Panics on an invalid header value.
+  #[must_use]
+  pub fn cross_origin_opener_policy(self, value: &str) -> Self {
+    self.with(
+      hyper::header::HeaderName::from_static("cross-origin-opener-policy"),
+      parse_value("Cross-Origin-Opener-Policy", value),
+    )
+  }
+
+  /// Sets `Permissions-Policy`. Panics on an invalid header value.
+  #[must_use]
+  pub fn permissions_policy(self, value: &str) -> Self {
+    self.with(
+      hyper::header::HeaderName::from_static("permissions-policy"),
+      parse_value("Permissions-Policy", value),
+    )
+  }
+
   /// Sets a `Content-Security-Policy`.
   #[must_use]
   pub fn content_security_policy(self, value: &str) -> Self {

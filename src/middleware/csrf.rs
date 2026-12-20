@@ -1,5 +1,8 @@
-use crate::{Middleware, Next, Request, Response, Result};
+use hyper::header::HeaderName;
 use rand::Rng as _;
+
+use crate::cors::{single_header, valid_origin};
+use crate::{Middleware, Next, Request, Response, Result};
 
 /// Default name of the CSRF cookie and (by convention) the header clients
 /// echo the token in.
@@ -40,7 +43,9 @@ const DEFAULT_COOKIE_NAME: &str = "csrf_token";
 #[derive(Clone, Debug)]
 pub struct Csrf {
   cookie_name: String,
-  header_name: &'static str,
+  header_name: HeaderName,
+  origin: Option<String>,
+  exemptions: Vec<String>,
   secure: bool,
 }
 
@@ -53,7 +58,9 @@ impl Csrf {
   pub fn new() -> Self {
     Self {
       cookie_name: DEFAULT_COOKIE_NAME.to_string(),
-      header_name: CSRF_HEADER,
+      header_name: HeaderName::from_static(CSRF_HEADER),
+      origin: None,
+      exemptions: Vec::new(),
       secure: false,
     }
   }
@@ -70,6 +77,38 @@ impl Csrf {
   pub fn secure(mut self, yes: bool) -> Self {
     self.secure = yes;
     self
+  }
+
+  /// Customize the double-submit header. Panics on an invalid header name.
+  #[must_use]
+  pub fn header_name(mut self, name: &str) -> Self {
+    self.header_name = name.parse().expect("invalid CSRF header name");
+    self
+  }
+
+  /// Skip this middleware for an exact mount-relative path, excluding the query.
+  #[must_use]
+  pub fn exempt_path(mut self, path: &str) -> Self {
+    self.exemptions.push(path.to_owned());
+    self
+  }
+
+  /// Replace token checks with a strict browser origin check. Panics unless
+  /// the configured public origin is an HTTP(S) origin without a path.
+  /// If Origin is missing, require Sec-Fetch-Site to be same-origin.
+  #[must_use]
+  pub fn verify_origin(mut self, origin: &str) -> Self {
+    assert!(valid_origin(origin), "invalid CSRF origin");
+    self.origin = Some(origin.to_owned());
+    self
+  }
+
+  fn matches_origin(req: &Request, expected: &str) -> bool {
+    let origin = req.header("origin").is_some();
+    let site = req.header("sec-fetch-site").is_some();
+    (origin || site)
+      && (!origin || single_header(req, "origin").is_some_and(|v| v == expected))
+      && (!site || single_header(req, "sec-fetch-site").is_some_and(|v| v == "same-origin"))
   }
 
   /// Generates a fresh 256-bit hex token.
@@ -116,17 +155,32 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 #[async_trait::async_trait]
 impl Middleware for Csrf {
   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
-    let cookie_token = req.cookie(&self.cookie_name).map(|c| c.value().to_string());
+    if self.exemptions.iter().any(|p| p == req.path()) {
+      return next.run(req).await;
+    }
     let method = req.method().clone();
     let is_safe = method == hyper::Method::GET
       || method == hyper::Method::HEAD
       || method == hyper::Method::OPTIONS;
 
+    if let Some(origin) = &self.origin {
+      if !is_safe && !Self::matches_origin(&req, origin) {
+        return Ok(Response::static_text(
+          hyper::StatusCode::FORBIDDEN,
+          "csrf check failed",
+        ));
+      }
+      return next.run(req).await;
+    }
+    let cookie_token = req.cookie(&self.cookie_name).map(|c| c.value().to_string());
+
     // Unsafe requests must present the cookie's token in the header.
     if !is_safe {
-      let provided = req.header(self.header_name).and_then(|v| v.to_str().ok());
+      let provided = single_header(&req, self.header_name.as_str()).and_then(|v| v.to_str().ok());
       let valid = match (&cookie_token, provided) {
-        (Some(cookie_token), Some(provided)) => constant_time_eq(cookie_token, provided),
+        (Some(cookie_token), Some(provided)) => {
+          !cookie_token.is_empty() && constant_time_eq(cookie_token, provided)
+        }
         _ => false,
       };
       if !valid {

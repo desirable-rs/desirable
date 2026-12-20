@@ -1,5 +1,52 @@
-use crate::{Middleware, Next, Request, Response, Result};
+use std::panic::RefUnwindSafe;
+use std::sync::Arc;
+
 use hyper::header;
+
+use crate::{Middleware, Next, Request, Response, Result};
+
+type Predicate = dyn Fn(&str) -> bool + Send + Sync + RefUnwindSafe;
+
+#[derive(Clone)]
+struct OriginFilter(Arc<Predicate>);
+
+impl std::fmt::Debug for OriginFilter {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("OriginFilter")
+  }
+}
+
+// Only accept a single HTTP(S) origin, without credentials, path or query.
+pub(crate) fn valid_origin(value: &str) -> bool {
+  let Some(authority) = value
+    .strip_prefix("https://")
+    .or_else(|| value.strip_prefix("http://"))
+  else {
+    return false;
+  };
+  if authority.contains(['@', ',', '/', '?', '#', '%', '\\']) || authority.ends_with(':') {
+    return false;
+  }
+  let Ok(parsed) = authority.parse::<hyper::http::uri::Authority>() else {
+    return false;
+  };
+  let host = parsed.host();
+  let valid_host = if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+    ip.parse::<std::net::Ipv6Addr>().is_ok()
+  } else {
+    !host.is_empty()
+      && host
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+  };
+  valid_host && (host.len() == authority.len() || parsed.port_u16().is_some())
+}
+
+pub(crate) fn single_header<'a>(req: &'a Request, name: &str) -> Option<&'a header::HeaderValue> {
+  let mut values = req.inner.headers().get_all(name).iter();
+  let first = values.next()?;
+  values.next().is_none().then_some(first)
+}
 
 /// CORS (Cross-Origin Resource Sharing) middleware.
 ///
@@ -36,6 +83,7 @@ use hyper::header;
 #[derive(Clone, Debug)]
 pub struct Cors {
   allow_origin: header::HeaderValue,
+  filter: Option<OriginFilter>,
   allow_methods: header::HeaderValue,
   allow_headers: header::HeaderValue,
   allow_credentials: bool,
@@ -55,6 +103,7 @@ impl Cors {
   pub fn new() -> Self {
     Self {
       allow_origin: header_value("*"),
+      filter: None,
       allow_methods: header_value("GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD"),
       allow_headers: header_value("Content-Type, Authorization"),
       allow_credentials: false,
@@ -66,7 +115,31 @@ impl Cors {
   /// Sets the `Access-Control-Allow-Origin` header value.
   #[must_use]
   pub fn allow_origin(mut self, origin: &str) -> Self {
+    self.filter = None;
     self.allow_origin = header_value(origin);
+    self
+  }
+
+  /// Match a list of exact HTTP(S) origins. An empty list denies all.
+  /// Panics at configuration time on an invalid origin.
+  #[must_use]
+  pub fn allow_origins(self, origins: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    let allowed: Vec<String> = origins.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    assert!(
+      allowed.iter().all(|o| valid_origin(o)),
+      "invalid CORS origin"
+    );
+    self.allow_origin_if(move |origin| allowed.iter().any(|o| o == origin))
+  }
+
+  /// Reflect a single valid HTTP(S) origin only when the predicate accepts
+  /// it. This replaces any earlier origin policy.
+  #[must_use]
+  pub fn allow_origin_if(
+    mut self,
+    predicate: impl Fn(&str) -> bool + Send + Sync + RefUnwindSafe + 'static,
+  ) -> Self {
+    self.filter = Some(OriginFilter(Arc::new(predicate)));
     self
   }
 
@@ -106,11 +179,8 @@ impl Cors {
   }
 
   /// Applies CORS headers to a response's header map.
-  fn apply_headers(&self, headers: &mut hyper::HeaderMap) {
-    headers.insert(
-      header::ACCESS_CONTROL_ALLOW_ORIGIN,
-      self.allow_origin.clone(),
-    );
+  fn apply_headers(&self, headers: &mut hyper::HeaderMap, origin: header::HeaderValue) {
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     headers.insert(
       header::ACCESS_CONTROL_ALLOW_METHODS,
       self.allow_methods.clone(),
@@ -143,6 +213,16 @@ impl Middleware for Cors {
   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
     let is_preflight = req.method() == hyper::Method::OPTIONS;
 
+    let origin = match &self.filter {
+      None => Some(self.allow_origin.clone()),
+      Some(filter) => single_header(&req, "origin")
+        .filter(|value| {
+          value
+            .to_str()
+            .is_ok_and(|s| valid_origin(s) && (filter.0)(s))
+        })
+        .cloned(),
+    };
     let mut response = if is_preflight {
       // Preflight: return 204 No Content, don't call next
       Ok(Response::static_text(hyper::StatusCode::NO_CONTENT, ""))
@@ -152,7 +232,22 @@ impl Middleware for Cors {
     };
 
     if let Ok(ref mut res) = response {
-      self.apply_headers(res.inner.headers_mut());
+      let headers = res.inner.headers_mut();
+      if self.filter.is_some() {
+        if !headers.get_all(header::VARY).iter().any(|v| {
+          v.to_str().is_ok_and(|v| {
+            v.split(',')
+              .any(|s| s.trim() == "*" || s.trim().eq_ignore_ascii_case("origin"))
+          })
+        }) {
+          headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
+        }
+        headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+      }
+      if let Some(origin) = origin {
+        self.apply_headers(headers, origin);
+      }
     }
 
     response
@@ -197,7 +292,7 @@ mod tests {
   fn test_cors_apply_headers() {
     let cors = Cors::new();
     let mut headers = hyper::HeaderMap::new();
-    cors.apply_headers(&mut headers);
+    cors.apply_headers(&mut headers, cors.allow_origin.clone());
     assert_eq!(
       headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
       "*"
@@ -211,7 +306,7 @@ mod tests {
   fn test_cors_apply_headers_with_credentials() {
     let cors = Cors::new().allow_credentials(true);
     let mut headers = hyper::HeaderMap::new();
-    cors.apply_headers(&mut headers);
+    cors.apply_headers(&mut headers, cors.allow_origin.clone());
     assert_eq!(
       headers
         .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)

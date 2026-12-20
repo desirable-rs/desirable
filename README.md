@@ -381,7 +381,7 @@ desirable::Server::try_bind("0.0.0.0:443")?
 ```
 
 **Sessions** — one line to enable; handlers mutate `req.session()` and the
-`Set-Cookie` header is emitted automatically, only when the session changed
+`Set-Cookie` header is emitted automatically on changes or configured renewal
 (`session.destroy()` emits a deletion cookie for logout).
 Cookies are HMAC-SHA256 signed (tamper-proof), configurable via
 `SessionConfig::new(key).secure(true).max_age_secs(86400)`:
@@ -418,6 +418,37 @@ let manager = SessionManager::new(config).with_store(MemorySessionStore::new());
 # let _ = manager;
 # }
 ```
+
+**Session lifetime** — keep an absolute limit from creation and select one
+rolling policy. The last rolling builder wins. A sliding window of 30 minutes
+renews on the first request at or after 15 minutes. For an exact inactivity
+limit, use `idle_timeout_secs(1800)` instead. That refreshes on every
+successful request carrying a live session. Neither policy changes the
+creation timestamp. With `max_age_secs = None`, the browser cookie stays
+session-only and the server still enforces the rolling window.
+
+```rust
+# use desirable::{MemorySessionStore, SessionConfig, SessionManager};
+# #[tokio::main]
+# async fn main() {
+use std::time::Duration;
+# let key = b"your-32-byte-secret-key-here!!!!";
+let config = SessionConfig::new(key)
+    .cookie_name("__Host-session")
+    .secure(true)
+    .max_age_secs(8 * 3600);
+let manager = SessionManager::try_new(config).unwrap()
+    .sliding_expiration_secs(1800)
+    .with_store(MemorySessionStore::new()
+        .with_sweep_interval(Duration::from_secs(60)));
+# let _ = manager;
+# }
+```
+
+Configure the optional sweeper inside a Tokio runtime. Expired entries are
+rejected on load even without it. Custom stores need atomic `refresh` for
+read-only renewals. See the [Redis store guide](docs/redis-stores.md) for
+session TTLs, revocation and shared rate limits.
 
 **Trusted proxies** — behind nginx/ALB, declare which peers may set `X-Forwarded-For`; the rightmost non-trusted address becomes `req.client_ip()` (also the rate-limit key). Off by default — a direct client's spoofed header is ignored:
 
@@ -467,6 +498,36 @@ app.post("/users", |_| async {
 ```
 
 **Safe by default** — request bodies are capped at 2 MiB (`413` beyond), so one huge upload can't exhaust memory. Raise or lower it per server (`server.body_limit(16 * 1024 * 1024)`, `server.no_body_limit()`) or per route with the `BodyLimit` middleware, which overrides the server default. Optionally cap concurrent connections (`server.max_connections(10_000)` — overflow is closed fail-fast). Every request is also wrapped in a `tracing` span carrying `http.method`/`http.path`/`http.request_id`, so handler logs are auto-correlated.
+
+**Browser policies** — use an exact origin list for credentialed CORS,
+or `allow_origin_if` with an explicit scheme and domain boundary. Dynamic
+policies vary responses by Origin. CORS controls browser access to the
+response. Configure CSRF separately on the routes that change state.
+
+```rust
+use desirable::{Cors, Csrf, Router, SecurityHeaders};
+let mut app = Router::new();
+app.with(SecurityHeaders::new()
+    .permissions_policy("camera=(), microphone=()")
+    .cross_origin_opener_policy("same-origin")
+    .cross_origin_embedder_policy("require-corp")
+    .cross_origin_resource_policy("same-site"));
+app.with(Cors::new()
+    .allow_origins(["https://app.example.org", "https://admin.example.org"])
+    .allow_credentials(true)
+    .allow_headers("Content-Type, X-App-CSRF"));
+app.with(Csrf::new().secure(true).header_name("X-App-CSRF")
+    .exempt_path("/webhooks/payment"));
+```
+
+An exemption matches the exact path visible to this router, ignoring the
+query. Authenticate webhook requests independently. For a same-origin
+browser application, `Csrf::new().verify_origin("https://app.example.org")`
+replaces token checking. Unsafe requests need the exact Origin or, if
+absent, `Sec-Fetch-Site: same-origin`. Conflicting or duplicate evidence
+is rejected. This mode issues no token and rejects unsafe clients that
+supply neither signal. Use the externally visible origin without a trailing
+slash. Only opt in to isolation headers after testing embeds and popups.
 
 **Security** — CSRF protection (double-submit cookie, constant-time token
 compare), hardening headers, and session-fixation defense, all one line each:

@@ -104,40 +104,27 @@ impl TestServer {
 
   /// Like [`TestServer::spawn`], but lets the test configure the
   /// [`Server`](crate::Server) (body limit, connection cap, ...) before it
-  /// binds.
+  /// starts serving the pre-bound listener.
   pub async fn spawn_with(
     router: Router,
     configure: impl FnOnce(crate::Server) -> crate::Server,
   ) -> Self {
-    // Reserve a free port, release it, then hand it to the server.
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
-
+    // Retain the listener from bind through shutdown. A connect probe
+    // can occupy a connection permit or trigger middleware-independent IO.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server =
+      configure(crate::Server::try_bind(&addr.to_string()).expect("valid listener address"));
     let shutdown = CancellationToken::new();
-    let server = configure(
-      crate::Server::try_bind(&addr.to_string()).expect("ephemeral port re-bind cannot fail"),
-    );
     let token = shutdown.clone();
-    let task = tokio::spawn(async move {
-      server
-        .run_with_shutdown(router, async move { token.cancelled().await })
-        .await
-    });
-
-    // Wait until the port accepts connections instead of guessing a delay.
-    for _ in 0..100 {
-      if tokio::net::TcpStream::connect(addr).await.is_ok() {
-        return Self {
-          addr,
-          shutdown,
-          task,
-          cookies: Mutex::new(Jar::default()),
-        };
-      }
-      tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let task =
+      tokio::spawn(async move { server.serve_tcp(listener, router, token.cancelled()).await });
+    Self {
+      addr,
+      shutdown,
+      task,
+      cookies: Mutex::new(Jar::default()),
     }
-    panic!("test server did not start listening within 1s");
   }
 
   /// The address the server is listening on.

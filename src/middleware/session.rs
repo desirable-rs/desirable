@@ -1,8 +1,10 @@
-use crate::session::{Session, SessionManager};
-use crate::{Middleware, Next, Request, Result};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
+
 use tracing::debug;
+
+use crate::session::{Session, SessionManager};
+use crate::{Middleware, Next, Request, Result};
 
 /// A cloneable handle to the request's session, shared between the
 /// [`SessionLayer`] middleware and handlers.
@@ -48,7 +50,7 @@ impl Deref for SessionHandle {
 ///
 /// The loaded session is exposed to handlers through
 /// [`Request::session`](crate::Request::session). When the response returns,
-/// a `Set-Cookie` header is appended **only if the session was modified** —
+/// a `Set-Cookie` header is appended on modification or configured renewal —
 /// anonymous requests that never touch the session produce no cookie.
 ///
 /// A missing or empty cookie starts a fresh session. A tampered cookie
@@ -92,21 +94,19 @@ impl Middleware for SessionLayer {
     // borrowing, so no per-request allocation happens here. The ID the
     // request arrived with is remembered so a handler-side
     // `Session::regenerate_id()` (session-fixation defense) can revoke it.
-    let session = {
-      let cookie = self.manager.get_cookie_value_str(req.inner.headers());
-      match cookie {
-        Some(cookie) => match self.manager.read_session(cookie).await {
-          Ok(Some(session)) => session,
-          Ok(None) => self.manager.create_session(),
-          Err(err) => {
-            debug!(%err, "session cookie rejected, starting a fresh session");
-            self.manager.create_session()
-          }
-        },
-        None => self.manager.create_session(),
-      }
+    let loaded = match self.manager.get_cookie_value_str(req.inner.headers()) {
+      Some(cookie) => match self.manager.read_session(cookie).await {
+        Ok(session) => session,
+        Err(err) => {
+          debug!(%err, "session cookie rejected, starting a fresh session");
+          None
+        }
+      },
+      None => None,
     };
-    let original_id = Some(session.id().to_string());
+    let renew = loaded.as_ref().is_some_and(|s| self.manager.renewal_due(s));
+    let original_id = loaded.as_ref().map(|s| s.id().to_owned());
+    let session = loaded.unwrap_or_else(|| self.manager.create_session());
 
     // Share the session with handlers; keep our own clone to persist after.
     let handle = SessionHandle::new(session);
@@ -115,47 +115,33 @@ impl Middleware for SessionLayer {
 
     let mut response = next.run(req).await;
 
-    // Persist the session only when handlers actually changed it; a
+    // Persist changes or refresh a live session when due. A
     // destroyed session gets a deletion cookie — and, in store mode, its
     // server-side entry is removed so stolen cookies die immediately.
     // A regenerated ID revokes the entry the request arrived with (the
     // potentially-fixated pre-login session). The lock is dropped (via a
     // snapshot) before awaiting the store, so the future stays Send.
     if let Ok(res) = &mut response {
-      let action = {
+      let snapshot = {
         let session = persist.lock().expect("session mutex poisoned");
-        if session.is_destroyed() {
-          Some((true, session.id().to_string(), session.clone()))
-        } else if session.is_modified() {
-          Some((false, session.id().to_string(), session.clone()))
-        } else {
-          None
+        if !session.is_modified() && !session.is_destroyed() && !renew {
+          return response;
         }
+        session.clone()
       };
-      if let Some((destroyed, id, snapshot)) = action {
-        // Revoke every server-side entry this request is responsible for:
-        // the arriving ID when it changed (regeneration) or was destroyed,
-        // and the current ID on destroy.
-        for stale in [
-          original_id
-            .as_deref()
-            .filter(|orig| destroyed || *orig != id),
-          destroyed.then_some(id.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-          self.manager.revoke_session(stale).await;
-        }
-        if destroyed {
-          res.append_header(
-            hyper::header::SET_COOKIE,
-            self.manager.make_deletion_cookie(),
-          );
-        } else {
-          let header = self.manager.persist_session(&snapshot).await;
-          res.append_header(hyper::header::SET_COOKIE, header);
-        }
+      if let Some(old) = original_id.as_deref().filter(|id| *id != snapshot.id()) {
+        self.manager.revoke_session(old).await;
+      }
+      let header = if snapshot.is_destroyed() {
+        self.manager.revoke_session(snapshot.id()).await;
+        Some(self.manager.make_deletion_cookie())
+      } else if snapshot.is_modified() {
+        Some(self.manager.persist_session(&snapshot).await)
+      } else {
+        self.manager.renew(snapshot).await
+      };
+      if let Some(header) = header {
+        res.append_header(hyper::header::SET_COOKIE, header);
       }
     }
 

@@ -764,9 +764,18 @@ impl Server {
   /// Useful for systemd socket activation, tests, or serving multiple
   /// listeners: spawn one task per listener sharing a shutdown signal.
   pub async fn run_tcp_listener(&self, router: Router, listener: TcpListener) -> Result<()> {
-    self
-      .serve_listener(listener, router, shutdown_signal())
-      .await
+    self.serve_tcp(listener, router, shutdown_signal()).await
+  }
+
+  // A pre-bound listener and a caller-owned signal let TestServer start
+  // without installing process signal handlers or opening a probe socket.
+  pub(crate) async fn serve_tcp(
+    &self,
+    listener: TcpListener,
+    router: Router,
+    signal: impl Future<Output = ()>,
+  ) -> Result<()> {
+    self.serve_listener(listener, router, signal).await
   }
 
   /// Core serve loop shared by every entry point: accepts connections on
