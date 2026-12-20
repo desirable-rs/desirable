@@ -1,8 +1,10 @@
 //! One completion boundary shared by all routers in a request.
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use hyper::{StatusCode, header::HeaderValue};
 
+use super::logger::AccessLog;
 use super::metrics::Observation;
 use crate::{Request, Response};
 
@@ -10,6 +12,7 @@ use crate::{Request, Response};
 struct Pending {
   route: Option<Arc<str>>,
   observations: Vec<Observation>,
+  logs: Vec<AccessLog>,
   echo: Option<HeaderValue>,
 }
 
@@ -38,14 +41,26 @@ impl Completion {
     self.pending.lock().unwrap().observations.push(observation);
   }
 
+  pub fn log(&self, log: AccessLog) {
+    self.pending.lock().unwrap().logs.push(log);
+  }
+
   pub fn echo(&self, value: HeaderValue) {
     self.pending.lock().unwrap().echo = Some(value);
   }
 
   fn drain(&self, status: Option<StatusCode>) -> Option<HeaderValue> {
     let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+    if pending.observations.is_empty() && pending.logs.is_empty() {
+      return pending.echo;
+    }
+    let route = pending.route.as_deref().unwrap_or("<unknown>");
+    let end = Instant::now();
     for observation in pending.observations {
-      observation.finish(status, pending.route.as_deref().unwrap_or("<unknown>"));
+      observation.finish(status, route, end);
+    }
+    for log in pending.logs {
+      log.finish(status, route, end);
     }
     pending.echo
   }

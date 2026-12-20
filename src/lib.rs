@@ -68,8 +68,8 @@ pub use kernel::{DynEndpoint, Endpoint, Middleware, Next};
 pub use middleware::{
   BodyLimit, ConcurrencyLimit, Csrf, Logger, MemoryRateLimitStore, Metrics, MetricsSnapshot,
   ROUTE_BOUNDS_US, RateLimit, RateLimitDecision, RateLimitKey, RateLimitPolicy, RateLimitStore,
-  RequestId, RequestIdValue, RouteSnapshot, SecurityHeaders, SessionHandle, SessionLayer, Timeout,
-  TraceContext, TraceMetadata,
+  RequestId, RequestIdValue, RouteSnapshot, SecurityHeaders, SessionHandle, SessionLayer,
+  StructuredLogger, Timeout, TraceContext, TraceMetadata,
 };
 #[cfg(feature = "compression")]
 pub use middleware::{Compression, CompressionBuilder, ConfiguredCompression};

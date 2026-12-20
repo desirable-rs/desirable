@@ -120,8 +120,8 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-  pub fn finish(self, status: Option<StatusCode>, route: &str) {
-    let us = self.start.elapsed().as_micros() as u64;
+  pub fn finish(self, status: Option<StatusCode>, route: &str, end: Instant) {
+    let us = end.duration_since(self.start).as_micros() as u64;
     if let Some(status) = status {
       self
         .metrics
@@ -285,7 +285,7 @@ impl Middleware for Metrics {
       Ok(res) => res.status(),
       Err(err) => err.status(),
     };
-    observation.finish(Some(status), "<unknown>");
+    observation.finish(Some(status), "<unknown>", Instant::now());
     result
   }
 }

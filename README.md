@@ -738,6 +738,42 @@ PINGs while an h2 stream is open and the connection is quiet (dead-peer
 detection during long requests); `http2_max_concurrent_streams(n)` caps
 concurrent streams per connection. Unset, hyper's defaults apply.
 
+**Structured access logs**
+
+Use `Logger::structured()` to record the status after error rendering and
+middleware rewrites. The existing `Logger` retains its formatted output.
+Install a tracing subscriber in your application to choose the output format.
+
+```rust
+use desirable::{ConcurrencyLimit, Logger, Router, TraceContext};
+
+let mut app = Router::new();
+app.with(TraceContext)
+    .with(Logger::structured())
+    .with(ConcurrencyLimit::new(8));
+app.get("/items/:id", |_| async { "item" });
+```
+
+A GET for `/items/42?debug=yes` can produce this INFO event on
+`desirable::access`. The same middleware records a 503 when all slots are busy.
+
+```text
+access method="GET" route="/items/:id" status=200 duration_us=83 outcome="response"
+```
+
+Each registration reached emits once. Timing starts at middleware entry and
+ends at response handoff, before body streaming or upgraded I/O. A dropped
+request has `outcome="cancelled"` and no status. A rendered 500 is a response.
+
+The event has no parent span and omits raw URLs, error text and arbitrary
+headers. A preceding `TraceContext` supplies a validated `trace_id` when
+present. To include `request_id`, register `RequestId` first and use
+`Logger::structured().with_request_id()`. Client-supplied IDs are untrusted.
+The separate request span, plain logger and diagnostic events can still
+contain raw data. Filter to the access target for a template-only log stream.
+
+Try `cargo run -p example-middleware-tour` from `examples/` to see live events.
+
 **Observability** — every request runs in a `tracing` span that carries
 `http.method`, `http.path`, `http.request_id`, and, on completion,
 `http.status` + `http.duration_ms` — so one span is the full request record

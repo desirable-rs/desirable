@@ -7,3 +7,4 @@ version = "0.1.0"
 desirable = { path = "../../", features = ["compression"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+tracing-subscriber = "0.3"

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.2.0] - 2026-12-20
+
+- Add `Logger::structured()` for INFO events on `desirable::access`. Each
+  registration records the selected route template, method, duration and
+  final response status. Cancelled requests have a distinct outcome and
+  omit status. Plain `Logger` retains its existing format.
+- Include validated trace IDs from an earlier `TraceContext`. Request IDs
+  require an earlier `RequestId` and explicit `with_request_id()`.
+- Sample the completion time once for access events and metrics, before
+  subscriber work. Demonstrate structured output in the middleware tour.
+
 ## [4.1.0] - 2026-12-20
 
 - Add opt-in `ConcurrencyLimit` middleware. It immediately returns 503 with
@@ -1433,6 +1444,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.2.0]: https://github.com/desirable-rs/desirable/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/desirable-rs/desirable/compare/v4.0.1...v4.1.0
 [4.0.1]: https://github.com/desirable-rs/desirable/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/desirable-rs/desirable/compare/v3.14.0...v4.0.0

@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 4.1.0.
+Last updated 2026-12-20, against 4.2.0.
 
 ## Next releases on 4.x
 
@@ -21,7 +21,7 @@ priority. API names are provisional until the milestone design is reviewed.
 | --- | --- | --- | --- |
 | 4.0.1 | P0 | Clients can refuse gzip or Brotli | Released |
 | 4.1.0 | P1 | Protect handlers from concurrent overload | Released |
-| 4.2.0 | P1 | Correlate access logs with final status and route metrics | Reuse the existing completion boundary |
+| 4.2.0 | P1 | Correlate access logs with final status and route metrics | Released |
 | 4.3.0 | P2 | Drain request-started tasks during shutdown | Require lifecycle tests before stabilizing the API |
 | 4.4.0 | Candidate | Select an acceptable representation consistently | Require two distinct application use cases |
 
@@ -50,20 +50,12 @@ and long-lived response bodies.
 
 ### 4.2.0 — Structured access logs
 
-[Logger](src/middleware/logger.rs) observes the handler result before outer
-error rendering. [Completion](src/middleware/completion.rs) already holds the
-selected template and final response status for metrics.
-
-- Preserve the existing Logger syntax. Add opt-in `Logger::structured()`
-  with method, normalized route, status, elapsed time, outcome and optional
-  correlation IDs. Keep raw paths, query values, headers and error text out
-  of default fields. Avoid collecting log data when disabled.
-- Register with the shared completion boundary. Emit once per registration
-  even when the request object outlives dispatch. Distinguish cancellation
-  from a rendered 500. Measure response handoff separately from body delivery.
-- Capture events in tests and compare against client status and metrics for
-  nested routes, custom error renderers, 404/405, panic, timeout, overload and
-  upgrades. Include a privacy regression with distinctive user input.
+[Design](docs/superpowers/specs/2026-12-20-desirable-v4.2-design.md).
+`Logger::structured()` shares the completion boundary with metrics. Access
+events use route templates and the final response code, with a separate
+cancellation outcome. Request ID logging requires explicit opt-in.
+[Socket tests](tests/structured_logs.rs) cover rendered errors, privacy,
+timeouts, overload, retained requests, HTTP/2 resets and WebSocket upgrades.
 
 ### 4.3.0 — Track background work through shutdown
 
@@ -153,6 +145,7 @@ If a recipe suffices, publish the recipe and leave this version unassigned.
 | 4.0.0 | API cleanup and dependency migrations | Private router and response storage, route introspection, extensible enums, explicit HTTP errors, shared static options, time sessions and rustls PEM loading |
 | 4.0.1 | Content coding negotiation | Shared Accept-Encoding parser, explicit refusals, weighted selection and Vary on eligible identity responses |
 | 4.1.0 | Overload protection | ConcurrencyLimit with shared capacity, immediate 503 responses and configurable Retry-After |
+| 4.2.0 | Structured access logs | Route templates, final response status, cancellation events, optional correlation IDs and shared completion timing with metrics |
 
 ## Historical baseline at 3.11
 

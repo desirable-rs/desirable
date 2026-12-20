@@ -9,6 +9,11 @@
 //! curl -i -X POST --data-binary @bigfile http://127.0.0.1:3000/upload   # → 413
 //! ```
 //!
+//! Check the access event for a route template and a trace ID.
+//! ```sh
+//! curl -i -H 'traceparent: 00-0123456789abcdef0123456789abcdef-0123456789abcdef-01' 'http://127.0.0.1:3000/items/42?debug=yes'
+//! ```
+//!
 //! Try two overlapping requests on a fresh server. One gets a 503 immediately.
 //! ```sh
 //! curl -i http://127.0.0.1:3000/slow &
@@ -22,15 +27,17 @@ use std::time::Duration;
 
 use desirable::{
   BodyLimit, ConcurrencyLimit, Cors, Logger, RateLimit, Request, RequestId, Response, Router,
-  Timeout,
+  Timeout, TraceContext,
 };
 
 #[tokio::main]
 async fn main() -> desirable::Result<()> {
+  tracing_subscriber::fmt().compact().init();
   let mut app = Router::new().with_state(std::collections::HashMap::<String, String>::new());
 
-  app.with(Logger); // access log: "GET / -> 200 1ms"
   app.with(RequestId); // echoes X-Request-Id on every response
+  app.with(TraceContext);
+  app.with(Logger::structured()); // Include rejections, omit raw paths and request IDs.
   app.with(Cors::new().allow_origin("http://localhost:5173"));
   app.with(Timeout::new(Duration::from_secs(30))); // slow handler → 408
   app.with(BodyLimit::new(1024 * 1024)); // >1 MiB body → 413
@@ -38,6 +45,8 @@ async fn main() -> desirable::Result<()> {
   app.with(desirable::Compression::new()); // gzip eligible responses (feature)
 
   app.get("/", |_| async { "middleware tour" });
+
+  app.get("/items/:id", |_| async { "item" });
 
   app.post("/upload", |mut req: Request| async move {
     let _bytes = req.body::<serde_json::Value>().await?;
