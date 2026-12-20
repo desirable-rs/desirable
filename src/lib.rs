@@ -41,6 +41,7 @@ pub mod kernel;
 pub mod middleware;
 #[cfg(feature = "multipart")]
 pub mod multipart;
+pub mod params;
 pub mod request;
 pub mod response;
 pub mod router;
@@ -74,6 +75,7 @@ pub use middleware::{
 };
 #[cfg(feature = "compression")]
 pub use middleware::{Compression, CompressionBuilder, ConfiguredCompression};
+pub use params::Params;
 pub use request::{Request, RequestBodyStream};
 pub use response::Response;
 pub use router::Router;
@@ -123,3 +125,7 @@ pub use hyper::http;
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../docs/migration-5.md")]
+mod migration_5 {}

@@ -6,8 +6,7 @@
 //! Request creation (which has hyper body type constraints).
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use desirable::{Response, Router};
-use route_recognizer::{Params, Router as RouteRecognizer};
+use desirable::{Params, Response, Router};
 use std::collections::HashMap;
 
 // ===== Router Creation Benchmarks =====
@@ -141,66 +140,14 @@ fn into_response_benchmark(c: &mut Criterion) {
   });
 }
 
-// ===== Route Recognition Benchmarks =====
-
-fn route_recognition_benchmark(c: &mut Criterion) {
-  c.bench_function("route_recognizer_new", |b| {
-    b.iter(RouteRecognizer::<()>::new)
-  });
-
-  c.bench_function("route_recognizer_add_single", |b| {
-    b.iter(|| {
-      let mut router = RouteRecognizer::<()>::new();
-      router.add("/", ());
-      router
-    })
-  });
-
-  c.bench_function("route_recognizer_add_ten", |b| {
-    b.iter(|| {
-      let mut router = RouteRecognizer::<()>::new();
-      for i in 0..10 {
-        router.add(&format!("/{}", i), ());
-      }
-      router
-    })
-  });
-
-  c.bench_function("route_recognizer_recognize_exact", |b| {
-    let mut router = RouteRecognizer::<()>::new();
-    for i in 0..100 {
-      router.add(&format!("/user/{}", i), ());
-    }
-    b.iter(|| {
-      let _match = router.recognize("/user/42");
-    })
-  });
-
-  c.bench_function("route_recognizer_recognize_param", |b| {
-    let mut router = RouteRecognizer::<()>::new();
-    router.add("/users/:id", ());
-    router.add("/posts/:id/comments/:comment_id", ());
-    b.iter(|| {
-      let _match1 = router.recognize("/users/123");
-      let _match2 = router.recognize("/posts/456/comments/789");
-    })
-  });
-
-  c.bench_function("route_recognizer_recognize_not_found", |b| {
-    let mut router = RouteRecognizer::<()>::new();
-    router.add("/", ());
-    router.add("/users/:id", ());
-    b.iter(|| {
-      let _result = router.recognize("/not-found");
-    })
-  });
-}
-
 // ===== Params Access Benchmarks =====
 
 fn params_access_benchmark(c: &mut Criterion) {
   c.bench_function("params_new", |b| b.iter(Params::new));
 
+  let mut params = Params::new();
+  params.insert("id".into(), "42".into());
+  c.bench_function("params_find_hit", |b| b.iter(|| params.find("id")));
   c.bench_function("params_find_empty", |b| {
     let params = Params::new();
     b.iter(|| params.find("id"))
@@ -263,13 +210,20 @@ criterion_group!(
   router_creation_benchmark,
   response_creation_benchmark,
   into_response_benchmark,
-  route_recognition_benchmark,
   params_access_benchmark,
   header_value_benchmark
 );
 criterion_main!(benches);
 fn service_metrics(c: &mut Criterion) {
   let rt = tokio::runtime::Runtime::new().unwrap();
+  let mut app = Router::new();
+  app.get("/items/:id", |_| async { "item" });
+  let client = desirable::test::TestClient::new(app);
+  for (name, path) in [("parameter", "/items/42"), ("miss", "/missing")] {
+    c.bench_function(&format!("service/{name}"), |b| {
+      b.to_async(&rt).iter(|| client.get(path))
+    });
+  }
   for (name, metrics) in [
     ("plain", None),
     ("aggregate", Some(desirable::Metrics::new())),

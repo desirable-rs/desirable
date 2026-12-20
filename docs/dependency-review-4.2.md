@@ -167,3 +167,14 @@ preserves the branch ordering missed by the original prototype. Production
 uses route-recognizer only for the public Params type. Its Router is confined
 to differential tests and an isolated benchmark. A major release can remove
 the dependency once downstream parameter migration has been tested.
+
+## 5.0 follow-up
+
+The [parameter migration](migration-5.md) removes route-recognizer from
+desirable's dependency graph, including development targets. The isolated
+reference tests now run with
+`cargo test --manifest-path tests/route_oracle/Cargo.toml --target-dir target/route-oracle`.
+Use `DESIRABLE_ROUTE_LAST_SEED=4095` for the extended comparison, or
+`DESIRABLE_ROUTE_SEED=42` to replay one seed. The historical HTTP benchmark
+adapter copies 0.3.1 captures into the new Params type. Use the original
+release tags to reproduce the 4.x timings without that conversion.

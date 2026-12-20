@@ -10,13 +10,14 @@
 
 Built on [hyper](https://github.com/hyperium/hyper) and [tokio](https://github.com/tokio-rs/tokio), desirable keeps the concepts you already know — plain functions as handlers, one-line middleware, typed state — and skips the rest. No macros, no extractor generics, no tower ecosystem required.
 
-Upgrading from 3.x? Read the [4.0 migration guide](docs/migration-4.md).
+Upgrading from 4.x? Read the [5.0 migration guide](docs/migration-5.md).
+For 3.x projects, start with the [4.0 migration guide](docs/migration-4.md).
 
 ## Quick start
 
 ```toml
 [dependencies]
-desirable = "4"
+desirable = "5"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -979,7 +980,7 @@ throughout).
 
 ```toml
 [dependencies]
-desirable = "4"
+desirable = "5"
 ```
 
 ## Documentation
@@ -992,11 +993,12 @@ desirable = "4"
 ## Performance
 
 The release profile ships with LTO, `opt-level = "z"`, and stripped binaries.
-The default build has 24 direct runtime dependencies. Six more are optional.
+The default build has 23 direct runtime dependencies. Six more are optional.
 Static paths use an exact-match map. Desirable compiles dynamic paths into
 a per-method segment trie. It tracks competing matches iteratively and only
 copies parameters for the winner. Method probes skip capture collection.
-The 4.x API still exposes `route_recognizer::Params` through `Request::params()`.
+`Request::params()` borrows `desirable::Params`. Nested routes move captured
+strings into the request, with inner values taking precedence.
 Nested routers inspect candidate prefixes without collecting segments and
 materialize captures only for the winning mount.
 

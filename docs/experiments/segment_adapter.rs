@@ -1,6 +1,6 @@
 //! Benchmark-only adapter. Use the same public Params type as production.
 use super::Registered;
-use route_recognizer::Params;
+use crate::Params;
 
 #[path = "segment_index.rs"]
 mod segment_index;

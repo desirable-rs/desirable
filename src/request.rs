@@ -1,17 +1,16 @@
-use crate::HyperRequest;
-use crate::Result;
-use crate::error::{invalid_param, missing_param};
-use bytes::Buf;
-use bytes::Bytes;
-use http_body::Body as _;
-use hyper::http::Extensions;
-use route_recognizer::Params;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+
+use bytes::{Buf, Bytes};
+use http_body::Body as _;
+use hyper::http::Extensions;
 use tracing::debug;
+
+use crate::error::{invalid_param, missing_param};
+use crate::{HyperRequest, Params, Result};
 
 /// Extension carrying the resolved client IP (see
 /// [`Request::client_ip`](Request::client_ip)).
@@ -71,7 +70,7 @@ pub(crate) struct TrustedPeer(pub(crate) bool);
 pub struct Request {
   /// The underlying hyper request
   pub inner: HyperRequest,
-  /// Route parameters extracted from the URL path
+  /// Named path captures. See [`Self::params`] for nesting and shadowing.
   pub params: Params,
   /// The remote socket address of the client
   pub remote_addr: Option<Arc<SocketAddr>>,

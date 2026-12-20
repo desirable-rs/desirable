@@ -15,6 +15,7 @@ Cargo.lock
 /target
 /Cargo.lock
 /examples/target
+/tests/route_oracle/target
 /examples/*/target
 .cargo-ok
 .DS_Store

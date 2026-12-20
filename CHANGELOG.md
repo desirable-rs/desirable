@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.0.0] - 2026-12-20
+
+### Breaking change
+
+- `Request::params` and `Request::params()` now use `desirable::Params`.
+  Replace explicit references to the old parameter and iterator types.
+  See the [5.0 migration guide](docs/migration-5.md).
+
+### Routing
+
+- Remove route-recognizer from the package and benchmark dependencies.
+  Preserve typed accessors, raw values, ordered iteration and shadowing.
+- Move captured strings when combining nested routes. Add `Params::len`
+  and `Params::is_empty`.
+- Run legacy differential tests in an isolated test crate in CI.
+
 ## [4.7.0] - 2026-12-20
 
 - Avoid a temporary hash set for small groups of competing route matches.
@@ -1488,6 +1504,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[5.0.0]: https://github.com/desirable-rs/desirable/compare/v4.7.0...v5.0.0
 [4.7.0]: https://github.com/desirable-rs/desirable/compare/v4.6.0...v4.7.0
 [4.6.0]: https://github.com/desirable-rs/desirable/compare/v4.5.0...v4.6.0
 [4.5.0]: https://github.com/desirable-rs/desirable/compare/v4.4.0...v4.5.0

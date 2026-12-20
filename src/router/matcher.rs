@@ -1,6 +1,6 @@
 //! Adapter for the per-method recognition table. Dispatch policy stays in Router.
 use super::Registered;
-use route_recognizer::Params;
+use crate::Params;
 
 mod index;
 

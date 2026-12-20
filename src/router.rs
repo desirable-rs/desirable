@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use route_recognizer::Params;
-
 use self::matcher::Matcher;
 use crate::middleware::completion::{Boundary, Completion};
-use crate::{DynEndpoint, Endpoint, IntoResponse, Middleware, Next, Request, Response, Result};
+use crate::{
+  DynEndpoint, Endpoint, IntoResponse, Middleware, Next, Params, Request, Response, Result,
+};
 
 /// The HTTP request router.
 ///
@@ -105,17 +105,6 @@ pub struct Router {
   /// Optional router-local error renderer. Overrides the process-wide
   /// [`set_error_handler`](crate::set_error_handler) for this router.
   error_handler: Option<Arc<dyn Fn(crate::Error) -> Response + Send + Sync>>,
-}
-
-// Only nested dispatch with pre-existing captures needs to copy strings.
-fn merge_params(outer: &mut Params, inner: Params) {
-  if outer.iter().next().is_none() {
-    *outer = inner;
-  } else {
-    for (name, value) in inner.iter() {
-      outer.insert(name.to_owned(), value.to_owned());
-    }
-  }
 }
 
 /// One registered route, kept so a router's middleware scope survives merge.
@@ -1240,7 +1229,7 @@ impl Router {
     let mut template = None;
     let mut fallback_label = None;
     let endpoint: &DynEndpoint = if let Some((handler, matched_params)) = matched {
-      merge_params(&mut params, matched_params);
+      params.merge(matched_params);
       template = Some(&handler.template);
       &*handler.endpoint
     } else if let Some((nested, mount_params)) = self.lookup_mount(req.uri().path()) {
@@ -1248,7 +1237,7 @@ impl Router {
       // prefix belongs to the nested application. Mount `:param` captures
       // join the request's params; a child route param of the same name
       // overrides them later.
-      merge_params(&mut params, mount_params);
+      params.merge(mount_params);
       template = Some(&nested.template);
       &*nested.endpoint
     } else {

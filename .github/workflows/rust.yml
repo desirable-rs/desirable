@@ -20,6 +20,8 @@ jobs:
       run: cargo build --verbose
     - name: Run tests
       run: cargo test --verbose
+    - name: Compare routing with the isolated 4.x reference
+      run: cargo test --manifest-path tests/route_oracle/Cargo.toml --target-dir target/route-oracle
     - name: Build (all features)
       run: cargo build --all-features --verbose
     - name: Run tests (all features)

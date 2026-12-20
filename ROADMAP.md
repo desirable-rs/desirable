@@ -6,14 +6,14 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 4.7.0.
+Last updated 2026-12-20, against 5.0.0.
 
-## Next releases on 4.x
+## Release plan
 
-[4.6.0](https://github.com/desirable-rs/desirable/releases/tag/v4.6.0)
-passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50633478279).
-Version 4.7.0 reduces allocation for overlapping routes. Keep the public
-parameter type stable through 4.x.
+[4.7.0](https://github.com/desirable-rs/desirable/releases/tag/v4.7.0)
+passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50634288330).
+Version 5.0 completes the routing migration with a framework-owned
+parameter type. Applications naming the old type need new imports.
 
 | Target | Priority | User outcome | Release decision |
 | --- | --- | --- | --- |
@@ -25,7 +25,7 @@ parameter type stable through 4.x.
 | 4.5.0 | P1 | Evaluate a maintainable dynamic matcher | Released with route-recognizer |
 | 4.6.0 | P1 | Own dynamic route matching | Released |
 | 4.7.0 | P1 | Reduce matcher overhead | Released |
-| 5.0.0 | Conditional | Own public path parameters | Remove route-recognizer after downstream tests and a migration guide |
+| 5.0.0 | P1 | Own public path parameters | Released |
 
 ### 4.0.1 — Respect refused encodings
 
@@ -95,6 +95,13 @@ connections and reduced allocation for overlapping routes. Registration and
 the public parameter type remain unchanged. The synthetic workload still
 needs validation against application traffic.
 
+### 5.0.0 — Own path parameters
+
+The [design](docs/superpowers/specs/2026-12-20-desirable-v5.0-design.md)
+and [migration guide](docs/migration-5.md) cover the public type change.
+Keep the old matcher isolated in a standalone test crate. Existing routes,
+typed parameter access and middleware dispatch keep their behavior.
+
 ### Unassigned candidate — Media type negotiation
 
 Validate JSON/HTML and JSON/plain-text handlers before committing a new API.
@@ -108,9 +115,9 @@ If a recipe suffices, publish the recipe and leave this version unassigned.
 
 ### Release gates and scope
 
-- Keep Rust 1.88, edition 2024 and additive 4.x APIs. No new default dependency
-  is planned. Compare against the previous released tag. Record breaking
-  proposals separately until a migration benefit justifies 5.0.
+- Keep Rust 1.88 and edition 2024. Compare against the previous released tag.
+  Limit 5.0 breaking changes to the documented parameter migration. Require
+  additive APIs in subsequent 5.x releases.
 - Before implementation, write a milestone design in `docs/superpowers/specs/`
   covering public behavior, failure modes, compatibility and test cases.
   Add real-socket regressions and usage examples with each feature.
@@ -174,6 +181,7 @@ If a recipe suffices, publish the recipe and leave this version unassigned.
 | 4.5.0 | Dynamic matcher decision | Ordered pattern comparisons, overlap regressions and registration memory measurements |
 | 4.6.0 | Framework-owned routing | Ordered segment trie, inline capture storage and differential tests against the previous engine |
 | 4.7.0 | Matcher hardening | Reduced allocation on competing matches, seeded comparisons and concurrent HTTP load tests |
+| 5.0.0 | Framework-owned parameters | Public Params and Iter, owned nested captures and removal of route-recognizer from the package |
 
 ## Historical baseline at 3.11
 

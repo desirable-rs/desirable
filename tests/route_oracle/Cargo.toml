@@ -1,0 +1,14 @@
+[package]
+name = "desirable-route-oracle"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[[test]]
+name = "differential"
+path = "differential.rs"
+
+[dev-dependencies]
+rand = "0.10.2"
+route-recognizer = "=0.3.1"

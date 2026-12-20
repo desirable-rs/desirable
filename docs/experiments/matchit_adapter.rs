@@ -1,6 +1,6 @@
 //! Benchmark-only adapter for the common grammar in benches/routing.rs.
 use super::Registered;
-use route_recognizer::Params;
+use crate::Params;
 
 #[derive(Default)]
 pub(super) struct Matcher(matchit::Router<Registered>);

@@ -25,6 +25,9 @@ def compare(work):
             copy2(HERE / f"{engine}_adapter.rs", adapter)
             # A fresh timestamp also invalidates Cargo's cached target.
             adapter.touch()
+        if engine == "legacy":
+            with (work / "Cargo.toml").open("a") as manifest:
+                manifest.write('\n[dependencies.route-recognizer]\nversion = "=0.3.1"\n')
         if engine == "matchit":
             with (work / "Cargo.toml").open("a") as manifest:
                 manifest.write('\n[dependencies.matchit]\nversion = "=0.9.2"\n')
