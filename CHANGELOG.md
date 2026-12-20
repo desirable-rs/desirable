@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.6.0] - 2026-12-20
+
+- Compile dynamic routes into a framework-owned segment trie. Keep static
+  lookup, 4.x route syntax and the public `route_recognizer::Params` type.
+- Track ambiguous splits iteratively, discard duplicate states and skip
+  capture collection during method probes. Store the first active state
+  and capture range inline to avoid temporary allocations on simple routes.
+- Add ordered pair and triple comparisons against the previous engine plus
+  socket tests for shared prefixes, greedy captures, HEAD and Allow.
+
 ## [4.5.0] - 2026-12-20
 
 - Document how overlapping dynamic routes select a handler and capture values.
@@ -1470,6 +1480,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.6.0]: https://github.com/desirable-rs/desirable/compare/v4.5.0...v4.6.0
 [4.5.0]: https://github.com/desirable-rs/desirable/compare/v4.4.0...v4.5.0
 [4.4.0]: https://github.com/desirable-rs/desirable/compare/v4.3.0...v4.4.0
 [4.3.0]: https://github.com/desirable-rs/desirable/compare/v4.2.0...v4.3.0

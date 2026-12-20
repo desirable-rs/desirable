@@ -83,7 +83,7 @@ pub struct Router {
   /// Merged entries are replayed into one table per method.
   routes: HashMap<hyper::Method, Matcher>,
   /// Exact-match fast path for routes without `:param`/`*wildcard`
-  /// segments, consulted before the linear pattern tables. Routes are
+  /// segments, consulted before the compiled pattern tables. Routes are
   /// registered here *and* in `routes`; the fast map only answers first.
   static_routes: HashMap<hyper::Method, HashMap<String, Registered>>,
   /// Canonical route registry used by [`Router::merge`] to re-register a

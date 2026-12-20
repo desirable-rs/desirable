@@ -159,3 +159,11 @@ for measurements and the limits of the candidate adapters.
 Keep the existing matcher. The [ordered-pair probe and three-round HTTP comparison](superpowers/specs/2026-12-20-desirable-v4.5-design.md)
 found different handler selections in both alternatives. The 448 cases above
 use a single registration order and do not establish equivalence.
+
+## Follow-up during 4.6 development
+
+The [framework-owned matcher](superpowers/specs/2026-12-20-desirable-v4.6-design.md)
+preserves the branch ordering missed by the original prototype. Production
+uses route-recognizer only for the public Params type. Its Router is confined
+to differential tests and an isolated benchmark. A major release can remove
+the dependency once downstream parameter migration has been tested.

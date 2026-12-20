@@ -111,7 +111,8 @@ app.head("/health", handler);          // explicit HEAD; HEAD /users → GET's h
 
 For `GET /a/x/end` both example patterns match. The first wins in this
 tie and captures `id=x`. Reversing them changes the capture to `id=end`.
-Identical dynamic shapes behave differently. Registering `/u/:id` and then
+When other routes share a prefix, the order in which branches were created
+can also affect a tie. Identical dynamic shapes behave differently. Registering `/u/:id` and then
 `/u/:key` selects the second handler. Prefer distinct path shapes or add an
 exact route for the intersection when both handlers have different semantics.
 
@@ -992,7 +993,10 @@ desirable = "4"
 
 The release profile ships with LTO, `opt-level = "z"`, and stripped binaries.
 The default build has 24 direct runtime dependencies. Six more are optional.
-Static paths use an exact-match map. Dynamic paths still use `route-recognizer`.
+Static paths use an exact-match map. Desirable compiles dynamic paths into
+a per-method segment trie. It tracks competing matches iteratively and only
+copies parameters for the winner. Method probes skip capture collection.
+The 4.x API still exposes `route_recognizer::Params` through `Request::params()`.
 Nested routers inspect candidate prefixes without collecting segments and
 materialize captures only for the winning mount.
 

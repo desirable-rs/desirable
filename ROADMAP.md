@@ -6,15 +6,14 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 4.5.0.
+Last updated 2026-12-20, against 4.6.0.
 
 ## Next releases on 4.x
 
-[4.4.0](https://github.com/desirable-rs/desirable/releases/tag/v4.4.0)
-passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50606952329).
-Version 4.5.0 retains the current matcher after comparing ambiguous routes. Routing
-experiments stay separate from shipped code until the compatibility and
-performance gates are met. Revisit priorities after each release.
+[4.5.0](https://github.com/desirable-rs/desirable/releases/tag/v4.5.0)
+passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50631008149).
+Version 4.6.0 brings dynamic matching into the framework. Keep the public
+parameter type stable through 4.x.
 
 | Target | Priority | User outcome | Release decision |
 | --- | --- | --- | --- |
@@ -23,8 +22,10 @@ performance gates are met. Revisit priorities after each release.
 | 4.2.0 | P1 | Correlate access logs with final status and route metrics | Released |
 | 4.3.0 | P2 | Drain request-started tasks during shutdown | Released |
 | 4.4.0 | P1 | Freeze routing behavior and benchmark dispatch | Released |
-| 4.5.0 | P1 | Evaluate a maintainable dynamic matcher | Released with the current matcher |
-| 5.0.0 | Conditional | Own public path parameters | Require an approved backend and a migration guide |
+| 4.5.0 | P1 | Evaluate a maintainable dynamic matcher | Released with route-recognizer |
+| 4.6.0 | P1 | Own dynamic route matching | Released |
+| 4.7.0 | P1 | Reduce matcher overhead | Profile registration, fuzz route combinations and stress shared prefixes |
+| 5.0.0 | Conditional | Own public path parameters | Remove route-recognizer after downstream tests and a migration guide |
 
 ### 4.0.1 — Respect refused encodings
 
@@ -77,9 +78,20 @@ showed a consistent latency advantage in the initial run.
 ### 4.5.0 — Backend decision
 
 The [ordered-pair comparison](docs/superpowers/specs/2026-12-20-desirable-v4.5-design.md)
-found different winning handlers in both alternatives. Keep route-recognizer
-and the existing Params type. Reopen this decision when a candidate preserves
-ambiguous dispatch and demonstrates a repeatable benefit on application workloads.
+found different winning handlers in both alternatives. Version 4.5 kept
+route-recognizer and added regression tests for ambiguous dispatch.
+
+### 4.6.0 — Framework-owned matching
+
+The [ordered segment trie](docs/superpowers/specs/2026-12-20-desirable-v4.6-design.md)
+preserves branch ordering and greedy capture splits. The old engine remains
+a test reference. Production uses only its public Params type.
+
+### 4.7.0 — Matcher hardening
+
+Measure sustained load, allocations and registration cost across real route
+sets. Expand differential fuzzing and stress long paths with ambiguous suffixes.
+Keep the static map and avoid a second production backend.
 
 ### Unassigned candidate — Media type negotiation
 
@@ -158,6 +170,7 @@ If a recipe suffices, publish the recipe and leave this version unassigned.
 | 4.3.0 | Tracked background tasks | Listener-scoped jobs, shared drain deadline, private matcher adapter and reduced parameter copying |
 | 4.4.0 | Routing contracts and measurement | Deferred mount captures, fewer method probes and loopback dispatch benchmarks |
 | 4.5.0 | Dynamic matcher decision | Ordered pattern comparisons, overlap regressions and registration memory measurements |
+| 4.6.0 | Framework-owned routing | Ordered segment trie, inline capture storage and differential tests against the previous engine |
 
 ## Historical baseline at 3.11
 

@@ -19,13 +19,11 @@ def compare(work):
     adapter = work / "src/router/matcher.rs"
     print("round,engine,routes,case,allocations,requested_bytes,p50_ns,p99_ns,requests_per_second,build_ns,retained_bytes")
     binaries = []
-    for engine in ("current", "segment", "matchit"):
+    for engine in ("current", "legacy", "matchit"):
         if engine != "current":
             copy2(HERE / f"{engine}_adapter.rs", adapter)
             # A fresh timestamp also invalidates Cargo's cached target.
             adapter.touch()
-        if engine == "segment":
-            copy2(HERE / "segment_index.rs", adapter.with_name("segment_index.rs"))
         if engine == "matchit":
             with (work / "Cargo.toml").open("a") as manifest:
                 manifest.write('\n[dependencies.matchit]\nversion = "=0.9.2"\n')

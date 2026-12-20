@@ -206,3 +206,35 @@ async fn overlapping_dynamic_routes_keep_winner_captures_and_metric_label() {
     assert_eq!(rows[0].route, winner);
   }
 }
+
+#[tokio::test]
+async fn shared_prefix_order_and_greedy_captures_survive_dispatch() {
+  let mut app = Router::new();
+  // The first route establishes the literal branch without matching /a/x/end.
+  app.get("/a/x/other", |_| async { "other" });
+  app.get("/a/:id/end", |_| async { "wrong branch" });
+  app.get(
+    "/a/x/:id",
+    |req: Request| async move { req.param_str("id") },
+  );
+  app.get("/assets/*dirs/:stem.:ext", |req: Request| async move {
+    format!(
+      "{}|{}|{}",
+      req.param_str("dirs").unwrap(),
+      req.param_str("stem").unwrap(),
+      req.param_str("ext").unwrap()
+    )
+  });
+  let server = TestServer::spawn(app).await;
+  assert_eq!(server.get("/a/x/end").await.text(), "end");
+  let path = "/assets/a%2Fb/c/archive.tar.gz";
+  assert_eq!(server.get(path).await.text(), "a%2Fb/c|archive.tar|gz");
+  let head = server.request("HEAD", path, None).await;
+  assert_eq!(head.status(), 200);
+  assert!(head.bytes().is_empty());
+  let post = server.post(path, "").await;
+  assert_eq!(post.status(), 405);
+  assert_eq!(post.header_str("allow"), Some("GET"));
+  assert_eq!(server.get("/assets/no-extension").await.status(), 404);
+  server.shutdown().await.unwrap();
+}

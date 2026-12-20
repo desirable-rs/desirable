@@ -1,9 +1,11 @@
 //! Adapter for the per-method recognition table. Dispatch policy stays in Router.
 use super::Registered;
-use route_recognizer::{Params, Router as Table};
+use route_recognizer::Params;
+
+mod index;
 
 #[derive(Default)]
-pub(super) struct Matcher(Table<Registered>);
+pub(super) struct Matcher(index::Index<Registered>);
 
 impl Matcher {
   pub(super) fn add(&mut self, path: &str, endpoint: Registered) {
@@ -11,12 +13,11 @@ impl Matcher {
   }
 
   pub(super) fn recognize(&self, path: &str) -> Option<(&Registered, Params)> {
-    let mut m = self.0.recognize(path).ok()?;
-    Some((*m.handler(), std::mem::take(m.params_mut())))
+    self.0.recognize(path)
   }
 
   pub(super) fn contains(&self, path: &str) -> bool {
-    self.0.recognize(path).is_ok()
+    self.0.contains(path)
   }
 }
 
