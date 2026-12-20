@@ -594,7 +594,28 @@ they fall back to the absolute-form URI scheme / the `Host` header / the URI
 authority. `req.bearer_token()` and `req.basic_auth()` parse the
 `Authorization` header (parsing only — policy stays in your middleware).
 
-**Sensible errors** — client mistakes map to `400`, oversized bodies to `413`; `5xx` bodies never leak internals (they're logged instead). Render errors your way globally with `set_error_handler(|err| ...)`, or per router with `Router::new().error_handler(|err| ...)` (isolated across routers and tests). A panicking handler or middleware is caught at the service boundary: it logs one structured `error!` event, renders through the same error handler (as `Error::Message` with a `panic: ...` prefix), and the keep-alive connection stays usable for the next request. Handlers may also return `anyhow::Result` directly — the error takes the same pipeline and its text never reaches the client. Raise a domain error with the status it deserves through `?` with `Error::with_status` (no new error type):
+**Error responses** — the default renderer keeps client error messages
+and hides 5xx details. Oversized bodies return 413. The server catches handler
+and middleware panics, logs the panic and keeps the connection usable.
+Handlers can also return `anyhow::Result` directly. Both `set_error_handler` and `Router::error_handler`
+receive the original error, including diagnostics from `anyhow` and caught
+panics. Use `public_message()` to build a custom response. It preserves
+explicit 4xx messages verbatim, so only put client-facing text in them.
+Framework parsing errors get short descriptions and all 5xx messages become
+`internal server error`. The application chooses the response format.
+
+```rust
+use desirable::{Response, Router};
+
+let api = Router::new().error_handler(|err| {
+    Response::builder()
+        .status(err.status())
+        .json(serde_json::json!({ "error": err.public_message() }))
+});
+```
+
+Raise a domain error with `Error::with_status`. The default renderer and the
+custom JSON example above both preserve the conflict message.
 
 ```rust
 # use desirable::http::StatusCode;
@@ -605,8 +626,7 @@ let mut app = Router::new();
 app.post("/users", |_| async {
     Err::<&'static str, Error>(Error::with_status(StatusCode::CONFLICT, "email taken"))
 });
-// 409, body "email taken" under the default renderer; a custom error_handler
-// reads err.status() and err.to_string(). 5xx statuses keep the generic body.
+// The default renderer returns 409 with the text "email taken".
 # let server = TestServer::spawn(app).await;
 # let res = server.post("/users", "{}").await;
 # assert_eq!(res.status(), StatusCode::CONFLICT);

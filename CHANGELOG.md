@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.1.0] - 2026-12-20
+
+- Add `Error::public_message()` for custom response renderers. Explicit
+  4xx messages pass through verbatim. Framework parse errors receive short
+  descriptions and 5xx responses receive a generic message.
+- Update the JSON renderer examples. Existing custom renderers must opt in
+  to this policy. The default renderer and diagnostic Display are unchanged.
+
 ## [5.0.0] - 2026-12-20
 
 ### Breaking change
@@ -1504,6 +1512,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[5.1.0]: https://github.com/desirable-rs/desirable/compare/v5.0.0...v5.1.0
 [5.0.0]: https://github.com/desirable-rs/desirable/compare/v4.7.0...v5.0.0
 [4.7.0]: https://github.com/desirable-rs/desirable/compare/v4.6.0...v4.7.0
 [4.6.0]: https://github.com/desirable-rs/desirable/compare/v4.5.0...v4.6.0

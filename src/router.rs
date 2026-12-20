@@ -473,7 +473,7 @@ impl Router {
   /// let app = Router::new().error_handler(|err| {
   ///   Response::builder()
   ///     .status(err.status())
-  ///     .json(serde_json::json!({ "error": err.to_string() }))
+  ///     .json(serde_json::json!({ "error": err.public_message() }))
   /// });
   /// # let mut app = app;
   /// # app.get("/boom", |_req: desirable::Request| async {
@@ -484,7 +484,7 @@ impl Router {
   /// # assert_eq!(res.status(), 500u16);
   /// # assert_eq!(
   /// #   res.json::<serde_json::Value>(),
-  /// #   serde_json::json!({ "error": "error msg \"boom\"" })
+  /// #   serde_json::json!({ "error": "internal server error" })
   /// # );
   /// # server.shutdown().await.unwrap();
   /// # }

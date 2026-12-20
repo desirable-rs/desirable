@@ -109,3 +109,44 @@ fn explicit_status_and_response_round_trip() {
     StatusCode::CREATED
   );
 }
+
+#[tokio::test]
+async fn nested_public_json_messages_preserve_status_and_hide_diagnostics() {
+  use desirable::test::TestServer;
+
+  let mut child = Router::new().error_handler(|err| {
+    Response::builder()
+      .status(err.status())
+      .json(serde_json::json!({"error": err.public_message()}))
+  });
+  child.get("/items/:id", |req: Request| async move {
+    let id = req.param::<u32>("id")?;
+    match id {
+      1 => Err(Error::with_status(StatusCode::CONFLICT, "already reserved")),
+      2 => Err(Error::with_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "private host",
+      )),
+      3 => panic!("private panic"),
+      _ => Ok::<_, Error>("ok"),
+    }
+  });
+  let mut app = Router::new();
+  app.nest("/api", child);
+  let server = TestServer::spawn(app).await;
+  for (id, status, message) in [
+    ("1", 409, "already reserved"),
+    ("bad", 400, "bad request"),
+    ("2", 503, "internal server error"),
+    ("3", 500, "internal server error"),
+  ] {
+    let res = server.get(&format!("/api/items/{id}")).await;
+    assert_eq!(res.status(), status);
+    assert_eq!(
+      res.json::<serde_json::Value>(),
+      serde_json::json!({"error":message})
+    );
+  }
+  assert_eq!(server.get("/api/items/4").await.text(), "ok");
+  server.shutdown().await.unwrap();
+}

@@ -6,26 +6,92 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 5.0.0.
+Last updated 2026-12-20, against 5.1.0.
 
 ## Release plan
 
-[4.7.0](https://github.com/desirable-rs/desirable/releases/tag/v4.7.0)
-passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50634288330).
-Version 5.0 completes the routing migration with a framework-owned
-parameter type. Applications naming the old type need new imports.
+[5.0.0](https://github.com/desirable-rs/desirable/releases/tag/v5.0.0)
+passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50635220567).
+See the [parameter migration guide](docs/migration-5.md) for 4.x applications.
 
-| Target | Priority | User outcome | Release decision |
+The next releases focus on mistakes that are easy to miss in ordinary
+handlers. Keep the plain function API, the current matcher and the existing
+dependency budget. Each proposal must work in a real example before its
+public API is finalized.
+
+| Target | Priority | User outcome | Decision |
 | --- | --- | --- | --- |
-| 4.0.1 | P0 | Clients can refuse gzip or Brotli | Released |
-| 4.1.0 | P1 | Protect handlers from concurrent overload | Released |
-| 4.2.0 | P1 | Correlate access logs with final status and route metrics | Released |
-| 4.3.0 | P2 | Drain request-started tasks during shutdown | Released |
-| 4.4.0 | P1 | Freeze routing behavior and benchmark dispatch | Released |
-| 4.5.0 | P1 | Evaluate a maintainable dynamic matcher | Released with route-recognizer |
-| 4.6.0 | P1 | Own dynamic route matching | Released |
-| 4.7.0 | P1 | Reduce matcher overhead | Released |
-| 5.0.0 | P1 | Own public path parameters | Released |
+| 5.1.0 | P0 | Choose client-facing text in custom error responses | Released |
+| 5.2.0 | P1 | Catch registrations hidden by another handler | Design ready for prototyping |
+| 5.3.0 | P1 | Preserve cache variation across middleware | Validate shared behavior first |
+| 5.4.0 | Conditional | Serve multiple representations of one resource | Prototype two handlers before committing an API |
+
+### 5.1.0 — Client-facing errors
+
+The [original composition example](https://github.com/desirable-rs/desirable/blob/v5.0.0/examples/composition/src/main.rs)
+serialized the full diagnostic text in a custom JSON renderer. The default
+renderer already masks 5xx errors. [The design](docs/superpowers/specs/2026-12-20-desirable-v5.1-design.md)
+adds a borrowed `Error::public_message()` for opt-in custom responses.
+Explicit 4xx messages are application-controlled. A real-socket test covers
+a nested API returning a conflict, a parse failure, an upstream failure,
+a panic and a successful follow-up.
+
+### 5.2.0 — Explain overwritten handlers
+
+[Design and test matrix](docs/superpowers/specs/2026-12-20-desirable-v5.2-design.md).
+Prototype `Router::route_conflicts()` for tests and startup checks. Explain
+the winning and shadowed registrations using the real matcher grammar.
+Keep the existing behavior and report only proven duplicates within one
+routing scope. This gives application authors an actionable check without
+adding a mandatory validation step.
+
+### 5.3.0 — Preserve Vary across layers
+
+[CORS](src/cors.rs) and [compression](src/middleware/compression.rs) both
+inspect repeated Vary fields and comma-separated tokens, then write them
+differently. Before adding another consumer, extract one private membership
+check. Preserve the wire format of existing middleware and every unrelated
+field value. Preserve `Vary: *` and compare field names case-insensitively.
+Do not drop opaque existing values when another field is added.
+
+Exercise both middleware orders with Origin, Accept-Encoding and an
+application-provided Accept. Include duplicate tokens, repeated fields,
+HEAD, 304 and both compression feature configurations. Test the observable
+response through a socket. Prototype `Response::vary(HeaderName)` only if
+the application example needs the same operation. If the result stays
+internal with no user-facing addition, ship the fix as a patch.
+See [RFC 9110 §12.5.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5).
+
+### 5.4.0 candidate — Choose a representation
+
+Prototype JSON/HTML for a resource and JSON/plain text for a diagnostic
+endpoint. Compare a documented recipe with a borrowed selection helper
+such as `Request::preferred_media_type<'a>(&self, offers: &[&'a str]) -> Option<&'a str>`.
+The caller renders only the selected variant and decides whether no match
+becomes a 406. Both successful and refusal responses must account for
+`Vary: Accept` when selection depends on that header.
+
+Follow [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+For each offer determine the most specific matching range before comparing
+weights across offers. A specific refusal must beat a wildcard. Reuse the
+integer quality parser where compatible. Do not split quoted parameter
+values at embedded commas. Proposed application tie-break is offer order.
+
+| Accept with JSON offered before HTML | Expected choice |
+| --- | --- |
+| Absent | JSON |
+| `application/json;q=0, */*;q=1` | HTML |
+| `text/*;q=0.8, application/json;q=0.4` | HTML |
+| `text/html, application/json` | JSON by server tie-break |
+| `image/png` or `*/*;q=0` | No match |
+
+Specify malformed input, present-but-empty fields, repeated ranges and
+parameter matching before stabilizing the helper. Require tests for actual
+Content-Type values emitted by Response, repeated Accept fields, HEAD and
+cache variation with compression and CORS. If the recipe remains clearer,
+publish it and leave the release number open.
+
+## Previous design decisions
 
 ### 4.0.1 — Respect refused encodings
 
@@ -102,18 +168,7 @@ and [migration guide](docs/migration-5.md) cover the public type change.
 Keep the old matcher isolated in a standalone test crate. Existing routes,
 typed parameter access and middleware dispatch keep their behavior.
 
-### Unassigned candidate — Media type negotiation
-
-Validate JSON/HTML and JSON/plain-text handlers before committing a new API.
-Prototype a helper that selects a caller-supplied representation or reports
-no match. Keep 406 rendering under application control. Reuse weight parsing
-where compatible, with separate media-range and content-coding rules.
-
-Test exact and wildcard ranges, specificity, exclusions, repeated fields,
-quoted parameters, missing headers, stable server-order ties and Vary merging.
-If a recipe suffices, publish the recipe and leave this version unassigned.
-
-### Release gates and scope
+## Release gates and scope
 
 - Keep Rust 1.88 and edition 2024. Compare against the previous released tag.
   Limit 5.0 breaking changes to the documented parameter migration. Require
@@ -182,6 +237,7 @@ If a recipe suffices, publish the recipe and leave this version unassigned.
 | 4.6.0 | Framework-owned routing | Ordered segment trie, inline capture storage and differential tests against the previous engine |
 | 4.7.0 | Matcher hardening | Reduced allocation on competing matches, seeded comparisons and concurrent HTTP load tests |
 | 5.0.0 | Framework-owned parameters | Public Params and Iter, owned nested captures and removal of route-recognizer from the package |
+| 5.1.0 | Client-facing errors | Opt-in public messages for custom renderers and updated JSON examples |
 
 ## Historical baseline at 3.11
 

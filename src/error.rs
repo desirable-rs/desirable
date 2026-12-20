@@ -18,14 +18,14 @@ static ERROR_RENDERER: OnceLock<ErrorRenderer> = OnceLock::new();
 ///
 /// # Example
 ///
-/// ```rust,no_run
+/// ```rust
 /// use desirable::{set_error_handler, Response};
 ///
 /// set_error_handler(|err| {
 ///   Response::builder()
 ///     .status(err.status())
 ///     .json(serde_json::json!({
-///       "error": err.to_string(),
+///       "error": err.public_message(),
 ///       "status": err.status().as_u16(),
 ///     }))
 /// });
@@ -199,7 +199,7 @@ impl Error {
   /// error, so `message` never reaches the client. A custom renderer
   /// ([`set_error_handler`] or
   /// [`Router::error_handler`](crate::Router::error_handler)) receives the
-  /// error like any other and reads [`Error::status`] and its `Display`.
+  /// original error. Use [`Error::public_message`] for client-facing text.
   pub fn with_status(status: hyper::StatusCode, message: impl Into<String>) -> Self {
     Self::Status {
       status,
@@ -226,6 +226,36 @@ impl Error {
       Error::Multipart(_) => StatusCode::BAD_REQUEST,
       Self::Status { status, .. } => *status,
       _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+  }
+
+  /// Returns a borrowed message for a custom error response.
+  ///
+  /// Explicit 4xx messages from [`Self::with_status`] are returned verbatim.
+  /// Only put client-appropriate text in those messages. Framework-generated
+  /// client errors use short descriptions without parser details. Every 5xx
+  /// returns `internal server error`. Other statuses return `request failed`.
+  ///
+  /// This opt-in policy leaves the default renderer and `Display` unchanged.
+  ///
+  /// ```
+  /// use desirable::{Error, http::StatusCode};
+  ///
+  /// let err = Error::with_status(StatusCode::BAD_GATEWAY, "private upstream");
+  /// assert_eq!(err.public_message(), "internal server error");
+  /// assert_eq!(err.to_string(), "private upstream");
+  /// ```
+  #[must_use]
+  pub fn public_message(&self) -> &str {
+    match self {
+      Self::Status { status, message } if status.is_client_error() => message,
+      Self::BodyTooLarge => "request body too large",
+      Self::UnsupportedMediaType => "unsupported media type",
+      _ => match self.status().as_u16() {
+        400..=499 => "bad request",
+        500..=599 => "internal server error",
+        _ => "request failed",
+      },
     }
   }
 
@@ -327,6 +357,38 @@ impl From<Error> for Response {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn public_messages_only_forward_explicit_client_errors() {
+    use hyper::StatusCode;
+
+    for code in [400, 409, 413, 499] {
+      let err = Error::with_status(StatusCode::from_u16(code).unwrap(), "domain message");
+      assert_eq!(err.public_message(), "domain message");
+    }
+    for code in [500, 503, 599] {
+      let err = Error::with_status(StatusCode::from_u16(code).unwrap(), "private");
+      assert_eq!(err.public_message(), "internal server error");
+      assert_eq!(err.to_string(), "private");
+    }
+    assert_eq!(
+      Error::with_status(StatusCode::FOUND, "private").public_message(),
+      "request failed"
+    );
+    assert_eq!(
+      Error::BodyTooLarge.public_message(),
+      "request body too large"
+    );
+    assert_eq!(
+      Error::UnsupportedMediaType.public_message(),
+      "unsupported media type"
+    );
+    assert_eq!(missing_param("private").public_message(), "bad request");
+    assert_eq!(
+      Error::Any(anyhow::anyhow!("private")).public_message(),
+      "internal server error"
+    );
+  }
 
   #[test]
   fn test_missing_param() {

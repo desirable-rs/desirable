@@ -27,7 +27,7 @@
 //! - `Router::merge` flattens a plain sub-router into the app (its routes
 //!   live at the root: `/ping`), carrying its `MergedState` type.
 //! - `Error::with_status` raises domain errors with the status they deserve
-//!   through `?`; `error_handler` reads `err.status()` and `err.to_string()`.
+//!   through `?`; `error_handler` reads `err.status()` and `err.public_message()`.
 
 use desirable::http::StatusCode;
 use desirable::{Error, Request, Response, Router, ServeDir, error_msg};
@@ -85,7 +85,7 @@ fn build_app(root: &Path, pings: u32) -> Router {
     .error_handler(|err| {
       Response::builder()
         .status(err.status())
-        .json(serde_json::json!({ "error": err.to_string() }))
+        .json(serde_json::json!({ "error": err.public_message() }))
     });
   api.get("/items/:id", |req: Request| async move {
     let state = req
@@ -186,6 +186,12 @@ mod tests {
     let res = client.get("/api/items/1").await;
     assert_eq!(res.status(), 200u16);
     assert_eq!(res.json::<serde_json::Value>()["name"], "beta");
+    let res = client.get("/api/items/not-a-number").await;
+    assert_eq!(res.status(), 400u16);
+    assert_eq!(
+      res.json::<serde_json::Value>(),
+      serde_json::json!({"error":"bad request"})
+    );
     let res = client.get("/api/items/99").await;
     assert_eq!(res.status(), 404u16);
     assert_eq!(
