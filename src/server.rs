@@ -1150,6 +1150,8 @@ async fn accept_loop<L: Listener>(
       {
         let h2 = &mut builder.http2();
         h2.timer(TokioTimer::new());
+        #[cfg(feature = "websocket")]
+        h2.enable_connect_protocol();
         if let Some((interval, timeout)) = http2_keep_alive {
           h2.keep_alive_interval(Some(interval));
           h2.keep_alive_timeout(timeout);

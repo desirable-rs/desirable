@@ -41,9 +41,17 @@
 //! [`Sse::new`], the same methods also return `false` once the server's
 //! shutdown token fires, so draining does not wait for long-lived streams.
 
-use crate::{Body, BodySender, Request, Response};
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
 use bytes::Bytes;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+
+use crate::{Body, BodySender, Request, Response};
 
 /// Server-sent events endpoint helper.
 ///
@@ -55,6 +63,31 @@ pub struct Sse {
 }
 
 impl Sse {
+  /// Create a shared topic retaining the last `capacity` frames. Keep one
+  /// topic per audience outside the handler. Panics if capacity is zero.
+  #[must_use]
+  pub fn with_replay(capacity: usize) -> SseReplay {
+    let (live, _) = broadcast::channel(capacity);
+    SseReplay {
+      topic: Arc::new(Mutex::new(Topic {
+        live,
+        history: VecDeque::new(),
+        capacity,
+        last: 0,
+      })),
+      heartbeat: None,
+    }
+  }
+
+  /// Send an event with an application-assigned ID. Removes CR, LF and NUL
+  /// from the ID. An empty ID resets the browser's resume cursor.
+  pub async fn send_event_with_id(&self, id: &str, event: &str, data: impl AsRef<str>) -> bool {
+    let id = id.replace(['\r', '\n', '\0'], "");
+    self
+      .enqueue(format!("id: {id}\n{}", format_event(event, data.as_ref())).into())
+      .await
+  }
+
   /// Creates an SSE response and its sender.
   ///
   /// Sets `Content-Type: text/event-stream`, `Cache-Control: no-cache`, and
@@ -68,6 +101,33 @@ impl Sse {
         shutdown: req.shutdown(),
       },
       Response::event_stream(body),
+    )
+  }
+
+  /// Create a stream with automatic idle comments. Heartbeats are polled
+  /// by the response body and never occupy producer queue slots. Panics
+  /// outside Tokio or when capacity or interval is zero.
+  pub fn new_with_heartbeat(
+    req: &Request,
+    capacity: usize,
+    interval: Duration,
+  ) -> (Self, Response) {
+    assert!(!interval.is_zero(), "heartbeat interval must be positive");
+    let (sender, body) = Body::channel(capacity);
+    let shutdown = req.shutdown();
+    let stream = Heartbeat {
+      body,
+      interval,
+      timer: Box::pin(tokio::time::sleep(interval)),
+      shutdown: shutdown
+        .clone()
+        .map(|token| Box::pin(token.cancelled_owned())),
+    };
+    (
+      Self { sender, shutdown },
+      Response::event_stream(Body::Streaming(http_body_util::combinators::BoxBody::new(
+        stream,
+      ))),
     )
   }
 
@@ -110,16 +170,9 @@ impl Sse {
   ///
   /// Returns `false` when the client disconnected or shutdown has started.
   pub async fn send_event(&self, event: &str, data: impl AsRef<str>) -> bool {
-    let mut frame = String::new();
-    if !event.is_empty() {
-      frame.push_str("event: ");
-      for line in event.split(['\r', '\n']) {
-        frame.push_str(line);
-      }
-      frame.push('\n');
-    }
-    frame.push_str(&format_data(data.as_ref()));
-    self.enqueue(frame.into()).await
+    self
+      .enqueue(format_event(event, data.as_ref()).into())
+      .await
   }
 
   /// Sends a comment-only heartbeat frame (`: keep-alive`), keeping proxies
@@ -144,12 +197,158 @@ impl Sse {
   }
 }
 
-/// Frames `data` as SSE `data:` lines; each line of the payload gets its own
-/// `data:` prefix and the frame ends with a blank line.
+struct Heartbeat {
+  body: Body,
+  interval: Duration,
+  timer: Pin<Box<tokio::time::Sleep>>,
+  shutdown: Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+}
+
+impl http_body::Body for Heartbeat {
+  type Data = Bytes;
+  type Error = crate::body::BoxError;
+
+  fn poll_frame(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+  ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+    let this = self.get_mut();
+    if this
+      .shutdown
+      .as_mut()
+      .is_some_and(|token| token.as_mut().poll(cx).is_ready())
+    {
+      return Poll::Ready(None);
+    }
+    let result = match Pin::new(&mut this.body).poll_frame(cx) {
+      Poll::Pending if this.timer.as_mut().poll(cx).is_ready() => Poll::Ready(Some(Ok(
+        http_body::Frame::data(Bytes::from_static(b": keep-alive\n\n")),
+      ))),
+      Poll::Pending => return Poll::Pending,
+      frame => frame,
+    };
+    this
+      .timer
+      .as_mut()
+      .reset(tokio::time::Instant::now() + this.interval);
+    result
+  }
+}
+
+struct Topic {
+  live: broadcast::Sender<Bytes>,
+  history: VecDeque<(u64, Bytes)>,
+  capacity: usize,
+  last: u64,
+}
+
+/// Cloneable in-process SSE publisher. IDs start at one per topic. Each
+/// subscriber receives only the frames retained for this topic.
+#[derive(Clone)]
+pub struct SseReplay {
+  topic: Arc<Mutex<Topic>>,
+  heartbeat: Option<Duration>,
+}
+
+impl SseReplay {
+  /// Send a comment when no event arrives for this long. Panics on zero.
+  #[must_use]
+  pub fn heartbeat_interval(mut self, interval: Duration) -> Self {
+    assert!(!interval.is_zero(), "heartbeat interval must be positive");
+    self.heartbeat = Some(interval);
+    self
+  }
+
+  /// Publish an unnamed event and return its assigned ID.
+  pub fn publish(&self, data: impl AsRef<str>) -> u64 {
+    self.publish_event("", data)
+  }
+
+  /// Publish a named event, including when no clients are connected.
+  pub fn publish_event(&self, event: &str, data: impl AsRef<str>) -> u64 {
+    let payload = format_event(event, data.as_ref());
+    let mut topic = self.topic.lock().unwrap();
+    topic.last += 1;
+    let id = topic.last;
+    let frame = Bytes::from(format!("id: {id}\n{payload}"));
+    if topic.history.len() == topic.capacity {
+      topic.history.pop_front();
+    }
+    topic.history.push_back((id, frame.clone()));
+    let _ = topic.live.send(frame);
+    id
+  }
+
+  /// Subscribe from Last-Event-ID. Missing or malformed cursors start live.
+  /// Old cursors receive the retained suffix. A lagging live client is
+  /// disconnected so it can reconnect. Requires a Tokio runtime.
+  pub fn subscribe(&self, req: &Request) -> Response {
+    let mut ids = req.inner.headers().get_all("last-event-id").iter();
+    let cursor = ids
+      .next()
+      .filter(|_| ids.next().is_none())
+      .and_then(|v| v.to_str().ok())
+      .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+      .and_then(|s| s.parse::<u64>().ok());
+    // Registration and cursor snapshot must be indivisible with publish.
+    let (mut live, backlog) = {
+      let topic = self.topic.lock().unwrap();
+      let frames = topic
+        .history
+        .iter()
+        .filter(|(id, _)| cursor.is_some_and(|last| *id > last))
+        .map(|(_, frame)| frame.clone())
+        .collect::<Vec<_>>();
+      (topic.live.subscribe(), frames)
+    };
+    let (sse, response) = match self.heartbeat {
+      Some(interval) => Sse::new_with_heartbeat(req, 1, interval),
+      None => Sse::new(req, 1),
+    };
+    tokio::spawn(async move {
+      for frame in backlog {
+        if !sse.send_raw(frame).await {
+          return;
+        }
+      }
+      loop {
+        let next = tokio::select! {
+          _ = sse.cancelled() => break,
+          _ = sse.sender.closed() => break,
+          frame = live.recv() => frame,
+        };
+        let Ok(bytes) = next else { break };
+        if !sse.send_raw(bytes).await {
+          break;
+        }
+      }
+    });
+    response
+  }
+}
+
+fn format_event(event: &str, data: &str) -> String {
+  let mut frame = String::new();
+  if !event.is_empty() {
+    frame.push_str("event: ");
+    frame.extend(event.chars().filter(|c| !matches!(c, '\r' | '\n')));
+    frame.push('\n');
+  }
+  frame.push_str(&format_data(data));
+  frame
+}
+
 fn format_data(data: &str) -> String {
   let mut frame = String::with_capacity(data.len() + 16);
+  // SSE recognizes lone CR as well as CRLF and LF as field boundaries.
+  let normalized;
+  let data = if data.contains('\r') {
+    normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+    &normalized
+  } else {
+    data
+  };
   for line in data.split('\n') {
-    let line = line.strip_suffix('\r').unwrap_or(line);
     frame.push_str("data: ");
     frame.push_str(line);
     frame.push('\n');

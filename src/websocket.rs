@@ -19,16 +19,20 @@
 //! });
 //! ```
 
-use crate::body::Body;
-use crate::{Request, Response, Result};
+use std::sync::Arc;
+
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
 use hyper_util::rt::TokioIo;
-use std::sync::Arc;
+use tokio::sync::Mutex;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_util::task::TaskTracker;
+
+use crate::body::Body;
+use crate::{Request, Response, Result};
 
 /// A WebSocket message (re-exported from `tungstenite`).
 pub use tokio_tungstenite::tungstenite::Message;
@@ -121,18 +125,85 @@ impl WebSocketLimits {
   }
 }
 
+type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+
+fn too_large() -> Message {
+  Message::Close(Some(CloseFrame {
+    code: CloseCode::Size,
+    reason: "message too big".into(),
+  }))
+}
+
+/// Sending half of a split WebSocket. Only control-frame replies from
+/// the receiver share the writer. Waiting for data never locks it.
+pub struct WebSocketSender {
+  sink: Arc<Mutex<SplitSink<Socket, Message>>>,
+}
+
+impl WebSocketSender {
+  /// Send and flush a frame, returning any transport or protocol error.
+  pub async fn send(&mut self, message: Message) -> std::result::Result<(), WsError> {
+    self.sink.lock().await.send(message).await
+  }
+
+  /// Send a UTF-8 text frame.
+  pub async fn send_text(&mut self, text: impl Into<String>) -> std::result::Result<(), WsError> {
+    self.send(Message::from(text.into())).await
+  }
+
+  /// Initiate a close handshake.
+  pub async fn close(&mut self) -> std::result::Result<(), WsError> {
+    self.sink.lock().await.close().await
+  }
+}
+
+/// Receiving half of a split WebSocket.
+pub struct WebSocketReceiver {
+  stream: SplitStream<Socket>,
+  sink: Arc<Mutex<SplitSink<Socket, Message>>>,
+}
+
+impl WebSocketReceiver {
+  /// Receive a frame or transport error. On overflow, send close code 1009.
+  pub async fn recv(&mut self) -> Option<std::result::Result<Message, WsError>> {
+    let next = self.stream.next().await;
+    match &next {
+      Some(Err(WsError::Capacity(_))) => {
+        let _ = self.sink.lock().await.send(too_large()).await;
+      }
+      Some(Ok(Message::Ping(_) | Message::Close(_))) => {
+        let _ = self.sink.lock().await.flush().await;
+      }
+      _ => {}
+    }
+    next
+  }
+}
+
 /// An established WebSocket connection.
 ///
 /// Returned to the handler registered via [`Router::websocket`](crate::Router::websocket)
 /// or [`Router::websocket_with`](crate::Router::websocket_with).
 /// Dropping the connection closes the underlying stream.
 pub struct WebSocketConn {
-  inner: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+  inner: Socket,
 }
 
 impl WebSocketConn {
   fn new(inner: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) -> Self {
     Self { inner }
+  }
+
+  /// Split the connection for concurrent use in separate tasks. Drop
+  /// both halves to release the underlying transport.
+  #[must_use]
+  pub fn split(self) -> (WebSocketSender, WebSocketReceiver) {
+    let (sink, stream) = self.inner.split();
+    let sink = Arc::new(Mutex::new(sink));
+    (
+      WebSocketSender { sink: sink.clone() },
+      WebSocketReceiver { stream, sink },
+    )
   }
 
   /// Receives the next message, or `None` when the peer closed the
@@ -146,12 +217,7 @@ impl WebSocketConn {
     let next = self.inner.next().await;
     if let Some(Err(WsError::Capacity(_))) = &next {
       // tungstenite only reports the overflow; the close frame is up to us.
-      let close = Message::Close(Some(CloseFrame {
-        code: CloseCode::Size,
-        reason: "message too big".into(),
-      }));
-      let _ = self.inner.send(close).await;
-      let _ = self.inner.flush().await;
+      let _ = self.inner.send(too_large()).await;
     }
     next
   }
@@ -178,18 +244,18 @@ impl WebSocketConn {
 /// A validated WebSocket upgrade request.
 ///
 /// Produced by [`WebSocketUpgrade::from_request`]; consumed by
-/// [`WebSocketUpgrade::on_upgrade`], which replies `101 Switching Protocols`
+/// [`WebSocketUpgrade::on_upgrade`], which replies 101 on HTTP/1.1 or 200 on HTTP/2
 /// and hands the established connection to the callback.
 pub struct WebSocketUpgrade {
-  key: String,
+  key: Option<String>,
 }
 
 impl WebSocketUpgrade {
   /// Validates a request as a WebSocket handshake.
   ///
-  /// Returns a `400 Bad Request` response when the required headers
-  /// (`Upgrade: websocket`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version: 13`)
-  /// are missing or wrong.
+  /// Requires version 13 and either an HTTP/1.1 GET with Upgrade and
+  /// Sec-WebSocket-Key or an HTTP/2 CONNECT with protocol websocket.
+  /// Returns a 400 response for an invalid handshake.
   pub fn from_request(req: &Request) -> std::result::Result<Self, Box<Response>> {
     let bad_request = || {
       Box::new(Response::with_status_code(
@@ -205,6 +271,21 @@ impl WebSocketUpgrade {
       .header("sec-websocket-version")
       .and_then(|v| v.to_str().ok())
       .is_some_and(|v| v.trim() == "13");
+    if req.inner.version() == hyper::Version::HTTP_2 {
+      if req.method() == hyper::Method::CONNECT
+        && version_ok
+        && req
+          .extensions()
+          .get::<hyper::ext::Protocol>()
+          .is_some_and(|p| p.as_str() == "websocket")
+      {
+        return Ok(Self { key: None });
+      }
+      return Err(bad_request());
+    }
+    if req.method() != hyper::Method::GET || req.inner.version() != hyper::Version::HTTP_11 {
+      return Err(bad_request());
+    }
     let Some(key) = req
       .header("sec-websocket-key")
       .and_then(|v| v.to_str().ok())
@@ -217,11 +298,11 @@ impl WebSocketUpgrade {
       return Err(bad_request());
     }
     Ok(Self {
-      key: key.to_string(),
+      key: Some(key.to_string()),
     })
   }
 
-  /// Replies `101 Switching Protocols` and runs `callback` with the
+  /// Replies with 101 (HTTP/1.1) or 200 (extended CONNECT) and runs `callback` with the
   /// established connection once the HTTP upgrade completes.
   ///
   /// The connection uses the default [`WebSocketLimits`]; see
@@ -249,7 +330,6 @@ impl WebSocketUpgrade {
     F: FnOnce(WebSocketConn) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
-    let accept = derive_accept_key(self.key.as_bytes());
     // Grab the connection task tracker (if the server provided one) before
     // moving the request into the session future.
     let tracker = req.extensions().get::<Arc<TaskTracker>>().cloned();
@@ -277,13 +357,16 @@ impl WebSocketUpgrade {
       tokio::spawn(ws_fut);
     }
 
-    let response: hyper::Response<Body> = hyper::Response::builder()
-      .status(hyper::StatusCode::SWITCHING_PROTOCOLS)
-      .header(hyper::header::CONNECTION, "upgrade")
-      .header(hyper::header::UPGRADE, "websocket")
-      .header("Sec-WebSocket-Accept", accept)
-      .body(Body::empty())
-      .expect("static 101 response cannot fail to build");
+    let builder = hyper::Response::builder();
+    let builder = match self.key {
+      Some(key) => builder
+        .status(hyper::StatusCode::SWITCHING_PROTOCOLS)
+        .header(hyper::header::CONNECTION, "upgrade")
+        .header(hyper::header::UPGRADE, "websocket")
+        .header("Sec-WebSocket-Accept", derive_accept_key(key.as_bytes())),
+      None => builder.status(hyper::StatusCode::OK),
+    };
+    let response: hyper::Response<Body> = builder.body(Body::empty())?;
     Ok(response.into())
   }
 }

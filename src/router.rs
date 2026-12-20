@@ -859,7 +859,7 @@ impl Router {
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
     let callback = std::sync::Arc::new(callback);
-    self.get(route, move |req: crate::Request| {
+    let handler = move |req: crate::Request| {
       let callback = std::sync::Arc::clone(&callback);
       let limits = limits.clone();
       async move {
@@ -868,7 +868,8 @@ impl Router {
           Err(response) => Ok(*response),
         }
       }
-    });
+    };
+    self.get(route, handler.clone()).connect(route, handler);
     self
   }
 

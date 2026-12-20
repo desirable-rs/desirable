@@ -16,7 +16,7 @@ name = "desirable"
 publish = true # no accidents while in dev
 readme = "README.md"
 repository = "https://github.com/desirable-rs/desirable"
-version = "3.13.0"
+version = "3.14.0"
 
 include = [
   "Cargo.toml",
@@ -48,6 +48,7 @@ hyper-util = { version = "^0.1.19", features = ["full"] }
 httpdate = "^1.0.3"
 # multipart/form-data upload parsing (feature `multipart`)
 multer = { version = "^3", optional = true }
+mime_guess = { version = "2", optional = true }
 rand = "^0.10.2"
 route-recognizer = "^0.3.1"
 serde = { version = "^1.0.228", features = ["derive"] }
@@ -74,6 +75,7 @@ harness = false
 [features]
 # Nothing by default
 default = []
+mime-guess = ["dep:mime_guess"]
 # gzip response compression (Compression middleware)
 compression = ["dep:async-compression"]
 # WebSocket upgrade (tokio-tungstenite, no TLS - terminate WSS at a proxy)

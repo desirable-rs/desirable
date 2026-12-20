@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.14.0] - 2026-12-20
+
+> **Upgrade note** — Static endpoints now enforce If-Match and
+> If-Unmodified-Since before ranges. Explicit If-Match tags require strong
+> validators. Dates compare at HTTP second precision. Precompressed files
+> use their own metadata and strong tag cache entries. Ranges stop at the
+> declared byte count. WebSocket helpers also register CONNECT, which can
+> change Allow and interact with existing CONNECT routes. HTTP/1.1 upgrades
+> require GET. SSE text treats a lone carriage return as a line boundary.
+
+- Added Body::from_reader, Response::from_reader and UTF-8 attachment names
+  through Response::download.
+- ServeDir::index_file selects a directory index. Static responses advertise
+  byte ranges. Optional mime-guess extends the default extension table.
+- Sse::with_replay creates a bounded in-process topic with numeric IDs,
+  Last-Event-ID catch-up and live fan-out. Added explicit IDs and automatic
+  idle heartbeats for individual connections.
+- WebSocketConn::split supports concurrent IO with limit enforcement.
+  The websocket feature supports HTTP/2 extended CONNECT alongside HTTP/1.1.
+
+---
+
 ## [3.13.0] - 2026-12-20
 
 > **Upgrade note** — Invalid `__Host-` and `__Secure-` session settings now
@@ -1377,6 +1399,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[3.14.0]: https://github.com/desirable-rs/desirable/compare/v3.13.0...v3.14.0
 [3.13.0]: https://github.com/desirable-rs/desirable/compare/v3.12.0...v3.13.0
 [3.12.0]: https://github.com/desirable-rs/desirable/compare/v3.11.0...v3.12.0
 [3.11.0]: https://github.com/desirable-rs/desirable/compare/v3.10.0...v3.11.0

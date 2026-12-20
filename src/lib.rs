@@ -79,11 +79,13 @@ pub use server::Server;
 pub use session::{
   MemorySessionStore, Session, SessionConfig, SessionError, SessionManager, SessionStore,
 };
-pub use sse::Sse;
+pub use sse::{Sse, SseReplay};
 #[cfg(feature = "tls")]
 pub use tls::server_config_from_pem;
 #[cfg(feature = "websocket")]
-pub use websocket::{WebSocketConn, WebSocketLimits, WebSocketUpgrade};
+pub use websocket::{
+  WebSocketConn, WebSocketLimits, WebSocketReceiver, WebSocketSender, WebSocketUpgrade,
+};
 
 pub use types::{AnyResult, HyperRequest, HyperResponse, Result};
 

@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 3.13.0.
+Last updated 2026-12-20, against 3.14.0.
 
 ## Released
 
@@ -51,6 +51,7 @@ Last updated 2026-12-20, against 3.13.0.
 | 3.11.0 | App composition & error ergonomics | `Router::nest(prefix, router)` mounts sub-apps whole (routes, middleware, 404/405, error renderer, state; mount-relative paths, query preserved, `:param` mount captures, longest/most-specific prefix wins); chainable `Router::merge` carrying target state and nested mounts; `Router::any` across the nine standard methods; per-type state (`with_state` × N coexisting, `state::<T>()` by type, inner-wins layers); `Error::with_status(status, msg)` through `?` inside `Error::Any` (+ `Error::Any` shows the inner message, `is_server_error()` covers all 5xx); `Request::scheme()`/`host()` trust-gated on trusted proxies, `bearer_token()`/`basic_auth()`; `TestClient` in-memory over a duplex pipe with loopback peer + `body_limit`/`no_body_limit`/`trusted_proxies`, opt-in cookie jar on both test clients (`Max-Age`/`Expires`), `request_stream` chunked uploads; `examples/composition`; all 62 remaining `src/` doc blocks converted (ignored-doc budget 0) |
 | 3.12.0 | Observability and shared quotas | Final response accounting, bounded route metrics and Prometheus histograms, TraceContext, custom rate limit keys and shared RateLimitStore |
 | 3.13.0 | Session lifetime and browser policies | Sliding renewal, idle expiry, store TTL and cleanup, cookie prefix validation, origin-aware CSRF, dynamic CORS, isolation headers and pre-bound TestServer listeners |
+| 3.14.0 | Static hosting and real-time streams | Reader bodies, UTF-8 downloads, static preconditions and indexes, optional MIME detection, SSE replay and heartbeats, split WebSocket IO and HTTP/2 extended CONNECT |
 
 ## Where 3.11 leaves us
 
@@ -93,10 +94,8 @@ How to read it:
 - **Robustness before features.** The order follows what fails or hurts in
   production: a dropped connection or a leaked error body costs more than any
   missing convenience.
-- **Near-term is scoped, far-term is themed.** 3.12 shipped with the scope
-  and acceptance tests defined below. 3.13 shipped on 2026-12-20. The 3.14 candidates get
-  re-prioritized after each downstream integration report (3.8 through 3.11
-  came out of one).
+- **Near-term is scoped, far-term is themed.** 3.14 shipped on 2026-12-20.
+  Later candidates are re-prioritized after downstream integration reports.
 - **Evidence before implementation.** Each milestone is finalized in a design
   doc under `docs/superpowers/specs/` before coding starts. API names below
   are working names.
@@ -201,23 +200,23 @@ See the [Redis adapter guide](docs/redis-stores.md).
 
 ### v3.14 — Static hosting & real-time completion
 
+**Released 2026-12-20** [3.14.0 design and acceptance criteria](docs/superpowers/specs/2026-12-20-desirable-v3.14-design.md).
+
 - **Reader bodies and downloads.** `Body::from_reader` /
   `Response::from_reader` for any `AsyncRead`, and a download helper that
   sets `Content-Disposition` with RFC 5987 filename encoding.
 - **Static-file completeness.** `Accept-Ranges: bytes`,
   `If-Match` / `If-Unmodified-Since` → `412`, and `ServeDir::index_file(name)`
   to replace the hard-coded `index.html`.
-- **Optional `mime-guess` feature.** `mime_for_path` delegates to
-  `mime_guess` when enabled; the built-in table stays the dependency-free
+- **Optional `mime-guess` feature.** `mime_for_path` delegates unknown
+  extensions to `mime_guess` when enabled; the built-in table stays the dependency-free
   default.
 - **Resumable SSE.** `id:` assignment, a bounded replay buffer, and
   `Last-Event-ID` replay (`Sse::with_replay(n)`), plus an automatic
   heartbeat interval.
-- **WebSocket over HTTP/2 (investigation-gated).** RFC 8441 extended CONNECT
-  ships only if hyper's h2 upgrade path supports it with a stable API;
-  otherwise WebSocket stays HTTP/1.1-only (terminate WSS at a proxy, which
-  already negotiates h1). `WebSocketConn::split()` for concurrent send and
-  receive either way.
+- **WebSocket over HTTP/2.** Hyper supports RFC 8441 extended CONNECT.
+  Socket tests cover negotiation, bidirectional frames and close.
+  `WebSocketConn::split()` supports concurrent send and receive on both transports.
 
 ### Candidate pool (unassigned)
 
@@ -274,8 +273,8 @@ evidence.
   literal in mount prefixes. `merge` remains the flattening option and still
   discards the target's fallbacks.
 - **MSRV 1.88 / edition 2024**, floored by the let-chains used throughout.
-- **WebSocket upgrades are HTTP/1.1 only.** HTTP/2 needs the extended-CONNECT
-  flow (RFC 8441); revisited under v3.14.
+- **WebSocket transport** uses HTTP/1.1 Upgrade or HTTP/2 extended CONNECT
+  with the websocket feature in 3.14.
 
 ## Dependency policy (3.x and beyond)
 

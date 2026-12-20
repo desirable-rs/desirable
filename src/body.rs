@@ -106,6 +106,10 @@ pub struct BodySender {
 }
 
 impl BodySender {
+  pub(crate) async fn closed(&self) {
+    self.tx.closed().await
+  }
+
   /// Enqueues one chunk into the body.
   ///
   /// Awaits channel capacity when the buffer is full (backpressure) and is
@@ -140,6 +144,21 @@ impl std::fmt::Debug for Body {
 }
 
 impl Body {
+  /// Stream an owned Tokio reader with bounded buffering. The reader
+  /// is polled on demand and IO failures surface as body errors.
+  #[must_use]
+  pub fn from_reader(reader: impl tokio::io::AsyncRead + Send + 'static) -> Self {
+    // BoxBody requires Sync. Polling always has exclusive access, so even
+    // a Send-only reader can be adapted without locking on each poll.
+    let mut stream = std::sync::Mutex::new(Box::pin(tokio_util::io::ReaderStream::with_capacity(
+      reader,
+      64 * 1024,
+    )));
+    Self::stream(PollStream(move |cx: &mut Context<'_>| {
+      stream.get_mut().unwrap().as_mut().poll_next(cx)
+    }))
+  }
+
   /// Creates an empty body.
   #[must_use]
   pub fn empty() -> Self {

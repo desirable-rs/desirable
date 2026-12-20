@@ -352,3 +352,145 @@ async fn prefixed_router_fallback_resolves_paths_relative_to_prefix() {
 
   server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn custom_index_selects_cache_and_mime_and_rejects_unsafe_names() {
+  let f = Fixture::new("custom-index");
+  std::fs::write(f.dist.join("docs/home.json"), b"{}").unwrap();
+  std::fs::write(f.dist.join("holiday.ics"), b"calendar").unwrap();
+  for name in [
+    "",
+    "..",
+    ".",
+    "../private",
+    "/absolute",
+    "x/y",
+    "x\\y",
+    "C:x",
+    "a\0b",
+  ] {
+    assert!(std::panic::catch_unwind(|| ServeDir::new(f.dist.clone()).index_file(name)).is_err());
+  }
+  let mut app = Router::new();
+  app.fallback(
+    ServeDir::new(f.dist.clone())
+      .index_file("home.json")
+      .cache_control_for("docs/home.json", "no-store"),
+  );
+  let c = desirable::test::TestClient::new(app);
+  assert_eq!(c.get("/").await.status(), 404);
+  let r = c.get("/docs/").await;
+  assert_eq!(r.header_str("content-type"), Some("application/json"));
+  assert_eq!(r.header_str("cache-control"), Some("no-store"));
+  assert_eq!(r.text(), "{}");
+  let r = c.get("/holiday.ics").await;
+  let expected = if cfg!(feature = "mime-guess") {
+    "text/calendar"
+  } else {
+    "application/octet-stream"
+  };
+  assert_eq!(r.header_str("content-type"), Some(expected));
+}
+
+#[tokio::test]
+async fn preconditions_precede_range_and_compare_the_selected_representation() {
+  let f = Fixture::new("preconditions");
+  let path = f.dist.join("numbers.txt");
+  std::fs::write(&path, b"0123456789").unwrap();
+  std::fs::write(f.dist.join("numbers.txt.gz"), b"abcdefghij").unwrap();
+  let mut app = Router::new();
+  app.any(
+    "/strong",
+    desirable::ServeFile::new(path.clone())
+      .strong_etag(true)
+      .precompressed(true),
+  );
+  app.get("/weak", desirable::ServeFile::new(path));
+  let server = TestServer::spawn(app).await;
+  let initial = server.get("/strong").await;
+  let etag = initial.header_str("etag").unwrap();
+  let modified = initial.header_str("last-modified").unwrap();
+  let old = "Mon, 01 Jan 1990 00:00:00 GMT";
+  let weak = server.get("/weak").await;
+  let w = weak.header_str("etag").unwrap();
+  let list = format!("\"missing\", {etag}");
+  let weak_tag = format!("W/{etag}");
+  for (method, path, headers, expected) in [
+    ("GET", "/weak", vec![("if-match", w)], 412),
+    ("GET", "/weak", vec![("if-match", "*")], 200),
+    ("GET", "/strong", vec![("if-match", weak_tag.as_str())], 412),
+    (
+      "GET",
+      "/strong",
+      vec![("if-match", list.as_str()), ("if-unmodified-since", old)],
+      200,
+    ),
+    (
+      "GET",
+      "/strong",
+      vec![("if-match", "\"other\""), ("if-match", etag)],
+      200,
+    ),
+    ("HEAD", "/strong", vec![("if-unmodified-since", old)], 412),
+    ("POST", "/strong", vec![("if-unmodified-since", old)], 412),
+    (
+      "GET",
+      "/strong",
+      vec![("if-unmodified-since", modified)],
+      200,
+    ),
+    (
+      "GET",
+      "/strong",
+      vec![("if-unmodified-since", "invalid")],
+      200,
+    ),
+    ("GET", "/strong", vec![("if-modified-since", modified)], 304),
+    (
+      "POST",
+      "/strong",
+      vec![("if-modified-since", modified)],
+      200,
+    ),
+    (
+      "GET",
+      "/strong",
+      vec![("if-none-match", weak_tag.as_str())],
+      304,
+    ),
+    (
+      "GET",
+      "/strong",
+      vec![
+        ("if-match", "\"bad\""),
+        ("if-none-match", "*"),
+        ("range", "bytes=0-2"),
+      ],
+      412,
+    ),
+    ("GET", "/strong", vec![("range", "bytes=99-")], 416),
+    (
+      "GET",
+      "/strong",
+      vec![("if-match", etag), ("range", "bytes=2-4")],
+      206,
+    ),
+    (
+      "GET",
+      "/strong",
+      vec![("if-match", etag), ("accept-encoding", "gzip")],
+      412,
+    ),
+  ] {
+    let r = server.request_with(method, path, &headers, None).await;
+    assert_eq!(r.status(), expected, "{method} {headers:?}");
+    assert_eq!(r.header_str("accept-ranges"), Some("bytes"));
+    if expected == 206 {
+      assert_eq!(r.header_str("content-range"), Some("bytes 2-4/10"));
+      assert_eq!(r.text(), "234");
+    } else if expected != 200 {
+      assert!(r.bytes().is_empty());
+    }
+  }
+  server.shutdown().await.unwrap();
+}

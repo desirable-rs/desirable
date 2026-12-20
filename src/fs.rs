@@ -58,6 +58,11 @@ fn mime_for_path(path: &Path) -> &'static str {
     "wav" => "audio/wav",
     "zip" => "application/zip",
     "gz" => "application/gzip",
+    #[cfg(feature = "mime-guess")]
+    _ => mime_guess::from_path(path)
+      .first_raw()
+      .unwrap_or("application/octet-stream"),
+    #[cfg(not(feature = "mime-guess"))]
     _ => "application/octet-stream",
   }
 }
@@ -304,6 +309,7 @@ impl Endpoint for ServeFile {
 /// request path never validates or re-parses configuration values.
 #[derive(Clone, Debug, Default)]
 struct ServeOptions {
+  index_file: Option<String>,
   /// Emits `Cache-Control` on 200/304 when set.
   cache_control: Option<header::HeaderValue>,
   /// Serves `.br`/`.gz` siblings with `Content-Encoding` when the client
@@ -419,6 +425,7 @@ fn common_headers(
   encoding: Option<&'static str>,
 ) -> hyper::http::response::Builder {
   builder = builder
+    .header(header::ACCEPT_RANGES, "bytes")
     .header(header::ETAG, etag)
     .header(header::LAST_MODIFIED, last_modified);
   if let Some(cache_control) = cache_control {
@@ -447,20 +454,16 @@ async fn strong_etag_for(
   use std::collections::HashMap;
   use std::sync::{Mutex, OnceLock};
 
-  type EtagCache = Mutex<HashMap<PathBuf, (u64, u64, String)>>;
+  type EtagCache = Mutex<HashMap<PathBuf, (SystemTime, u64, String)>>;
 
   static CACHE: OnceLock<EtagCache> = OnceLock::new();
   let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
-  let mtime_secs = meta
-    .modified()?
-    .duration_since(UNIX_EPOCH)
-    .map(|d| d.as_secs())
-    .unwrap_or(0);
+  let mtime = meta.modified()?;
   let size = meta.len();
 
   if let Some((m, l, tag)) = cache.lock().unwrap().get(path)
-    && *m == mtime_secs
+    && *m == mtime
     && *l == size
   {
     return Ok(tag.clone());
@@ -491,7 +494,7 @@ async fn strong_etag_for(
     if map.len() >= 1024 {
       map.clear();
     }
-    map.insert(path.to_path_buf(), (mtime_secs, size, tag.clone()));
+    map.insert(path.to_path_buf(), (mtime, size, tag.clone()));
   }
   Ok(tag)
 }
@@ -516,37 +519,33 @@ async fn try_serve_file_with_cache(
   cache_source: CacheSource<'_>,
 ) -> Result<Option<Response>> {
   // A missing file is a client-visible 404, not a server error.
-  let (mut file, meta, index_fallback) = match open_for_serve(path).await {
+  let index_name = options.index_file.as_deref().unwrap_or("index.html");
+  let (mut file, mut meta, index_fallback) = match open_for_serve(path, index_name).await {
     Ok(opened) => opened,
     Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
     Err(err) => return Err(err.into()),
   };
 
   // Resolve cache policy from the actual served relative path: directory
-  // index resolution appends index.html; SPA fallback passes the fallback
+  // index resolution appends the configured filename; SPA fallback passes the fallback
   // path in as `relative`. Precompressed siblings keep the logical path.
   let cache_control = match cache_source {
     CacheSource::Default => options.cache_control.as_ref(),
     CacheSource::Dir { dir, relative } => {
       let served_relative = if index_fallback {
-        std::borrow::Cow::Owned(relative.join("index.html"))
+        std::borrow::Cow::Owned(relative.join(index_name))
       } else {
         std::borrow::Cow::Borrowed(relative)
       };
       dir.select_cache_control(&served_relative)
     }
   };
-  let modified = meta.modified()?;
-  let mtime_secs = modified
-    .duration_since(UNIX_EPOCH)
-    .map(|d| d.as_secs())
-    .unwrap_or(0);
-  let etag = format!("W/\"{:x}-{:x}\"", mtime_secs, meta.len());
-  let last_modified = httpdate::fmt_http_date(modified);
-
-  // Precompressed siblings: prefer brotli, then gzip. The Content-Type and
-  // validators stay those of the plain file (same logical resource). A
-  // directory hit (already swapped to its index.html) has no siblings.
+  let mut selected = if index_fallback {
+    Cow::Owned(path.join(index_name))
+  } else {
+    Cow::Borrowed(path)
+  };
+  let mime = mime_for_path(&selected);
   let mut encoding: Option<&'static str> = None;
   if options.precompressed && !index_fallback {
     for (ext, token) in [(".br", "br"), (".gz", "gzip")] {
@@ -555,7 +554,14 @@ async fn try_serve_file_with_cache(
       }
       let mut sibling = path.as_os_str().to_os_string();
       sibling.push(ext);
-      if let Ok(compressed) = tokio::fs::File::open(sibling).await {
+      let sibling = PathBuf::from(sibling);
+      if tokio::fs::symlink_metadata(&sibling)
+        .await
+        .is_ok_and(|m| m.is_file())
+        && let Ok(compressed) = tokio::fs::File::open(&sibling).await
+      {
+        selected = Cow::Owned(sibling);
+        meta = compressed.metadata().await?;
         file = compressed;
         encoding = Some(token);
         break;
@@ -563,22 +569,23 @@ async fn try_serve_file_with_cache(
     }
   }
 
+  let modified = meta.modified()?;
+  let mtime_secs = modified
+    .duration_since(UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_secs();
+  let last_modified = httpdate::fmt_http_date(modified);
+  let served_len = meta.len();
   let etag = if options.strong_etag {
-    strong_etag_for(path, &mut file, &meta).await?
+    strong_etag_for(&selected, &mut file, &meta).await?
   } else {
-    etag
+    format!("W/\"{:x}-{:x}\"", mtime_secs, served_len)
   };
 
-  // Conditional-request methods: If-None-Match/If-Modified-Since produce
-  // 304 only for GET/HEAD; for other methods a matching If-None-Match is a
-  // 412 (RFC 9110 §13.1.2), and If-Modified-Since is ignored (§13.1.3).
-  let is_get_or_head = req.method() == hyper::Method::GET || req.method() == hyper::Method::HEAD;
-  let not_modified = is_get_or_head && is_not_modified(req, &etag, modified);
-  let precondition_failed = !is_get_or_head && is_not_modified(req, &etag, modified);
-  if not_modified {
+  if let Some(status) = precondition_status(req, &etag, modified) {
     let response = common_headers(
-      hyper::Response::builder().status(hyper::StatusCode::NOT_MODIFIED),
-      etag.as_str(),
+      hyper::Response::builder().status(status),
+      &etag,
       &last_modified,
       options,
       cache_control,
@@ -588,31 +595,6 @@ async fn try_serve_file_with_cache(
     return Ok(Some(response.into()));
   }
 
-  if precondition_failed {
-    let response = common_headers(
-      hyper::Response::builder().status(hyper::StatusCode::PRECONDITION_FAILED),
-      etag.as_str(),
-      &last_modified,
-      options,
-      cache_control,
-      encoding,
-    )
-    .body(Body::empty())?;
-    return Ok(Some(response.into()));
-  }
-
-  // Length of the representation actually served: the fstat from
-  // `open_for_serve` covers the plain file; a precompressed sibling (a
-  // different inode) needs one fresh fstat.
-  let served_len = match encoding {
-    Some(_) => file.metadata().await?.len(),
-    None => meta.len(),
-  };
-
-  // Single-range requests (206/416). Ranges apply to the representation
-  // actually served (a precompressed sibling, when selected).
-  // Range handling is defined for GET only (RFC 9110 §14.2): other methods
-  // get the full representation.
   let serve_range = req.method() == hyper::Method::GET;
   let mut partial: Option<(u64, u64)> = None; // (start, len)
   let mut unsatisfiable = false;
@@ -661,16 +643,11 @@ async fn try_serve_file_with_cache(
     ),
     None => (hyper::StatusCode::OK, served_len, None),
   };
-  let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+  let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 * 1024);
   let body = Body::Streaming(BoxBody::new(SizedBody {
     inner: Body::stream(stream),
     len,
   }));
-  let mime = if index_fallback {
-    mime_for_path(&path.join("index.html"))
-  } else {
-    mime_for_path(path)
-  };
   let mut builder = common_headers(
     hyper::Response::builder().status(status),
     etag.as_str(),
@@ -716,7 +693,14 @@ where
     self: Pin<&mut Self>,
     cx: &mut Context<'_>,
   ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
-    Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+    let this = self.get_mut();
+    let frame = Pin::new(&mut this.inner).poll_frame(cx);
+    if let Poll::Ready(Some(Ok(frame))) = &frame
+      && let Some(data) = frame.data_ref()
+    {
+      this.len = this.len.saturating_sub(data.len() as u64);
+    }
+    frame
   }
 
   fn size_hint(&self) -> http_body::SizeHint {
@@ -725,31 +709,76 @@ where
 }
 
 /// Evaluates the request's conditional headers against the file state.
-fn is_not_modified(req: &Request, etag: &str, modified: SystemTime) -> bool {
-  // If-None-Match takes precedence over If-Modified-Since.
-  if let Some(inm) = req.header("if-none-match").and_then(|v| v.to_str().ok()) {
-    return inm.split(',').any(|candidate| {
-      let candidate = candidate.trim();
-      candidate == "*" || candidate == etag || candidate == etag.trim_start_matches("W/")
-    });
-  }
-  if let Some(ims) = req
-    .header("if-modified-since")
-    .and_then(|v| v.to_str().ok())
-    && let Ok(since) = httpdate::parse_http_date(ims)
-  {
-    return modified <= since;
-  }
-  false
+// Compare only against generated validators (hex digits and a dash).
+fn matches_tag(
+  headers: &hyper::HeaderMap,
+  name: header::HeaderName,
+  etag: &str,
+  strong: bool,
+) -> bool {
+  headers
+    .get_all(name)
+    .iter()
+    .filter_map(|v| v.to_str().ok())
+    .any(|line| {
+      line.trim() == "*"
+        || line.split(',').any(|value| {
+          let value = value.trim();
+          if strong {
+            !etag.starts_with("W/") && value == etag
+          } else {
+            value.strip_prefix("W/").unwrap_or(value) == etag.strip_prefix("W/").unwrap_or(etag)
+          }
+        })
+    })
 }
 
-/// Opens `path` for serving, falling back to `path/index.html` when the
+fn precondition_status(
+  req: &Request,
+  etag: &str,
+  modified: SystemTime,
+) -> Option<hyper::StatusCode> {
+  use hyper::StatusCode;
+  let headers = req.inner.headers();
+  // HTTP dates have one-second resolution. Ignore repeated or invalid dates.
+  let changed_since = |name: header::HeaderName| {
+    let mut values = headers.get_all(name).iter();
+    let date = httpdate::parse_http_date(values.next()?.to_str().ok()?).ok()?;
+    if values.next().is_some() {
+      return None;
+    }
+    Some(modified.duration_since(date).is_ok_and(|d| d.as_secs() > 0))
+  };
+  if headers.contains_key(header::IF_MATCH) {
+    if !matches_tag(headers, header::IF_MATCH, etag, true) {
+      return Some(StatusCode::PRECONDITION_FAILED);
+    }
+  } else if changed_since(header::IF_UNMODIFIED_SINCE) == Some(true) {
+    return Some(StatusCode::PRECONDITION_FAILED);
+  }
+  let safe = matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD);
+  if headers.contains_key(header::IF_NONE_MATCH) {
+    if matches_tag(headers, header::IF_NONE_MATCH, etag, false) {
+      return Some(if safe {
+        StatusCode::NOT_MODIFIED
+      } else {
+        StatusCode::PRECONDITION_FAILED
+      });
+    }
+  } else if safe && changed_since(header::IF_MODIFIED_SINCE) == Some(false) {
+    return Some(StatusCode::NOT_MODIFIED);
+  }
+  None
+}
+
+/// Opens `path` for serving, falling back to the configured index when the
 /// path resolves to a directory (directory-index fallback).
 ///
 /// A regular file costs a single `open` + `fstat`; the extra open happens
 /// only for directory hits.
 async fn open_for_serve(
   path: &Path,
+  index_name: &str,
 ) -> std::io::Result<(tokio::fs::File, std::fs::Metadata, bool)> {
   // Reject symlinks at the final component: uploaded or planted links must
   // not serve files from outside the base directory. (lstat does not follow
@@ -765,12 +794,12 @@ async fn open_for_serve(
   let file = tokio::fs::File::open(path).await?;
   let meta = file.metadata().await?;
   if meta.is_dir() {
-    let index = path.join("index.html");
+    let index = path.join(index_name);
     let meta = tokio::fs::symlink_metadata(&index).await?;
-    if meta.file_type().is_symlink() {
+    if !meta.is_file() {
       return Err(std::io::Error::new(
         std::io::ErrorKind::NotFound,
-        "symlinks are not served",
+        "index must be a regular file",
       ));
     }
     let file = tokio::fs::File::open(&index).await?;
@@ -797,9 +826,8 @@ async fn open_for_serve(
 ///
 /// # Directory Index
 ///
-/// When the resolved path is a directory, `index.html` inside it is served
-/// instead. An empty `:file` parameter therefore serves the directory's
-/// `index.html`.
+/// Directories serve `index.html` by default. Configure a different
+/// filename with [`ServeDir::index_file`].
 ///
 /// # Fallback
 ///
@@ -852,6 +880,18 @@ pub struct ServeDir {
 }
 
 impl ServeDir {
+  /// Set the directory index filename. Defaults to index.html.
+  /// Panics on empty names, traversal, path separators or NUL.
+  #[must_use]
+  pub fn index_file(mut self, name: &str) -> Self {
+    assert!(
+      !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0', ':']),
+      "index must be a single filename"
+    );
+    self.options.index_file = Some(name.to_owned());
+    self
+  }
+
   /// Creates a new ServeDir endpoint.
   ///
   /// The base directory is resolved (symlinks followed) once here; if it
@@ -1322,14 +1362,14 @@ mod tests {
     std::fs::write(subdir.join("index.html"), "<h1>hi</h1>").unwrap();
 
     // A directory opens its index.html.
-    let (file, meta, _fallback) = open_for_serve(&subdir).await.unwrap();
+    let (file, meta, _fallback) = open_for_serve(&subdir, "index.html").await.unwrap();
     assert!(!meta.is_dir());
     drop(file);
 
     // A file opens directly.
     let file_path = base.join("app.js");
     std::fs::write(&file_path, b"console.log(1)").unwrap();
-    let (_, meta, _fallback) = open_for_serve(&file_path).await.unwrap();
+    let (_, meta, _fallback) = open_for_serve(&file_path, "index.html").await.unwrap();
     assert_eq!(meta.len(), 14);
 
     std::fs::remove_dir_all(&base).ok();

@@ -259,6 +259,27 @@ more literal characters win among wildcards; ties go to the later rule.
 Fallback `ServeDir`s under a prefixed router resolve relative to that prefix
 (`Router::new().prefix("/app").fallback(...)` maps `/app/x` to `<dist>/x`).
 
+**File validators and downloads** — use `ServeDir::index_file("home.html")`
+to select a directory index independently of the SPA fallback. Static
+responses advertise byte ranges. For `If-Match` with explicit tags, enable
+`strong_etag(true)`. The wildcard also matches weakly tagged files.
+`If-Unmodified-Since` applies when `If-Match` is absent. A failed precondition
+returns 412 before range processing. The optional `mime-guess` feature
+extends the built-in extension table without changing existing MIME types.
+
+Stream owned Tokio readers with `Body::from_reader` or `Response::from_reader`.
+For attachments, supply the suggested name separately from the data source.
+
+```rust
+use desirable::{Response, Router};
+
+let mut app = Router::new();
+app.get("/report", |_| async {
+    let reader = std::io::Cursor::new(b"month,total\n01,42\n");
+    Response::download(reader, "月报 01.csv")
+});
+```
+
 **Streaming bodies & SSE** — buffered or streamed, one body type. `Sse`
 wraps `Body::channel` with the standard `text/event-stream` / `no-cache` /
 `X-Accel-Buffering: no` headers, newline-safe `data:` framing, heartbeats,
@@ -290,6 +311,32 @@ app.get("/events", |req: Request| async move {
 # let _ = app;
 # }
 ```
+
+**Resumable SSE** — share a topic between the producer and subscribers.
+Keep a separate topic per authorized audience. Numeric IDs start at one
+and reset on process restart. A reconnect with a valid `Last-Event-ID`
+gets newer retained frames, then live updates. Missing or malformed IDs
+start live. Clients falling behind the broadcast queue are disconnected.
+For lossless recovery beyond the retained window, use durable storage.
+
+```rust
+use desirable::{Request, Router, Sse};
+use std::time::Duration;
+
+let changes = Sse::with_replay(128).heartbeat_interval(Duration::from_secs(15));
+let topic = changes.clone();
+let mut app = Router::new();
+app.get("/changes", move |req: Request| {
+    let topic = topic.clone();
+    async move { topic.subscribe(&req) }
+});
+let id = changes.publish_event("status", "ready");
+assert_eq!(id, 1);
+```
+
+For a single connection, `Sse::new_with_heartbeat(&req, 16, interval)`
+emits comments while idle. Use `send_event_with_id` for application IDs.
+Comments never advance the replay cursor.
 
 **File uploads & request streaming** — consume request bodies chunk by chunk
 (or stream them straight to disk) without buffering, and parse
@@ -336,6 +383,10 @@ handler)` caps message, frame, and write-buffer sizes through
 `WebSocketLimits` (defaults match tungstenite: 64 MiB messages, 16 MiB
 frames); an oversized message is answered with a `1009` close frame before
 `recv` returns the error. `app.websocket(path, handler)` uses the defaults.
+Both helpers register GET for HTTP/1.1 and extended CONNECT for HTTP/2.
+The latter requires a client and any intervening proxy to support RFC 8441.
+Call `let (mut tx, mut rx) = conn.split();` for concurrent sending and
+receiving. Keep both tasks within the callback to include them in draining.
 
 ```rust
 # #[cfg(feature = "websocket")]

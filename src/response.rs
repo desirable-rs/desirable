@@ -326,6 +326,52 @@ impl Response {
     self
   }
 
+  /// Stream an owned Tokio reader as application/octet-stream.
+  /// Override Content-Type with [`Self::with_header`] when needed.
+  #[must_use]
+  pub fn from_reader(reader: impl tokio::io::AsyncRead + Send + 'static) -> Self {
+    Self::from(Body::from_reader(reader))
+      .with_header(header::CONTENT_TYPE, CONTENT_TYPE_OCTET.clone())
+  }
+
+  /// Download a reader as an attachment. Only the final filename is used.
+  /// The header includes a quoted ASCII fallback and a UTF-8 filename*.
+  #[must_use]
+  pub fn download(reader: impl tokio::io::AsyncRead + Send + 'static, filename: &str) -> Self {
+    use std::fmt::Write as _;
+    let leaf = filename
+      .rsplit(['/', '\\'])
+      .next()
+      .unwrap_or_default()
+      .trim();
+    let leaf = match leaf {
+      "" | "." | ".." => "download",
+      other => other,
+    };
+    let fallback: String = leaf
+      .chars()
+      .map(|c| {
+        if c.is_ascii_alphanumeric() || " ._-".contains(c) {
+          c
+        } else {
+          '_'
+        }
+      })
+      .collect();
+    let mut value = format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''");
+    for byte in leaf.bytes() {
+      if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+        value.push(byte as char);
+      } else {
+        write!(value, "%{byte:02X}").unwrap();
+      }
+    }
+    Self::from_reader(reader).with_header(
+      header::CONTENT_DISPOSITION,
+      value.parse().expect("ASCII attachment header"),
+    )
+  }
+
   /// Wraps a streaming body in a `text/event-stream` response.
   ///
   /// Sets the standard SSE headers:
