@@ -582,13 +582,56 @@ snapshot API and Prometheus text output:
 # #[tokio::main]
 # async fn main() {
 # let mut app = Router::new();
-let metrics = desirable::Metrics::new();
-app.with(metrics.clone());
+let metrics = desirable::Metrics::new().with_route_metrics();
+let store = std::sync::Arc::new(desirable::MemoryRateLimitStore::default());
+let limit = desirable::RateLimit::per_second(100).with_store(store.clone());
+app.with(metrics.clone())
+    .with(desirable::TraceContext)
+    .with(limit);
 app.get("/metrics", move |_| {
     let metrics = metrics.clone();
     async move { desirable::Response::builder().text(metrics.render_prometheus()) }
 });
 # }
+```
+
+This order records rejected requests too. With `with_route_metrics()`,
+`metrics.route_snapshots()` and the Prometheus output group requests by
+registered template, including nested prefixes. There are at most 1,024
+labels plus `<overflow>`. Duration ends when the response is ready, before
+streaming or upgraded IO. Route totals include cancellations and can lag
+aggregate arrivals until the request finishes.
+
+`TraceContext` accepts a single valid version-00 `traceparent`, records
+`trace_id` and `parent_span_id` on the request span and echoes the parent
+unless the response already provides one. This supports correlation only.
+Outbound propagation and child spans belong to the application.
+`req.trace_context()` exposes opaque `tracestate` (valid parent required)
+and `baggage` values with an 8 KiB limit per family. Treat them as untrusted.
+
+Share the same store across routers in one process. For separate processes,
+implement `RateLimitStore::acquire` with an atomic refill and debit in your
+backend. Store failures stop dispatch with 503. Use `key_by` after identity
+verification to isolate tenants. A missing key falls back to client IP, then
+to an anonymous bucket. Keep credentials out of keys.
+
+```rust
+use desirable::{MemoryRateLimitStore, RateLimit, Router};
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct VerifiedTenant(String);
+
+let shared = Arc::new(MemoryRateLimitStore::default());
+let build = || {
+    let mut app = Router::new();
+    // Authentication middleware inserts VerifiedTenant before the limiter.
+    app.with(RateLimit::per_second(10).with_store(shared.clone())
+        .key_by(|req| Some(req.extensions().get::<VerifiedTenant>()?.0.clone())));
+    app
+};
+let (first, second) = (build(), build());
+# let _ = (first, second);
 ```
 
 **Testing** — `desirable::test` spawns your router on an ephemeral port and

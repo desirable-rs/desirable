@@ -65,8 +65,10 @@ pub use health::Health;
 pub use into_response::IntoResponse;
 pub use kernel::{DynEndpoint, Endpoint, Middleware, Next};
 pub use middleware::{
-  BodyLimit, Csrf, Logger, Metrics, MetricsSnapshot, RateLimit, RequestId, RequestIdValue,
-  SecurityHeaders, SessionHandle, SessionLayer, Timeout,
+  BodyLimit, Csrf, Logger, MemoryRateLimitStore, Metrics, MetricsSnapshot, ROUTE_BOUNDS_US,
+  RateLimit, RateLimitDecision, RateLimitKey, RateLimitPolicy, RateLimitStore, RequestId,
+  RequestIdValue, RouteSnapshot, SecurityHeaders, SessionHandle, SessionLayer, Timeout,
+  TraceContext, TraceMetadata,
 };
 #[cfg(feature = "compression")]
 pub use middleware::{Compression, CompressionBuilder, ConfiguredCompression};

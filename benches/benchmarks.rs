@@ -259,6 +259,7 @@ fn header_value_benchmark(c: &mut Criterion) {
 
 criterion_group!(
   benches,
+  service_metrics,
   router_creation_benchmark,
   response_creation_benchmark,
   into_response_benchmark,
@@ -267,3 +268,24 @@ criterion_group!(
   header_value_benchmark
 );
 criterion_main!(benches);
+fn service_metrics(c: &mut Criterion) {
+  let rt = tokio::runtime::Runtime::new().unwrap();
+  for (name, metrics) in [
+    ("plain", None),
+    ("aggregate", Some(desirable::Metrics::new())),
+    (
+      "routes",
+      Some(desirable::Metrics::new().with_route_metrics()),
+    ),
+  ] {
+    let mut app = Router::new();
+    if let Some(m) = metrics {
+      app.with(m);
+    }
+    app.get("/hello", |_| async { "hello" });
+    let client = desirable::test::TestClient::new(app);
+    c.bench_function(&format!("service/{name}"), |b| {
+      b.to_async(&rt).iter(|| client.get("/hello"))
+    });
+  }
+}

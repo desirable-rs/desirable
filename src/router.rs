@@ -1,8 +1,10 @@
-use crate::{DynEndpoint, Endpoint, IntoResponse, Middleware, Next, Request, Response, Result};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+use crate::middleware::completion::{Boundary, Completion};
+use crate::{DynEndpoint, Endpoint, IntoResponse, Middleware, Next, Request, Response, Result};
 
 /// The HTTP request router.
 ///
@@ -86,6 +88,7 @@ pub struct Router {
   /// Canonical route registry used by [`Router::merge`] to re-register a
   /// child router's endpoints wrapped in its middleware scope.
   entries: Vec<RouteEntry>,
+  merged_layers: bool,
   /// Sub-applications mounted with [`Router::nest`]. Consulted after this
   /// router's own routes fail to match the request method; the longest
   /// matching literal prefix wins.
@@ -296,6 +299,9 @@ struct ScopedEndpoint {
 
 #[async_trait::async_trait]
 impl Endpoint for ScopedEndpoint {
+  fn desirable_route_template(&self) -> Option<&Arc<str>> {
+    self.endpoint.as_ref().desirable_route_template()
+  }
   async fn call(&self, req: Request) -> Result {
     Next {
       endpoint: &*self.endpoint,
@@ -306,9 +312,25 @@ impl Endpoint for ScopedEndpoint {
   }
 }
 
-/// Lets one shared endpoint live in both the route tables and the static fast
-/// map (`dyn Endpoint` is not `Clone`). Costs one extra virtual call per
-/// route table entry; the entry's `Arc` is also retained for `merge`.
+// Replace the table's Arc wrapper with a labelled handle. The canonical
+// entry still owns the original endpoint, so merging never stacks labels.
+#[derive(Clone)]
+struct Registered {
+  template: Arc<str>,
+  endpoint: Arc<DynEndpoint>,
+}
+
+#[async_trait::async_trait]
+impl Endpoint for Registered {
+  fn desirable_route_template(&self) -> Option<&Arc<str>> {
+    Some(&self.template)
+  }
+
+  async fn call(&self, req: Request) -> Result {
+    self.endpoint.as_ref().call(req).await
+  }
+}
+
 #[async_trait::async_trait]
 impl Endpoint for Arc<DynEndpoint> {
   async fn call(&self, req: Request) -> Result {
@@ -366,6 +388,7 @@ impl Router {
       routes: HashMap::new(),
       static_routes: HashMap::new(),
       entries: Vec::new(),
+      merged_layers: false,
       nested: Vec::new(),
       not_found_handler: Box::new(default_handler),
       method_not_allowed_handler: Box::new(default_method_not_allowed_handler),
@@ -644,6 +667,10 @@ impl Router {
       path,
       endpoint,
     } = entry;
+    let registered = Registered {
+      template: Arc::from(path.as_str()),
+      endpoint: endpoint.clone(),
+    };
     let tables = self.routes.entry(method.clone()).or_default();
     if tables.is_empty() {
       tables.push(route_recognizer::Router::new());
@@ -656,18 +683,18 @@ impl Router {
       tables
         .last_mut()
         .unwrap()
-        .add(&path, Box::new(Arc::clone(&endpoint)));
+        .add(&path, Box::new(registered.clone()));
       self
         .static_routes
         .entry(method.clone())
         .or_default()
         .entry(path.clone())
-        .or_insert_with(|| Box::new(Arc::clone(&endpoint)));
+        .or_insert_with(|| Box::new(registered.clone()));
     } else {
       tables
         .last_mut()
         .unwrap()
-        .add(&path, Box::new(Arc::clone(&endpoint)));
+        .add(&path, Box::new(registered.clone()));
     }
     self.entries.push(RouteEntry {
       method,
@@ -910,12 +937,17 @@ impl Router {
   /// # }
   /// ```
   pub fn nest(&mut self, prefix: &str, router: Router) -> &mut Self {
-    let pattern = MountPattern::parse(&normalize_prefix(prefix).unwrap_or_default());
+    let template = normalize_prefix(prefix).unwrap_or_default();
+    let pattern = MountPattern::parse(&template);
     let endpoint: Arc<DynEndpoint> = Arc::new(NestedEndpoint {
       pattern: pattern.clone(),
       router: Arc::new(router),
     });
     let endpoint = self.wrap_route_layer(endpoint);
+    let endpoint = Arc::new(Registered {
+      template: Arc::from(if template.is_empty() { "/" } else { &template }),
+      endpoint,
+    });
     self.nested.push(Mount { pattern, endpoint });
     self
   }
@@ -1107,6 +1139,7 @@ impl Router {
   ///
   /// * `target` - The router whose routes to merge
   pub fn merge(&mut self, target: Router) -> &mut Self {
+    self.merged_layers |= target.may_observe();
     // The target's state types fill in what this router does not define;
     // this router's value wins on a type conflict.
     if !target.states.is_empty() {
@@ -1202,7 +1235,7 @@ impl Router {
       }
     };
 
-    let mut used_fallback = false;
+    let mut fallback_label = None;
     let endpoint: &DynEndpoint = if let Some((handler, matched_params)) = matched {
       for (name, value) in matched_params.iter() {
         params.insert(name.to_string(), value.to_string());
@@ -1218,7 +1251,6 @@ impl Router {
       }
       nested
     } else {
-      used_fallback = true;
       // No route for this method. If the path exists under other methods,
       // respond 405 Method Not Allowed; otherwise fall back to 404.
       let methods = {
@@ -1226,9 +1258,11 @@ impl Router {
         self.matching_methods(path)
       };
       if methods.is_empty() {
+        fallback_label = Some("<not_found>");
         not_found
       } else {
         req.extensions_mut().insert(AllowedMethods(methods));
+        fallback_label = Some("<method_not_allowed>");
         not_allowed
       }
     };
@@ -1237,7 +1271,9 @@ impl Router {
     // root-relative paths; when this router has a prefix, expose the stripped
     // path offset so `/app/dashboard` maps to `<dist>/dashboard`, not
     // `<dist>/app/dashboard`.
-    if used_fallback && let Some(prefix) = &self.prefix {
+    if fallback_label.is_some()
+      && let Some(prefix) = &self.prefix
+    {
       let path = req.uri().path();
       let matches_prefix = path == prefix
         || path
@@ -1272,19 +1308,40 @@ impl Router {
       req.extensions_mut().insert(Arc::clone(state));
     }
 
+    // Direct dispatch has no server renderer. The outermost router then
+    // owns completion and uses the error's mapped status.
+    let local = (self.may_observe() && req.extensions().get::<Completion>().is_none())
+      .then(|| Boundary::install(&mut req, tracing::Span::none()));
+    if let Some(scope) = req.extensions().get::<Completion>() {
+      scope.select(endpoint.desirable_route_template(), fallback_label);
+    }
+
     // Router-wide middleware wraps every outcome (matched route, 404, 405);
     // explicit `route_layer` chains are already baked into route endpoints.
-    let response = Next {
+    let mut response = Next {
       endpoint,
       middlewares: &self.middlewares,
     }
     .run(req)
     .await;
 
+    if let Some(boundary) = local {
+      match &mut response {
+        Ok(res) => boundary.finish(res),
+        Err(err) => boundary.error(err.status()),
+      }
+    }
     // NOTE: hyper suppresses HEAD bodies itself while still emitting the
     // headers (including Content-Length) the GET response would have — so
     // no manual body stripping here (that would drop Content-Length).
     response
+  }
+
+  pub(crate) fn may_observe(&self) -> bool {
+    self.merged_layers
+      || !self.middlewares.is_empty()
+      || !self.route_middlewares.is_empty()
+      || !self.nested.is_empty()
   }
 
   /// The nested mount whose pattern matches `path`, with the parameters its

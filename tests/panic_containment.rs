@@ -119,16 +119,19 @@ fn json_error_renderer(err: desirable::Error) -> Response {
 #[tokio::test]
 async fn panicking_handler_gets_500_and_the_connection_survives() {
   quiet_panics(async {
-    let server = TestServer::spawn(panicking_router()).await;
+    let mut app = panicking_router();
+    app.with(desirable::TraceContext);
+    let server = TestServer::spawn(app).await;
     let mut stream = TcpStream::connect(server.addr()).await.unwrap();
 
     // HTTP/1.1 keep-alive: no `Connection: close` on the request.
     stream
-      .write_all(b"GET /panic HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      .write_all(b"GET /panic HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01\r\n\r\n")
       .await
       .unwrap();
     let (status, headers, body) = read_response(&mut stream).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(headers.contains("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"));
     assert_eq!(body, b"internal server error");
     assert!(
       !headers.to_ascii_lowercase().contains("connection: close"),
@@ -140,7 +143,8 @@ async fn panicking_handler_gets_500_and_the_connection_survives() {
       .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
       .await
       .unwrap();
-    let (status, _, body) = read_response(&mut stream).await;
+    let (status, headers, body) = read_response(&mut stream).await;
+    assert!(!headers.to_lowercase().contains("traceparent"));
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, b"ok");
 
@@ -234,6 +238,7 @@ async fn metrics_in_flight_gauge_recovers_from_a_panic() {
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.in_flight, 0);
     assert_eq!(snapshot.ok, 1);
+    assert_eq!(snapshot.server_errors, 1);
     server.shutdown().await.unwrap();
   })
   .await;

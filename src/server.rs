@@ -160,6 +160,8 @@ fn request_span(method: &hyper::Method, path: &str, request_id: Option<&str>) ->
       http.method = %method,
       http.path = %path,
       http.request_id = %id,
+      trace_id = tracing::field::Empty,
+      parent_span_id = tracing::field::Empty,
       http.status = tracing::field::Empty,
       http.duration_ms = tracing::field::Empty,
     ),
@@ -168,6 +170,8 @@ fn request_span(method: &hyper::Method, path: &str, request_id: Option<&str>) ->
       http.method = %method,
       http.path = %path,
       http.request_id = tracing::field::Empty,
+      trace_id = tracing::field::Empty,
+      parent_span_id = tracing::field::Empty,
       http.status = tracing::field::Empty,
       http.duration_ms = tracing::field::Empty,
     ),
@@ -249,9 +253,13 @@ async fn dispatch(
   // receives a normal response and keeps serving. (The chain borrows the
   // router and its middleware, hence `AssertUnwindSafe`; unwinding leaves
   // nothing of the framework's own state behind in the request path.)
-  let fut = router.dispatch(req.into(), remote_addr);
+  let mut req = crate::Request::from(req);
+  let boundary = router
+    .may_observe()
+    .then(|| crate::middleware::completion::Boundary::install(&mut req, span.clone()));
+  let fut = router.dispatch(req, remote_addr);
   let outcome = catch_panic(fut.instrument(span.clone())).await;
-  let (response, panic) = match outcome {
+  let (mut response, panic) = match outcome {
     Ok(Ok(resp)) => (resp, None),
     Ok(Err(err)) => (router.render_error(err), None),
     Err(payload) => {
@@ -260,6 +268,9 @@ async fn dispatch(
       (response, Some(msg.to_string()))
     }
   };
+  if let Some(boundary) = boundary {
+    boundary.finish(&mut response);
+  }
   // Enrich the span with the outcome, so structured subscribers see every
   // request as one complete record (method, path, request id, status, time).
   // A panic is logged here, inside the request span, exactly once.

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.12.0] - 2026-12-20
+
+> **Upgrade note** — Metrics now classifies the final rendered response,
+> including middleware errors, outer rewrites, timeouts and caught panics.
+> A 101 upgrade no longer increments server errors. Duration and in-flight
+> tracking extend to response creation, excluding body transfer. Cancelled
+> requests count as arrivals only. Review alert thresholds after upgrading.
+> A full local rate limiter now evicts only when admitting a new key.
+
+- Opt in to bounded per-template counters and duration histograms with
+  `Metrics::with_route_metrics()`. Read sorted `route_snapshots()` or scrape
+  the additional Prometheus families. Aggregate field names are unchanged.
+- `TraceContext` records valid version-00 upstream IDs on the request span.
+  `Request::trace_context()` provides bounded access to auxiliary metadata.
+- `RateLimit::key_by` and `with_store` support tenant quotas and shared
+  decisions. `MemoryRateLimitStore` is process-local. External backends
+  implement `RateLimitStore` and control their own IO deadlines.
+
+---
+
 ## [3.11.0] - 2026-12-19
 
 > **Behavior changes, read before upgrading:**
@@ -1335,4 +1355,5 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[3.12.0]: https://github.com/desirable-rs/desirable/compare/v3.11.0...v3.12.0
 [3.11.0]: https://github.com/desirable-rs/desirable/compare/v3.10.0...v3.11.0

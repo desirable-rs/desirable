@@ -1,7 +1,14 @@
-use crate::{Middleware, Next, Request, Result};
+use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
+
+use hyper::StatusCode;
+
+use super::completion::Completion;
+use crate::{Middleware, Next, Request, Result};
 
 /// Aggregate request metrics for one [`Metrics`] instance.
 ///
@@ -18,7 +25,7 @@ pub struct MetricsSnapshot {
   pub redirects: u64,
   /// Responses with a `4xx` status.
   pub client_errors: u64,
-  /// Responses with a `5xx` status (and middleware errors, which render as 500).
+  /// Responses with a `5xx` status.
   pub server_errors: u64,
   /// Requests currently in flight.
   pub in_flight: i64,
@@ -37,20 +44,107 @@ struct MetricsState {
   duration_us: AtomicU64,
 }
 
-/// Releases the in-flight gauge when dropped — on every exit path, including
-/// a panic unwinding through the request chain (the server turns it into a
-/// 500 and keeps running, so the gauge must not leak).
-struct InFlight(Arc<MetricsState>);
+/// Inclusive duration bounds, in microseconds. The final bucket is unbounded.
+pub const ROUTE_BOUNDS_US: [u64; 11] = [
+  5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000,
+];
 
-impl Drop for InFlight {
+/// A consistent snapshot of a single registered route or fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteSnapshot {
+  /// Registered template or a reserved fallback label.
+  pub route: String,
+  /// Arrivals attributed at completion or cancellation.
+  pub requests: u64,
+  /// Response counts in order from 1xx through 5xx.
+  pub responses: [u64; 5],
+  /// Responses produced, excluding cancellations.
+  pub completed: u64,
+  /// Time to response creation, excluding body transfer.
+  pub total_duration_us: u64,
+  /// Cumulative counts for [`ROUTE_BOUNDS_US`] followed by +Inf.
+  pub buckets: [u64; 12],
+}
+
+#[derive(Default)]
+struct Registry(Mutex<BTreeMap<String, RouteSnapshot>>);
+
+impl Registry {
+  fn record(&self, route: &str, status: Option<StatusCode>, us: u64) {
+    let mut rows = self.0.lock().unwrap();
+    let route = if rows.len() >= 1024 && !rows.contains_key(route) {
+      "<overflow>"
+    } else {
+      route
+    };
+    let row = match rows.get_mut(route) {
+      Some(row) => row,
+      None => rows.entry(route.to_owned()).or_default(),
+    };
+    row.requests += 1;
+    if let Some(status) = status {
+      let class = usize::from(status.as_u16() / 100);
+      if (1..=5).contains(&class) {
+        row.responses[class - 1] += 1;
+      }
+      row.total_duration_us += us;
+      // Keep disjoint bins on write. Snapshots accumulate them on read.
+      row.buckets[ROUTE_BOUNDS_US.partition_point(|bound| *bound < us)] += 1;
+    }
+  }
+
+  fn snapshots(&self) -> Vec<RouteSnapshot> {
+    let mut rows: Vec<_> = self
+      .0
+      .lock()
+      .unwrap()
+      .iter()
+      .map(|(name, row)| RouteSnapshot {
+        route: name.clone(),
+        ..row.clone()
+      })
+      .collect();
+    for row in &mut rows {
+      for bin in &mut row.buckets {
+        row.completed += *bin;
+        *bin = row.completed;
+      }
+    }
+    rows
+  }
+}
+
+pub(crate) struct Observation {
+  metrics: Metrics,
+  start: Instant,
+}
+
+impl Observation {
+  pub fn finish(self, status: Option<StatusCode>, route: &str) {
+    let us = self.start.elapsed().as_micros() as u64;
+    if let Some(status) = status {
+      self
+        .metrics
+        .state
+        .duration_us
+        .fetch_add(us, Ordering::Relaxed);
+      self.metrics.classify(status);
+    }
+    if let Some(routes) = &self.metrics.routes {
+      routes.record(route, status, us);
+    }
+  }
+}
+
+impl Drop for Observation {
   fn drop(&mut self) {
-    self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+    self.metrics.state.in_flight.fetch_sub(1, Ordering::Relaxed);
   }
 }
 
 /// Zero-dependency request-counting middleware.
 ///
-/// Global counters (atomics — no locks): total requests, responses per
+/// Global counters (atomic reads): total requests, responses per
 /// status class (`2xx`/`3xx`/`4xx`/`5xx`), in-flight gauge, and cumulative
 /// handler duration. Read them from any clone of the handle:
 ///
@@ -70,12 +164,12 @@ impl Drop for InFlight {
 /// # }
 /// ```
 ///
-/// This is intentionally *not* a full metrics ecosystem — no histograms,
-/// labels, or registry. For per-route cardinalities or histograms, plug in
-/// the `metrics`/`prometheus` crates from a middleware of your own.
+/// Enable bounded route histograms with [`Metrics::with_route_metrics`].
+/// Status and duration include outer middleware and server error rendering.
 #[derive(Clone, Default)]
 pub struct Metrics {
   state: Arc<MetricsState>,
+  routes: Option<Arc<Registry>>,
 }
 
 impl std::fmt::Debug for Metrics {
@@ -91,6 +185,23 @@ impl Metrics {
   #[must_use]
   pub fn new() -> Self {
     Self::default()
+  }
+
+  /// Enable up to 1,024 route labels and an overflow row. Configure before cloning.
+  #[must_use]
+  pub fn with_route_metrics(mut self) -> Self {
+    self.routes.get_or_insert_with(Default::default);
+    self
+  }
+
+  /// Owned rows sorted by template. Empty when route metrics are disabled.
+  #[must_use]
+  pub fn route_snapshots(&self) -> Vec<RouteSnapshot> {
+    self
+      .routes
+      .as_ref()
+      .map(|r| r.snapshots())
+      .unwrap_or_default()
   }
 
   /// Point-in-time copy of all counters.
@@ -113,7 +224,7 @@ impl Metrics {
   #[must_use]
   pub fn render_prometheus(&self) -> String {
     let s = self.snapshot();
-    format!(
+    let mut text = format!(
       "# HELP desirable_requests_total Total requests received.\n\
        # TYPE desirable_requests_total counter\n\
        desirable_requests_total {}\n\
@@ -136,7 +247,11 @@ impl Metrics {
       s.server_errors,
       s.in_flight,
       s.total_duration_us
-    )
+    );
+    if self.routes.is_some() {
+      render_routes(&mut text, self.route_snapshots());
+    }
+    text
   }
 
   fn classify(&self, status: hyper::StatusCode) {
@@ -145,7 +260,8 @@ impl Metrics {
       200..=299 => s.ok.fetch_add(1, Ordering::Relaxed),
       300..=399 => s.redirects.fetch_add(1, Ordering::Relaxed),
       400..=499 => s.client_errors.fetch_add(1, Ordering::Relaxed),
-      _ => s.server_errors.fetch_add(1, Ordering::Relaxed),
+      500..=599 => s.server_errors.fetch_add(1, Ordering::Relaxed),
+      _ => return,
     };
   }
 }
@@ -156,24 +272,82 @@ impl Middleware for Metrics {
     let state = &self.state;
     state.requests.fetch_add(1, Ordering::Relaxed);
     state.in_flight.fetch_add(1, Ordering::Relaxed);
-    let _in_flight = InFlight(Arc::clone(&self.state));
-    let start = Instant::now();
-
-    let result = next.run(req).await;
-    let duration_us = start.elapsed().as_micros() as u64;
-
-    state.duration_us.fetch_add(duration_us, Ordering::Relaxed);
-    match &result {
-      Ok(res) => self.classify(res.status()),
-      // Middleware errors render as 500 downstream; count them as such.
-      Err(_) => {
-        state.server_errors.fetch_add(1, Ordering::Relaxed);
-      }
+    let observation = Observation {
+      metrics: self.clone(),
+      start: Instant::now(),
+    };
+    if let Some(scope) = req.extensions().get::<Completion>() {
+      scope.register(observation);
+      return next.run(req).await;
     }
+    let result = next.run(req).await;
+    let status = match &result {
+      Ok(res) => res.status(),
+      Err(err) => err.status(),
+    };
+    observation.finish(Some(status), "<unknown>");
     result
   }
 }
 
+fn render_routes(text: &mut String, rows: Vec<RouteSnapshot>) {
+  const HIST: &str = "desirable_route_request_duration_seconds";
+  let rows: Vec<_> = rows
+    .into_iter()
+    .map(|row| {
+      let label = row
+        .route
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+      (label, row)
+    })
+    .collect();
+  text.push_str("# TYPE desirable_route_requests_total counter\n");
+  for (route, row) in &rows {
+    writeln!(
+      text,
+      "desirable_route_requests_total{{route=\"{route}\"}} {}",
+      row.requests
+    )
+    .unwrap();
+  }
+  text.push_str("# TYPE desirable_route_responses_total counter\n");
+  for (route, row) in &rows {
+    for (i, count) in row.responses.iter().enumerate() {
+      writeln!(
+        text,
+        "desirable_route_responses_total{{route=\"{route}\",class=\"{}xx\"}} {count}",
+        i + 1
+      )
+      .unwrap();
+    }
+  }
+  writeln!(text, "# TYPE {HIST} histogram").unwrap();
+  for (route, row) in rows {
+    for (bound, count) in ROUTE_BOUNDS_US.iter().zip(row.buckets) {
+      writeln!(
+        text,
+        "{HIST}_bucket{{route=\"{route}\",le=\"{}\"}} {count}",
+        *bound as f64 / 1e6
+      )
+      .unwrap();
+    }
+    writeln!(
+      text,
+      "{HIST}_bucket{{route=\"{route}\",le=\"+Inf\"}} {}",
+      row.completed
+    )
+    .unwrap();
+    writeln!(text, "{HIST}_count{{route=\"{route}\"}} {}", row.completed).unwrap();
+    writeln!(
+      text,
+      "{HIST}_sum{{route=\"{route}\"}} {}",
+      row.total_duration_us as f64 / 1e6
+    )
+    .unwrap();
+  }
+}
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -195,5 +369,74 @@ mod tests {
     assert!(text.contains("desirable_requests_total 0"));
     assert!(text.contains("desirable_in_flight 0"));
     assert!(text.contains("desirable_responses_total{class=\"2xx\"} 0"));
+  }
+
+  #[test]
+  fn inclusive_histogram_and_bounded_escaped_labels() {
+    let m = Metrics::new().with_route_metrics();
+    let routes = m.routes.as_ref().unwrap();
+    for bound in ROUTE_BOUNDS_US {
+      for us in [bound - 1, bound, bound + 1] {
+        routes.record("/hist", Some(StatusCode::OK), us);
+      }
+    }
+    let row = &m.route_snapshots()[0];
+    assert_eq!(row.buckets, [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 33]);
+    routes.record("/a\"\\\n", None, 0);
+    assert!(m.render_prometheus().contains(r#"route="/a\"\\\n""#));
+    for i in 0..1024 {
+      routes.record(&format!("/{i}"), None, 0);
+    }
+    routes.record("/hist", Some(StatusCode::SWITCHING_PROTOCOLS), 0);
+    let rows = m.route_snapshots();
+    assert_eq!(rows.len(), 1025);
+    assert_eq!(
+      rows
+        .iter()
+        .find(|r| r.route == "<overflow>")
+        .unwrap()
+        .requests,
+      2
+    );
+    assert_eq!(
+      rows.iter().find(|r| r.route == "/hist").unwrap().responses[0],
+      1
+    );
+    assert!(
+      !Metrics::new()
+        .render_prometheus()
+        .contains("desirable_route_")
+    );
+  }
+
+  #[test]
+  fn cancellation_releases_gauge_without_fabricating_response() {
+    let m = Metrics::new().with_route_metrics();
+    let mut app = crate::Router::new();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let notify = started.clone();
+    app.with(m.clone()).get("/", move |_| {
+      notify.notify_one();
+      std::future::pending::<()>()
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    rt.block_on(async {
+      let client = crate::test::TestClient::new(app);
+      tokio::select! {
+        _ = client.get("/") => panic!("pending handler returned"),
+        _ = started.notified() => assert_eq!(m.snapshot().in_flight,1),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("handler never started"),
+      }
+    });
+    drop(rt);
+    assert_eq!(m.snapshot().in_flight, 0);
+    let row = &m.route_snapshots()[0];
+    assert_eq!(
+      (row.requests, row.completed, row.total_duration_us),
+      (1, 0, 0)
+    );
   }
 }

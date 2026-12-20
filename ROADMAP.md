@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-19, against 3.11.0.
+Last updated 2026-12-20, against 3.12.0.
 
 ## Released
 
@@ -49,6 +49,7 @@ Last updated 2026-12-19, against 3.11.0.
 | 3.9.0 | Static policy + DX polish | `ServeDir::cache_control_for` per-path/wildcard cache rules + `immutable_assets()`; prefix-aware fallback static resolution; chainable Router registration methods; `BodySender`/`TestServer`/README docs and cache/prefix/chaining tests |
 | 3.10.0 | Failure containment & protocol hardening | Always-on panic containment (500 + keep-alive connection survives, span status/duration recorded, `Metrics` in-flight drop guard); `anyhow::Error` through the error pipeline; streaming gzip (bounded-chunk `GzipBody`, `Vary: Accept-Encoding`, `206`/SSE skips, strong ETag weakened, `Compression::builder().streaming(false)` opt-out); `http2_keep_alive`/`http2_max_concurrent_streams`/`http1_keep_alive`; `WebSocketLimits` + `Router::websocket_with` + `1009` close on overflow; `Health::live()`/`Health::ready()`, `Request::is_ready()`, `Server::drain_notice`; CI gates (msrv/docs/examples/semver-checks/audit) + dependabot; 24 core doctest conversions, README doctests, ignored-doc ratchet; unused `mime` dependency removed |
 | 3.11.0 | App composition & error ergonomics | `Router::nest(prefix, router)` mounts sub-apps whole (routes, middleware, 404/405, error renderer, state; mount-relative paths, query preserved, `:param` mount captures, longest/most-specific prefix wins); chainable `Router::merge` carrying target state and nested mounts; `Router::any` across the nine standard methods; per-type state (`with_state` × N coexisting, `state::<T>()` by type, inner-wins layers); `Error::with_status(status, msg)` through `?` inside `Error::Any` (+ `Error::Any` shows the inner message, `is_server_error()` covers all 5xx); `Request::scheme()`/`host()` trust-gated on trusted proxies, `bearer_token()`/`basic_auth()`; `TestClient` in-memory over a duplex pipe with loopback peer + `body_limit`/`no_body_limit`/`trusted_proxies`, opt-in cookie jar on both test clients (`Max-Age`/`Expires`), `request_stream` chunked uploads; `examples/composition`; all 62 remaining `src/` doc blocks converted (ignored-doc budget 0) |
+| 3.12.0 | Observability and shared quotas | Final response accounting, bounded route metrics and Prometheus histograms, TraceContext, custom rate limit keys and shared RateLimitStore |
 
 ## Where 3.11 leaves us
 
@@ -91,8 +92,8 @@ How to read it:
 - **Robustness before features.** The order follows what fails or hurts in
   production: a dropped connection or a leaked error body costs more than any
   missing convenience.
-- **Near-term is scoped, far-term is themed.** 3.12 is next and detailed
-  enough to start a design doc. 3.13–3.14 are candidate pools that get
+- **Near-term is scoped, far-term is themed.** 3.12 shipped with the scope
+  and acceptance tests defined below. 3.13–3.14 are candidate pools that get
   re-prioritized after each downstream integration report (3.8 through 3.11
   came out of one).
 - **Evidence before implementation.** Each milestone is finalized in a design
@@ -150,6 +151,11 @@ releases do not re-derive them:
   mount prefix wins regardless of registration order.
 
 ### v3.12 — Observability that scales
+
+**Released 2026-12-20** [3.12.0 scope, API and acceptance tests](docs/superpowers/specs/2026-12-20-desirable-v3.12-design.md).
+
+Final response accounting covers rendered errors, panics and upgrades.
+Route metrics, trace correlation and shared limits are opt-in.
 
 Theme: *one request record that fits a multi-service deployment.*
 
@@ -294,7 +300,7 @@ the public `SessionData.created` field, so its move to `time` waits for 4.0.
 | Tower `Layer` / `Service` interop | Deferred — optional feature at most, never a default dependency |
 | Multi-range responses | Deferred — single range covers seeking and resumable downloads; `multipart/byteranges` adds parsing for rare clients |
 | Directory listing (autoindex) | Declined by default — exposes file names; revisit only as an explicit opt-in |
-| Redis-backed sessions / rate limits | The trait ships in the framework (3.12); the backend implementation stays downstream |
+| Redis-backed sessions / rate limits | SessionStore already exists. RateLimitStore is implemented for 3.12. Backend implementations stay downstream |
 | Framework-level fix for `?` in anonymous closures | Rust inference limitation; named-fn guidance stands |
 | Strong content-hash ETags by default | Optional since 2.2; weak validator remains default |
 

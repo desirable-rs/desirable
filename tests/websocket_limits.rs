@@ -20,6 +20,8 @@ async fn oversized_message_closes_the_connection_with_1009() {
   let handler_saw_capacity = Arc::new(AtomicBool::new(false));
 
   let mut app = Router::new();
+  let metrics = desirable::Metrics::new().with_route_metrics();
+  app.with(metrics.clone());
   let flag = Arc::clone(&handler_saw_capacity);
   app.websocket_with(
     "/ws",
@@ -46,6 +48,8 @@ async fn oversized_message_closes_the_connection_with_1009() {
   let (mut ws, _response) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.addr()))
     .await
     .unwrap();
+  assert_eq!(metrics.route_snapshots()[0].responses, [1, 0, 0, 0, 0]);
+  assert_eq!(metrics.snapshot().server_errors, 0);
   ws.send(Message::Text("x".repeat(BIG).into()))
     .await
     .unwrap();

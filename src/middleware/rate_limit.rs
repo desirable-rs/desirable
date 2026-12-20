@@ -1,143 +1,252 @@
-use crate::{Middleware, Next, Request, Response, Result};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::panic::RefUnwindSafe;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Default cap on the number of tracked client buckets. When exceeded,
-/// idle buckets are evicted first, then the least-recently-active client.
-const DEFAULT_MAX_BUCKETS: usize = 65_536;
+use hyper::{StatusCode, header};
 
-/// A bucket idle longer than this is evicted when the map is at capacity.
+use crate::{AnyResult, Middleware, Next, Request, Response, Result};
+
+const DEFAULT_MAX_BUCKETS: usize = 65_536;
 const BUCKET_IDLE_SECS: u64 = 60;
 
-/// A per-client token bucket.
-#[derive(Debug)]
+/// A quota namespace within one store. Use stable identifiers, never raw credentials.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum RateLimitKey {
+  /// Client address resolved using the server's trusted proxy policy.
+  Ip(IpAddr),
+  /// Application-defined identifier.
+  Custom(String),
+  /// No custom identifier or peer address available.
+  Anonymous,
+}
+
+/// Token bucket settings passed to a store on each acquisition.
+#[derive(Clone, Copy, Debug)]
+pub struct RateLimitPolicy {
+  /// Maximum burst size.
+  pub capacity: u64,
+  /// Tokens replenished per second.
+  pub refill_per_sec: f64,
+}
+
+/// Outcome of a single atomic acquisition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateLimitDecision {
+  /// One token was consumed.
+  Allow,
+  /// Bucket exhausted. Suggest a delay before the next attempt.
+  Deny(Duration),
+}
+
+/// A shared quota namespace. Use separate stores for unrelated policies.
+/// Adapters are responsible for deadlines, expiry and a consistent clock.
+/// Shared adapters must be unwind-safe so existing RateLimit users can
+/// continue to recover from panics without changing trait bounds.
+#[async_trait::async_trait]
+pub trait RateLimitStore: Send + Sync + RefUnwindSafe {
+  /// Atomically refill and attempt to consume one token. Return an error
+  /// on backend failure to stop the request with a generic 503.
+  async fn acquire(
+    &self,
+    key: &RateLimitKey,
+    policy: RateLimitPolicy,
+  ) -> AnyResult<RateLimitDecision>;
+}
+
 struct Bucket {
   tokens: f64,
   last_refill: Instant,
 }
 
-/// In-memory, per-client-IP rate limiting middleware using token buckets.
-///
-/// Each client IP gets a bucket with `capacity` tokens, refilled at
-/// `refill_per_sec` tokens per second. A request consumes one token; when the
-/// bucket is empty, the client receives `429 Too Many Requests` with a
-/// `Retry-After: 1` header.
-///
-/// The state is process-local: it does not survive restarts and is not
-/// shared between instances. Buckets are keyed on
-/// [`Request::client_ip`](crate::Request::client_ip), which honors
-/// `X-Forwarded-For` only from proxies declared via
-/// [`Server::trusted_proxies`](crate::Server::trusted_proxies).
-///
-/// # Example
+/// Bounded process-local token buckets. Share one Arc between servers to
+/// enforce a single quota within a process.
+pub struct MemoryRateLimitStore {
+  max_buckets: usize,
+  state: Mutex<HashMap<RateLimitKey, Bucket>>,
+}
+
+impl Default for MemoryRateLimitStore {
+  fn default() -> Self {
+    Self {
+      max_buckets: DEFAULT_MAX_BUCKETS,
+      state: Mutex::default(),
+    }
+  }
+}
+
+impl MemoryRateLimitStore {
+  fn take(&self, key: RateLimitKey, policy: RateLimitPolicy) -> RateLimitDecision {
+    let mut state = self.state.lock().expect("rate limit mutex poisoned");
+    let now = Instant::now();
+    if state.len() >= self.max_buckets && !state.contains_key(&key) {
+      let idle = Duration::from_secs(BUCKET_IDLE_SECS);
+      state.retain(|_, bucket| now.duration_since(bucket.last_refill) <= idle);
+      if state.len() >= self.max_buckets
+        && let Some(oldest) = state
+          .iter()
+          .min_by_key(|(_, b)| b.last_refill)
+          .map(|(k, _)| k.clone())
+      {
+        state.remove(&oldest);
+      }
+    }
+    let capacity = policy.capacity as f64;
+    let bucket = state.entry(key).or_insert(Bucket {
+      tokens: capacity,
+      last_refill: now,
+    });
+    let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+    bucket.tokens = (bucket.tokens + elapsed * policy.refill_per_sec).min(capacity);
+    bucket.last_refill = now;
+    if bucket.tokens >= 1.0 {
+      bucket.tokens -= 1.0;
+      RateLimitDecision::Allow
+    } else {
+      let delay = Duration::try_from_secs_f64((1.0 - bucket.tokens) / policy.refill_per_sec)
+        .unwrap_or(Duration::from_secs(1));
+      RateLimitDecision::Deny(delay)
+    }
+  }
+}
+
+#[async_trait::async_trait]
+impl RateLimitStore for MemoryRateLimitStore {
+  async fn acquire(
+    &self,
+    key: &RateLimitKey,
+    policy: RateLimitPolicy,
+  ) -> AnyResult<RateLimitDecision> {
+    Ok(self.take(key.clone(), policy))
+  }
+}
+
+type KeyFn = dyn Fn(&Request) -> Option<String> + Send + Sync + RefUnwindSafe;
+
+/// Token bucket middleware. Defaults to process-local buckets keyed on
+/// [`Request::client_ip`] and a static 429 with Retry-After of one second.
+/// Without a custom key, requests with no peer address bypass the limiter.
 ///
 /// ```rust
-/// # use desirable::Router;
-/// use desirable::RateLimit;
-///
+/// use desirable::{Router, RateLimit};
 /// let mut router = Router::new();
 /// router.with(RateLimit::per_second(100));
-/// // or: RateLimit::new(200, 50.0) — burst of 200, refilling 50/s
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RateLimit {
-  capacity: f64,
-  refill_per_sec: f64,
-  max_buckets: usize,
-  state: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
+  policy: RateLimitPolicy,
+  local: Arc<MemoryRateLimitStore>,
+  store: Option<Arc<dyn RateLimitStore>>,
+  key: Option<Arc<KeyFn>>,
+}
+
+impl std::fmt::Debug for RateLimit {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("RateLimit")
+      .field("policy", &self.policy)
+      .finish_non_exhaustive()
+  }
 }
 
 impl RateLimit {
-  /// Creates a limiter with a burst capacity of `per_second` requests and a
-  /// refill rate of `per_second` tokens per second.
+  /// Use the same burst size and per-second refill rate.
   #[must_use]
   pub fn per_second(per_second: u32) -> Self {
     Self::new(u64::from(per_second), f64::from(per_second))
   }
 
-  /// Creates a limiter with an explicit burst capacity and refill rate.
+  /// Configure burst capacity and refill rate in tokens per second.
   #[must_use]
   pub fn new(capacity: u64, refill_per_sec: f64) -> Self {
     Self {
-      capacity: capacity as f64,
-      refill_per_sec,
-      max_buckets: DEFAULT_MAX_BUCKETS,
-      state: Arc::new(Mutex::new(HashMap::new())),
+      policy: RateLimitPolicy {
+        capacity,
+        refill_per_sec,
+      },
+      local: Arc::default(),
+      store: None,
+      key: None,
     }
   }
 
-  /// Attempts to take one token for `ip`. Returns `false` when the client is
-  /// over the limit.
+  /// Share quota decisions with other instances. Store failures produce 503.
+  #[must_use]
+  pub fn with_store(mut self, store: Arc<dyn RateLimitStore>) -> Self {
+    self.store = Some(store);
+    self
+  }
+
+  /// Select an application key. None falls back to client IP and then
+  /// a shared anonymous bucket. Prefer verified tenant or account IDs.
+  #[must_use]
+  pub fn key_by(
+    mut self,
+    key: impl Fn(&Request) -> Option<String> + Send + Sync + RefUnwindSafe + 'static,
+  ) -> Self {
+    self.key = Some(Arc::new(key));
+    self
+  }
+
+  fn select(&self, req: &Request) -> Option<RateLimitKey> {
+    if let Some(key) = &self.key {
+      return Some(
+        key(req)
+          .map(RateLimitKey::Custom)
+          .or_else(|| req.client_ip().map(RateLimitKey::Ip))
+          .unwrap_or(RateLimitKey::Anonymous),
+      );
+    }
+    req.client_ip().map(RateLimitKey::Ip)
+  }
+
   fn try_acquire(&self, ip: &IpAddr) -> bool {
-    let now = Instant::now();
-    let mut state = self.state.lock().expect("rate limit mutex poisoned");
-    if state.len() >= self.max_buckets {
-      // At capacity: first drop idle buckets (clients not seen within the
-      // eviction window — a global clear() here would let an attacker flush
-      // everyone by pinning the map). If still full, evict the single
-      // least-recently-active client, keeping a hard cap on memory.
-      let idle_cutoff = Duration::from_secs(BUCKET_IDLE_SECS);
-      let stale: Vec<IpAddr> = state
-        .iter()
-        .filter(|(_, bucket)| now.duration_since(bucket.last_refill) > idle_cutoff)
-        .map(|(ip, _)| *ip)
-        .collect();
-      for ip in stale {
-        state.remove(&ip);
-      }
-      if state.len() >= self.max_buckets
-        && let Some(oldest) = state
-          .iter()
-          .min_by_key(|(_, bucket)| bucket.last_refill)
-          .map(|(ip, _)| *ip)
-      {
-        state.remove(&oldest);
-      }
-    }
-    let bucket = state.entry(*ip).or_insert(Bucket {
-      tokens: self.capacity,
-      last_refill: now,
-    });
-    let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-    bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-    bucket.last_refill = now;
-    if bucket.tokens >= 1.0 {
-      bucket.tokens -= 1.0;
-      true
-    } else {
-      false
-    }
+    self.local.take(RateLimitKey::Ip(*ip), self.policy) == RateLimitDecision::Allow
   }
 }
 
 #[async_trait::async_trait]
 impl Middleware for RateLimit {
   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
-    let allowed = match req.client_ip() {
-      Some(ip) => self.try_acquire(&ip),
-      // No peer address (e.g. direct Request construction): don't limit.
-      None => true,
+    let Some(key) = self.select(&req) else {
+      return next.run(req).await;
     };
-
-    if !allowed {
-      // The 429 path is the one that gets hammered under load, so it is
-      // allocation-free: static body, static Retry-After.
-      let mut response =
-        Response::static_text(hyper::StatusCode::TOO_MANY_REQUESTS, "too many requests");
-      response.set_header(
-        hyper::header::RETRY_AFTER,
-        hyper::header::HeaderValue::from_static("1"),
-      );
+    let decision = if let Some(store) = &self.store {
+      match store.acquire(&key, self.policy).await {
+        Ok(decision) => decision,
+        Err(_) => {
+          return Ok(Response::static_text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service unavailable",
+          ));
+        }
+      }
+    } else if let RateLimitKey::Ip(ip) = key {
+      if self.try_acquire(&ip) {
+        RateLimitDecision::Allow
+      } else {
+        RateLimitDecision::Deny(Duration::from_secs(1))
+      }
+    } else {
+      self.local.take(key, self.policy)
+    };
+    if let RateLimitDecision::Deny(delay) = decision {
+      let mut response = Response::static_text(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+      let seconds = delay
+        .as_secs()
+        .saturating_add(u64::from(delay.subsec_nanos() > 0))
+        .max(1);
+      let value = if seconds == 1 {
+        header::HeaderValue::from_static("1")
+      } else {
+        header::HeaderValue::from(seconds)
+      };
+      response.set_header(header::RETRY_AFTER, value);
       return Ok(response);
     }
-
     next.run(req).await
   }
 }
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -181,14 +290,21 @@ mod tests {
   #[test]
   fn test_bucket_map_caps_at_capacity_with_lru_eviction() {
     let mut limiter = RateLimit::per_second(1);
-    limiter.max_buckets = 8;
+    Arc::get_mut(&mut limiter.local).unwrap().max_buckets = 8;
     for i in 0..64u32 {
       let ip: IpAddr = format!("10.0.0.{i}").parse().unwrap();
       let _ = limiter.try_acquire(&ip);
     }
     // Hard cap enforced by LRU eviction; the newest client survives.
-    assert_eq!(limiter.state.lock().unwrap().len(), 8);
+    assert_eq!(limiter.local.state.lock().unwrap().len(), 8);
     let last: IpAddr = "10.0.0.63".parse().unwrap();
-    assert!(limiter.state.lock().unwrap().contains_key(&last));
+    assert!(
+      limiter
+        .local
+        .state
+        .lock()
+        .unwrap()
+        .contains_key(&RateLimitKey::Ip(last))
+    );
   }
 }
