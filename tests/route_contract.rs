@@ -44,3 +44,124 @@ async fn legacy_patterns_and_conflict_resolution() {
   assert!(miss.header_str("allow").unwrap().contains("GET"));
   server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn precedence_and_allow_are_stable_across_registration_orders() {
+  for order in [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ] {
+    let mut app = Router::new();
+    for kind in order {
+      match kind {
+        0 => app.get("/items/me", |_| async { "literal" }),
+        1 => app.get("/items/:id", |r: Request| async move { r.param_str("id") }),
+        _ => app.get("/items/*tail", |_| async { "wildcard" }),
+      };
+    }
+    app.post("/items/:id", |_| async { "posted" });
+    app.head("/items/me", |_| async { (204u16, "") });
+    let server = TestServer::spawn(app).await;
+    for (path, body) in [
+      ("/items/me", "literal"),
+      ("/items/me/", "literal"),
+      ("/items/42", "42"),
+      ("/items/a/b", "wildcard"),
+      ("/items/a%2Fb", "a%2Fb"),
+    ] {
+      assert_eq!(server.get(path).await.text(), body, "{order:?} {path}");
+    }
+    for (path, status, allow) in [
+      ("/items/me", 204, "GET, HEAD, POST"),
+      ("/items/42", 200, "GET, POST"),
+    ] {
+      let head = server.request("HEAD", path, None).await;
+      assert_eq!(head.status(), status);
+      assert!(head.bytes().is_empty());
+      let res = server.request("DELETE", path, None).await;
+      assert_eq!(res.status(), 405);
+      assert_eq!(res.header_str("allow"), Some(allow));
+    }
+    assert_eq!(server.get("/unrelated").await.status(), 404);
+    server.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn nested_winner_shadows_only_its_own_captures() {
+  for reverse in [true, false] {
+    let mut app = Router::new();
+    let mut specific = Router::new();
+    specific.get("/items/:id", |r: Request| async move {
+      let p = r.params();
+      assert!(p.find("loser").is_none());
+      format!(
+        "{}:{}:{}",
+        p.find("org").unwrap(),
+        p.find("id").unwrap(),
+        r.uri().query().unwrap()
+      )
+    });
+    let mut broad = Router::new();
+    broad.get("/items/:id", |_| async { "broad" });
+    let pair = [("/org/:org/:id", specific), ("/:loser/:org/:id", broad)];
+    let mut mounts = Vec::from(pair);
+    if reverse {
+      mounts.reverse();
+    }
+    for (prefix, child) in mounts {
+      app.nest(prefix, child);
+    }
+    let server = TestServer::spawn(app).await;
+    for value in [
+      "%E6%9D%B1%E4%BA%AC",
+      "%F0%9F%98%80",
+      "a%2Fb",
+      "a%252Fb",
+      "a+b",
+      "a.b",
+      "%00",
+    ] {
+      let path = format!("/org/acme/outer/items/{value}?x=%2F");
+      assert_eq!(
+        server.get(&path).await.text(),
+        format!("acme:{value}:x=%2F")
+      );
+    }
+    assert_eq!(
+      server.get("/other/team/outer/items/1").await.text(),
+      "broad"
+    );
+    server.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn mount_stripping_uses_the_uri_after_outer_middleware() {
+  use desirable::{Middleware, Next, Result};
+  struct Rewrite;
+  #[async_trait::async_trait]
+  impl Middleware for Rewrite {
+    async fn handle(&self, mut req: Request, next: Next<'_>) -> Result {
+      assert_eq!(req.param_str("org")?, "a");
+      *req.inner.uri_mut() = "/org/longer/inside?new=1".parse().unwrap();
+      next.run(req).await
+    }
+  }
+  let mut child = Router::new();
+  child.get("/inside", |req: Request| async move {
+    format!("{} {}", req.param_str("org").unwrap(), req.uri())
+  });
+  let mut parent = Router::new();
+  parent.with(Rewrite).nest("/org/:org", child);
+  let server = TestServer::spawn(parent).await;
+  assert_eq!(
+    server.get("/org/a/before?old=1").await.text(),
+    "a /inside?new=1"
+  );
+  server.shutdown().await.unwrap();
+}

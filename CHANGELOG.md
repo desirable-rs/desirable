@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.4.0] - 2026-12-20
+
+- Capture parameters only for the winning mount and skip redundant method
+  lookups on 404 and 405 responses. Preserve URI rewrites by middleware.
+- Extend routing tests for precedence, nested captures, encoded paths,
+  Unicode, HEAD fallback and Allow ordering.
+- Add a loopback HTTP benchmark and isolated matcher comparisons. The
+  shipped matcher, route grammar and public parameter type stay unchanged.
+
 ## [4.3.0] - 2026-12-20
 
 - Add `Request::spawn_tracked` for jobs that share the listener's shutdown
@@ -1453,6 +1462,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[4.4.0]: https://github.com/desirable-rs/desirable/compare/v4.3.0...v4.4.0
 [4.3.0]: https://github.com/desirable-rs/desirable/compare/v4.2.0...v4.3.0
 [4.2.0]: https://github.com/desirable-rs/desirable/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/desirable-rs/desirable/compare/v4.0.1...v4.1.0

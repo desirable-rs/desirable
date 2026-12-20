@@ -16,7 +16,7 @@ name = "desirable"
 publish = true # no accidents while in dev
 readme = "README.md"
 repository = "https://github.com/desirable-rs/desirable"
-version = "4.3.0"
+version = "4.4.0"
 
 include = [
   "Cargo.toml",
@@ -69,6 +69,10 @@ harness = false
 
 [[bench]]
 name = "middleware_overhead"
+harness = false
+
+[[bench]]
+name = "routing"
 harness = false
 
 [features]

@@ -6,13 +6,13 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-20, against 4.3.0.
+Last updated 2026-12-20, against 4.4.0.
 
 ## Next releases on 4.x
 
 [4.2.0](https://github.com/desirable-rs/desirable/releases/tag/v4.2.0)
 passed [all six CI jobs](https://github.com/desirable-rs/desirable/actions/runs/50603857367).
-Version 4.3.0 extends graceful shutdown to application tasks. Routing
+Version 4.4.0 reduces allocation during nested dispatch and method lookup. Routing
 experiments stay separate from shipped code until the compatibility and
 performance gates are met. Revisit priorities after each release.
 
@@ -22,7 +22,7 @@ performance gates are met. Revisit priorities after each release.
 | 4.1.0 | P1 | Protect handlers from concurrent overload | Released |
 | 4.2.0 | P1 | Correlate access logs with final status and route metrics | Released |
 | 4.3.0 | P2 | Drain request-started tasks during shutdown | Released |
-| 4.4.0 | P1 | Freeze routing behavior and benchmark dispatch | Expand socket tests and measure allocations |
+| 4.4.0 | P1 | Freeze routing behavior and benchmark dispatch | Released |
 | 4.5.0 | P1 | Evaluate a maintainable dynamic matcher | Compare the private prototype and matchit against the baseline |
 | 5.0.0 | Conditional | Own public path parameters | Require an approved backend and a migration guide |
 
@@ -68,13 +68,11 @@ listeners. The README demonstrates one bounded cache cleanup job.
 
 ### 4.4.0 — Routing contracts and measurement
 
-The [dependency review](docs/dependency-review-4.2.md) identified five
-matcher differences and a public parameter type tied to route-recognizer.
-The initial [contract tests](tests/route_contract.rs) and
-[private adapter](src/router/matcher.rs) are in place. Extend generated
-coverage to registration permutations, nested shadowing, encoded paths,
-and arbitrary UTF-8. Measure allocation counts and end-to-end latency for
-hits, misses and 405 responses using the same workloads for each candidate.
+The [contract tests](tests/route_contract.rs) cover registration order,
+nested shadowing, URI rewriting and wire encoding. The [HTTP measurements](docs/superpowers/specs/2026-12-20-desirable-v4.4-design.md)
+show fewer allocation calls for misses, method mismatches and mounts.
+Both experimental matchers reduced allocations on dynamic routes. Neither
+showed a consistent latency advantage in the initial run.
 
 ### 4.5.0 — Backend decision
 
@@ -160,6 +158,7 @@ If a recipe suffices, publish the recipe and leave this version unassigned.
 | 4.1.0 | Overload protection | ConcurrencyLimit with shared capacity, immediate 503 responses and configurable Retry-After |
 | 4.2.0 | Structured access logs | Route templates, final response status, cancellation events, optional correlation IDs and shared completion timing with metrics |
 | 4.3.0 | Tracked background tasks | Listener-scoped jobs, shared drain deadline, private matcher adapter and reduced parameter copying |
+| 4.4.0 | Routing contracts and measurement | Deferred mount captures, fewer method probes and loopback dispatch benchmarks |
 
 ## Historical baseline at 3.11
 

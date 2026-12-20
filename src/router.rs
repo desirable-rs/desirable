@@ -170,55 +170,47 @@ impl MountPattern {
     }
   }
 
-  /// Matches the pattern against the leading segments of `path`.
-  ///
-  /// Returns the remaining path (always starting with `/`, or exactly `/`
-  /// when the pattern consumes the whole path) and the parameters captured by
-  /// `:param` segments. A `:param` segment never matches an empty segment.
-  fn match_path<'a>(&self, path: &'a str) -> Option<(&'a str, Params)> {
-    let mut params = Params::new();
-    if self.segments.is_empty() {
-      // Root mount: the child receives the whole path (never empty).
-      return Some((if path.is_empty() { "/" } else { path }, params));
-    }
-    let segments = path_segments(path);
-    if segments.len() < self.segments.len() {
-      return None;
-    }
-    for (segment, &(_, value)) in self.segments.iter().zip(&segments) {
+  fn rank(&self) -> (usize, usize) {
+    (self.segments.len(), self.literal_count)
+  }
+
+  // Check only the prefix. No segment vector or parameter map for losing mounts.
+  fn remainder<'a>(&self, path: &'a str) -> Option<&'a str> {
+    let mut rest = path;
+    for segment in &self.segments {
+      if rest.is_empty() {
+        return None;
+      }
+      // OPTIONS * has no leading slash.
+      let body = rest.strip_prefix('/').unwrap_or(rest);
+      let end = body.find('/').unwrap_or(body.len());
+      let value = &body[..end];
       match segment {
-        MountSegment::Literal(literal) => {
-          if literal != value {
-            return None;
-          }
-        }
-        MountSegment::Param(name) => {
-          if value.is_empty() {
-            return None;
-          }
-          params.insert(name.clone(), value.to_string());
+        MountSegment::Literal(literal) if literal != value => return None,
+        MountSegment::Param(_) if value.is_empty() => return None,
+        _ => {}
+      }
+      rest = &body[end..];
+    }
+    Some(if rest.is_empty() { "/" } else { rest })
+  }
+
+  // The caller has already checked every segment of this prefix.
+  fn captures(&self, path: &str) -> Params {
+    let mut params = Params::new();
+    if self.literal_count != self.segments.len() {
+      for (segment, value) in self
+        .segments
+        .iter()
+        .zip(path.strip_prefix('/').unwrap_or(path).split('/'))
+      {
+        if let MountSegment::Param(name) = segment {
+          params.insert(name.clone(), value.to_owned());
         }
       }
     }
-    let (last_offset, last_value) = segments[self.segments.len() - 1];
-    let consumed = last_offset + last_value.len();
-    let remainder = &path[consumed..];
-    Some((if remainder.is_empty() { "/" } else { remainder }, params))
+    params
   }
-}
-
-/// Splits a path into `(offset, segment)` pairs. The path starts with `/`; a
-/// trailing slash yields a final empty segment.
-fn path_segments(path: &str) -> Vec<(usize, &str)> {
-  let body = path.strip_prefix('/').unwrap_or(path);
-  let base = path.len() - body.len();
-  let mut segments = Vec::new();
-  let mut offset = base;
-  for segment in body.split('/') {
-    segments.push((offset, segment));
-    offset += segment.len() + 1;
-  }
-  segments
 }
 
 /// One mounted sub-application: a compiled prefix pattern plus the endpoint
@@ -263,18 +255,20 @@ fn strip_mount_prefix(req: &mut Request, pattern: &MountPattern) -> Result<()> {
 
   let uri = req.inner.uri();
   let path = uri.path();
-  // The dispatcher selected this mount by matching the same pattern on the
-  // same path, so it matches here too; a miss leaves the URI untouched.
-  let Some((rest, _)) = pattern.match_path(path) else {
+  // Middleware can rewrite the URI between route selection and dispatch.
+  let Some(rest) = pattern.remainder(path) else {
     return Ok(());
   };
-  let rest = rest.to_string();
-  let pq = match uri.query() {
-    Some(query) => format!("{rest}?{query}"),
-    None => rest,
-  };
-  let path_and_query: PathAndQuery = pq
-    .parse()
+  if rest == path {
+    return Ok(());
+  }
+  let mut pq = String::with_capacity(rest.len() + uri.query().map_or(0, |q| q.len() + 1));
+  pq.push_str(rest);
+  if let Some(query) = uri.query() {
+    pq.push('?');
+    pq.push_str(query);
+  }
+  let path_and_query = PathAndQuery::from_maybe_shared(bytes::Bytes::from(pq))
     .map_err(|e| crate::Error::Any(anyhow::anyhow!("invalid nested request path: {e}")))?;
   let mut parts = uri.clone().into_parts();
   parts.path_and_query = Some(path_and_query);
@@ -1262,7 +1256,7 @@ impl Router {
       // respond 405 Method Not Allowed; otherwise fall back to 404.
       let methods = {
         let path = req.uri().path();
-        self.matching_methods(path)
+        self.matching_methods(path, req.method())
       };
       if methods.is_empty() {
         fallback_label = Some("<not_found>");
@@ -1350,21 +1344,16 @@ impl Router {
   /// equal length more literal segments beat `:param` segments; ties keep the
   /// first registered.
   fn lookup_mount(&self, path: &str) -> Option<(&Mount, Params)> {
-    let mut best: Option<(usize, usize, &Mount, Params)> = None;
+    let mut best: Option<&Mount> = None;
     for mount in &self.nested {
-      let Some((_, params)) = mount.pattern.match_path(path) else {
+      if best.is_some_and(|winner| winner.pattern.rank() >= mount.pattern.rank()) {
         continue;
-      };
-      let rank = (mount.pattern.segments.len(), mount.pattern.literal_count);
-      let better = match &best {
-        Some((segments, literals, _, _)) => rank > (*segments, *literals),
-        None => true,
-      };
-      if better {
-        best = Some((rank.0, rank.1, mount, params));
+      }
+      if mount.pattern.remainder(path).is_some() {
+        best = Some(mount);
       }
     }
-    best.map(|(_, _, endpoint, params)| (endpoint, params))
+    best.map(|mount| (mount, mount.pattern.captures(path)))
   }
 
   /// Looks up `method` + `path`: the O(1) static fast map first (exact path,
@@ -1401,7 +1390,7 @@ impl Router {
   /// Returns the HTTP methods whose route tables contain a match for `path`,
   /// sorted for a stable `Allow` header. Tolerates a trailing slash. Static
   /// fast-map hits count as matches too.
-  fn matching_methods(&self, path: &str) -> Vec<hyper::Method> {
+  fn matching_methods(&self, path: &str, failed: &hyper::Method) -> Vec<hyper::Method> {
     let trimmed = path.strip_suffix('/').filter(|t| !t.is_empty());
     let matches = |table: &Matcher| {
       table.contains(path) || trimmed.is_some_and(|trimmed| table.contains(trimmed))
@@ -1409,6 +1398,10 @@ impl Router {
     let mut methods: Vec<hyper::Method> = self
       .routes
       .iter()
+      // Dispatch already tried this method and HEAD also tried GET.
+      .filter(|(method, _)| {
+        *method != failed && !(failed == hyper::Method::HEAD && **method == hyper::Method::GET)
+      })
       .filter(|(method, table)| {
         let static_hit = self.static_routes.get(method).is_some_and(|t| {
           t.contains_key(path) || trimmed.is_some_and(|trimmed| t.contains_key(trimmed))
@@ -1628,9 +1621,13 @@ mod tests {
     router.get("/only-get", |_| async { "get" });
     router.post("/only-post", |_| async { "post" });
 
-    let methods = router.matching_methods("/only-get");
+    let methods = router.matching_methods("/only-get", &hyper::Method::POST);
     assert_eq!(methods, vec![hyper::Method::GET]);
-    assert!(router.matching_methods("/nope").is_empty());
+    assert!(
+      router
+        .matching_methods("/nope", &hyper::Method::POST)
+        .is_empty()
+    );
   }
 
   #[test]
@@ -1670,21 +1667,32 @@ mod tests {
   #[test]
   fn test_mount_pattern_captures_params_and_remainder() {
     let pattern = MountPattern::parse("/tenants/:id");
-    let (rest, params) = pattern.match_path("/tenants/42/users").unwrap();
+    let rest = pattern.remainder("/tenants/42/users").unwrap();
+    let params = pattern.captures("/tenants/42/users");
     assert_eq!(rest, "/users");
     assert_eq!(params.find("id"), Some("42"));
-    let (rest, params) = pattern.match_path("/tenants/42").unwrap();
+    let rest = pattern.remainder("/tenants/42").unwrap();
+    let params = pattern.captures("/tenants/42");
     assert_eq!(rest, "/");
     assert_eq!(params.find("id"), Some("42"));
-    let (rest, _) = pattern.match_path("/tenants/42/").unwrap();
+    let rest = pattern.remainder("/tenants/42/").unwrap();
     assert_eq!(rest, "/");
-    assert!(pattern.match_path("/tenants").is_none());
-    assert!(pattern.match_path("/tenants/").is_none());
-    assert!(pattern.match_path("/tenants//users").is_none());
+    assert!(pattern.remainder("/tenants").is_none());
+    assert!(pattern.remainder("/tenants/").is_none());
+    assert!(pattern.remainder("/tenants//users").is_none());
     // A root mount keeps the whole path.
-    let (rest, params) = MountPattern::parse("").match_path("/x/y").unwrap();
+    let root = MountPattern::parse("");
+    let rest = root.remainder("/x/y").unwrap();
+    let params = root.captures("/x/y");
     assert_eq!(rest, "/x/y");
     assert!(params.iter().next().is_none());
+  }
+
+  #[test]
+  fn mount_accepts_asterisk_form() {
+    let mount = MountPattern::parse("/:target");
+    assert_eq!(mount.remainder("*"), Some("/"));
+    assert_eq!(mount.captures("*").find("target"), Some("*"));
   }
 
   #[test]

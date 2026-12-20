@@ -982,14 +982,16 @@ desirable = "4"
 ## Performance
 
 The release profile ships with LTO, `opt-level = "z"`, and stripped binaries.
-Default builds pull in 25 dependencies (31 entries including the optional
-`compression`/`websocket`/`tls`/`multipart` feature subtrees — every
-convenience feature is cargo-feature gated, and each gated dependency is
-mature and widely audited). Static routes match in O(1); parameterized routes use
-`route_recognizer`. `cargo bench` runs the router/response microbenchmarks
-plus `middleware_overhead`, which measures the middleware chain's per-layer
-cost (~38 ns/layer — the evidence behind keeping the `dyn Middleware` trait
-in 3.0).
+The default build has 24 direct runtime dependencies. Six more are optional.
+Static paths use an exact-match map. Dynamic paths still use `route-recognizer`.
+Nested routers inspect candidate prefixes without collecting segments and
+materialize captures only for the winning mount.
+
+Run `cargo bench --bench routing` for HTTP/1.1 loopback measurements of
+static and dynamic hits, 404, 405 and nested dispatch. The CSV reports
+allocation calls, requested bytes, p50, p99 and throughput. Both ends of the
+connection run in one process, so these counts include the client. For
+middleware overhead use `cargo bench --bench middleware_overhead`.
 
 ## References
 

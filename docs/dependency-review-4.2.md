@@ -119,6 +119,7 @@ scanned every pattern under a common prefix. It was rejected after the
 Reuse the disposable manifest from the earlier probe.
 
 ```sh
+cp docs/experiments/segment_index.rs "$probe/probe/src/segment_index.rs"
 cp docs/experiments/segment_probe.rs "$probe/probe/src/main.rs"
 cargo +1.88.0 run --quiet --release --manifest-path "$probe/probe/Cargo.toml"
 ```
@@ -144,3 +145,11 @@ current engine returns owned parameters. The benchmark excludes HTTP,
 adapter conversion, peak memory and method probing. The numbers favor
 matchit on common syntax but leave the five semantic gaps unresolved.
 Do not select a production backend from these measurements alone.
+
+## Follow-up during 4.4 development
+
+The 4.3 timings above used borrowed registration data. The shared segment
+index now owns registration strings so it can run inside the HTTP server.
+The standalone comparison still agreed on all 448 cases. See the
+[dispatch comparison](superpowers/specs/2026-12-20-desirable-v4.4-design.md)
+for measurements and the limits of the candidate adapters.
