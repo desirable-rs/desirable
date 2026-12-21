@@ -75,6 +75,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
+    - name: Test the examples workspace
+      run: cargo test --workspace --all-targets
     - name: Check the examples workspace
       run: cargo check --workspace --all-targets
     - name: Clippy on the examples workspace

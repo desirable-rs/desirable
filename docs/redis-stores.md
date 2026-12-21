@@ -6,34 +6,43 @@ and policies into distinct key namespaces. Keep credentials, cookie values
 and session data out of logs. These are adapter recipes, with no driver or
 Redis server required by the framework.
 
-## SessionStore
+## SessionStore and FallibleSessionStore
 
-Implement the trait from [store.rs](../src/session/store.rs). Install the
-adapter with `SessionManager::with_store`. Give every replica the same signing
-key and cookie settings. A server-side cookie holds only a signed ID.
+Production adapters should implement
+[`FallibleSessionStore`](../src/session/store.rs) and install it with
+`SessionManager::with_fallible_store`. The session middleware then fails
+closed. A backend error stops the request with a generic `503` instead of
+starting an anonymous session or reporting a login that was never stored.
+
+Give every replica the same signing key and cookie settings. A server-side
+cookie holds only a signed ID.
 
 | Operation | Adapter behavior |
 | --- | --- |
-| load | GET the ID key, deserialize SessionData and verify the stored ID matches. Return None for a miss, invalid data or backend failure. |
-| save | Store serialized data for legacy callers. Keep any deployment-wide retention cap. |
-| save_with_ttl | Store data and its remaining lifetime together using [SET with PX](https://redis.io/docs/latest/commands/set/). Use positive integer milliseconds. Delete on zero and round positive fractions up. None means no manager deadline. |
-| refresh | Atomically check existence, reject older timestamps and update only accessed plus the remaining TTL. Return false if the update fails. |
-| remove | Delete the ID key. Repeated deletion should be harmless. |
+| load | GET the ID key, deserialize `SessionData` and verify the stored ID matches. Return `Ok(None)` for a miss. Return `Err` for a Redis or decoding failure. |
+| save | Store serialized data and its remaining lifetime together using [SET with PX](https://redis.io/docs/latest/commands/set/). Use positive integer milliseconds. Delete on zero and round positive fractions up. `None` means no deadline. |
+| refresh | Atomically check existence, reject older timestamps and update only `accessed` plus the remaining TTL. Preserve concurrent full writes and never recreate a deleted key. Return `Ok(false)` when the entry no longer exists and `Err` when the backend cannot answer. |
+| remove | Delete the ID key. Repeated deletion is harmless. Return `Err` when Redis cannot confirm the operation. |
 
-For read-only refresh, use a bounded WATCH / GET / MULTI / SET XX PX / EXEC
-transaction on one connection. Deserialize in Rust to compare timestamps
-and preserve the latest application fields. Abort on a missing key. On a
-watch conflict, restart from GET and subtract retry time from the supplied
-TTL. Check the conditional SET result before returning true. A transaction
-must not recreate a key removed by logout. Keep ID rotation and destructive
-operations separate from refresh.
+For read-only refresh, compare and swap the exact stored value. Read and
+decode in Rust, compare the timestamps, update `accessed`, then atomically
+replace the value only when the stored bytes still match. Retry a bounded
+number of times after a concurrent full write. A missing key stays missing,
+so refresh cannot undo logout. Return an error when contention remains
+unresolved rather than pretending that renewal succeeded.
 
-The existing save and remove signatures cannot propagate backend errors.
-Record failures and alert on revocation errors. A failed delete can leave
-a session live. For applications requiring confirmed revocation before
-success, perform a fallible backend operation at the application boundary.
-A concurrent full write also needs application-level coordination with
-logout, such as a revocation marker checked atomically when writing.
+The older [`SessionStore`](../src/session/store.rs) trait and
+`SessionManager::with_store` remain available for compatible in-process
+stores. Its save, refresh and remove signatures cannot propagate backend
+errors. Use `FallibleSessionStore` when revocation or login success must be
+confirmed by an external service.
+
+`SessionLayer` owns the fail-closed ordering. Load errors stop before the
+handler. Save and refresh errors replace the handler response with a generic
+`503` and emit no session cookie. A failed logout or ID-rotation revocation
+returns `503` so the client can retry while the old session is still live.
+Direct manager callers use `SessionManager::try_persist_session` and
+`SessionManager::try_revoke_session`.
 
 ## RateLimitStore
 

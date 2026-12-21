@@ -1,0 +1,7 @@
+.git
+.env
+**/.env
+target
+examples/target
+examples/*/target
+tests/route_oracle/target

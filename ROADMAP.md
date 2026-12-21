@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-21, against 5.5.0.
+Last updated 2026-12-21, against 5.6.0.
 
 ## Release plan
 
@@ -25,7 +25,7 @@ exercises all three APIs with the default feature set.
 | 5.3.0 | P0 | Finish resource lifetimes on failure paths | Released |
 | 5.4.0 | P1 | Measure and protect hot-path performance | Released |
 | 5.5.0 | P2 | Make the public API and documentation more coherent | Released |
-| 5.6.0 | P2 | Validate the production deployment story | Planned |
+| 5.6.0 | P2 | Validate the production deployment story | Released |
 | 6.0.0 | Demand-gated | Remove APIs only when concrete breakage buys real simplicity | Not scheduled |
 
 ### 5.1.0 — Client-facing errors
@@ -107,18 +107,32 @@ start:
 - Add a doctested composition guide and update the composition example and
   README to use the new helpers.
 
-### 5.6.0 and later — engineering depth
+### 5.6.0 — Production deployment and fail-closed sessions
 
-These milestones are intentionally smaller and evidence-driven:
+**Released 2026-12-21**
+[Design](docs/superpowers/specs/2026-12-21-desirable-v5.6-design.md).
 
-| Target | Focus | Entry condition |
-| --- | --- | --- |
-| 5.6.0 | Complete reference application, deployment and upgrade practices | 5.5 API audit passes |
-| 6.0.0 | Breaking simplification | A concrete usage or maintenance cost justifies it |
+- Add `FallibleSessionStore`, `SessionManager::with_fallible_store` and the
+  fallible persistence and revocation methods while retaining the existing
+  `SessionStore` contract.
+- Make `SessionLayer` fail closed with generic `503` responses on load, save,
+  refresh and revocation failures. A load failure runs no handler, and
+  protected output or false success cookies are discarded when persistence
+  cannot be confirmed.
+- Expand the authentication stack into a runnable production reference with
+  separate migration, bootstrap and serving commands, Redis session and quota
+  adapters, dependency probes, protected metrics, blocking password work,
+  request and connection limits and graceful drain settings.
+- Add [deployment](docs/deployment.md) and [upgrade](docs/upgrading.md)
+  guides, an unprivileged container image, opt-in Compose services and
+  examples-workspace tests in CI.
+- Make the token-bucket unit tests deterministic instead of depending on
+  wall-clock sleep scheduling.
 
-Nonessential feature additions stay frozen while these milestones run. Each
-change must identify the real application problem it removes or the measured
-cost it lowers.
+### 6.0.0 and later — engineering depth
+
+Breaking simplification remains demand-gated. Each change must identify the
+real application problem it removes or the maintenance cost it lowers.
 
 ## Previous design decisions
 
@@ -271,6 +285,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 5.3.0 | Failure-path resource ownership | Atomic uploads, safe Unix socket lifecycle, bounded streaming drain, TLS shutdown cancellation and tracked SSE pumps |
 | 5.4.0 | Measured request-path allocations | Compact shared-name Params, inline capture/observer storage, allocation benchmark and thread-local regression budgets |
 | 5.5.0 | API and composition ergonomics | Request helpers, mutable router configuration, `nest_with`, string response headers, test verbs and a doctested composition guide |
+| 5.6.0 | Production deployment and fail-closed sessions | Fallible session storage, generic 503 failure semantics, production auth reference, deployment/upgrade guides and container workflow |
 
 ## Historical baseline at 3.11
 

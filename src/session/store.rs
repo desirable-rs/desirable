@@ -13,6 +13,8 @@
 //!
 //! The trait is object-safe (`Arc<dyn SessionStore>`), so deployments can
 //! swap in a Redis/database implementation without touching the framework.
+//! Remote stores that must propagate outages should implement
+//! [`FallibleSessionStore`] instead.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,7 @@ use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
 use super::data::SessionData;
+use crate::AnyResult;
 
 /// Server-side session storage.
 ///
@@ -56,6 +59,75 @@ pub trait SessionStore: Send + Sync + 'static {
 
   /// Deletes the session with the given ID (revocation).
   async fn remove(&self, id: &str);
+}
+
+/// A server-side session backend that reports infrastructure failures.
+///
+/// Unlike [`SessionStore`], every operation can fail. Use this trait for
+/// Redis, SQL and other remote stores where silently treating a backend
+/// outage as an anonymous or logged-out request would be unsafe.
+///
+/// The session middleware fails closed: a load, save, refresh or revocation
+/// error stops the request with a generic `503 Service Unavailable`. Return
+/// `Ok(None)` from [`Self::load`] only for an unknown, expired or revoked ID,
+/// and `Ok(false)` from [`Self::refresh`] when the entry no longer exists.
+///
+/// # Example
+///
+/// ```rust
+/// use std::time::Duration;
+///
+/// use desirable::session::{OffsetDateTime, SessionData};
+/// use desirable::{AnyResult, FallibleSessionStore};
+///
+/// struct Store;
+///
+/// #[async_trait::async_trait]
+/// impl FallibleSessionStore for Store {
+///   async fn load(&self, _id: &str) -> AnyResult<Option<SessionData>> {
+///     Ok(None)
+///   }
+///
+///   async fn save(&self, _data: &SessionData, _ttl: Option<Duration>) -> AnyResult<()> {
+///     Ok(())
+///   }
+///
+///   async fn refresh(
+///     &self,
+///     _id: &str,
+///     _accessed: OffsetDateTime,
+///     _ttl: Duration,
+///   ) -> AnyResult<bool> {
+///     Ok(false)
+///   }
+///
+///   async fn remove(&self, _id: &str) -> AnyResult<()> {
+///     Ok(())
+///   }
+/// }
+/// ```
+#[async_trait::async_trait]
+pub trait FallibleSessionStore: Send + Sync + 'static {
+  /// Loads the data stored under `id`.
+  ///
+  /// Return `Ok(None)` for an unknown, expired or revoked session. Return an
+  /// error when the backend could not answer authoritatively.
+  async fn load(&self, id: &str) -> AnyResult<Option<SessionData>>;
+
+  /// Persists `data` together with its remaining lifetime.
+  ///
+  /// `None` means no expiry. `Some(Duration::ZERO)` must not leave a live
+  /// entry. A remote store should write the value and deadline atomically.
+  async fn save(&self, data: &SessionData, ttl: Option<Duration>) -> AnyResult<()>;
+
+  /// Atomically advances the access time and expiry of a live entry.
+  ///
+  /// Preserve application data and any concurrent full write. Return
+  /// `Ok(false)` when the entry is missing or expired; never recreate it.
+  async fn refresh(&self, id: &str, accessed: OffsetDateTime, ttl: Duration) -> AnyResult<bool>;
+
+  /// Deletes the session with `id`. Repeated deletion must be harmless.
+  async fn remove(&self, id: &str) -> AnyResult<()>;
 }
 
 /// Default cap on tracked sessions; beyond it, idle sessions are evicted

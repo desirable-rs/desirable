@@ -597,7 +597,12 @@ only the signed session ID while data lives server-side. That enables real
 revocation (destroy deletes the stored entry, so stolen cookies die
 immediately instead of surviving to `max_age`), unbounded session size, and
 (with the built-in in-memory store) invalidation on restart. Implement the
-`SessionStore` trait (load/save/remove) to plug in Redis or a database:
+`SessionStore` trait for an in-process store. Remote stores that must report
+outages implement `FallibleSessionStore` and install it with
+`SessionManager::with_fallible_store`. `SessionLayer` then fails closed on
+load, save, refresh and revocation errors with a generic `503`. A load error
+runs no handler, save and refresh errors discard its response, and failed
+revocation sends no false success cookie:
 
 ```rust
 # use desirable::SessionConfig;
@@ -1090,6 +1095,9 @@ desirable = "5"
 - [CHANGELOG](CHANGELOG.md) — release notes for every version
 - [ROADMAP](ROADMAP.md) — what shipped, what comes next, what is deliberately deferred, and why
 - [Composition guide](docs/composition.md) — `with` vs `route_layer`, `nest` vs `merge`, state and error scope
+- [Deployment guide](docs/deployment.md) — migrations, probes, proxy trust, limits, drain and rollout
+- [Upgrade guide](docs/upgrading.md) — semantic-version policy, preflight checks and safe rollback
+- [Redis adapters](docs/redis-stores.md) — fail-closed sessions and shared rate limits
 - [examples/](examples/) — one focused runnable demo per feature: SSE, sessions, static files, middleware tour, composition/nesting, WebSocket, TLS, uploads
 
 ## Performance

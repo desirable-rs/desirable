@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.6.0] - 2026-12-21
+
+> **Upgrade note** — `FallibleSessionStore` is opt-in. Existing `SessionStore`
+> implementations and `SessionManager::with_store` keep their signatures and
+> behavior. Applications that adopt `with_fallible_store` opt into generic
+> `503` responses when a session backend cannot complete an operation.
+
+- Add `FallibleSessionStore` and `SessionManager::with_fallible_store` for
+  remote session storage that must propagate infrastructure failures.
+- Make `SessionLayer` fail closed. Load failures stop before the handler, save
+  and refresh failures discard protected output, and failed logout or ID
+  rotation emits no success cookie. Backend errors render as generic `503`.
+- Add `SessionManager::try_persist_session` and `try_revoke_session` for
+  direct callers that need the same fallible results.
+- Turn the authentication stack into a production reference with separate
+  `migrate`, `bootstrap-admin` and `serve` commands, startup configuration
+  validation, blocking-pool Argon2 work, fail-closed Redis sessions, atomic
+  Redis quotas, dependency readiness checks, protected metrics, structured
+  logs and graceful drain configuration.
+- Add deployment and upgrade guides, an unprivileged multi-stage container
+  image, opt-in Compose application services and an examples-workspace CI
+  test step.
+- Replace real-time sleeps in token-bucket unit tests with deterministic time
+  injection. No core dependency or feature flag changes.
+
 ## [5.5.0] - 2026-12-21
 
 - Add `Request::header_str`, `Request::request_id`, and
@@ -1582,6 +1607,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[5.6.0]: https://github.com/desirable-rs/desirable/compare/v5.5.0...v5.6.0
 [5.5.0]: https://github.com/desirable-rs/desirable/compare/v5.4.0...v5.5.0
 [5.4.0]: https://github.com/desirable-rs/desirable/compare/v5.3.0...v5.4.0
 [5.3.0]: https://github.com/desirable-rs/desirable/compare/v5.2.0...v5.3.0

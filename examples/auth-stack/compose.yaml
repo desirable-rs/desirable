@@ -21,3 +21,56 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+
+  migrate:
+    profiles: ["app"]
+    image: desirable-auth-reference:local
+    build:
+      context: ../..
+      dockerfile: examples/auth-stack/Dockerfile
+    command: ["migrate"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://auth_example:auth_example@postgres:5432/auth_example
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  bootstrap-admin:
+    profiles: ["app"]
+    image: desirable-auth-reference:local
+    build:
+      context: ../..
+      dockerfile: examples/auth-stack/Dockerfile
+    command: ["bootstrap-admin"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://auth_example:auth_example@postgres:5432/auth_example
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  app:
+    profiles: ["app"]
+    image: desirable-auth-reference:local
+    build:
+      context: ../..
+      dockerfile: examples/auth-stack/Dockerfile
+    command: ["serve"]
+    env_file: .env
+    environment:
+      BIND_ADDR: 0.0.0.0:3000
+      DATABASE_URL: postgres://auth_example:auth_example@postgres:5432/auth_example
+      REDIS_URL: redis://redis:6379/
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped

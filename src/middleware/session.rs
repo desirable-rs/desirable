@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use tracing::debug;
 
-use crate::session::{Session, SessionManager};
+use crate::session::{Session, SessionError, SessionManager};
 use crate::{Middleware, Next, Request, Result};
 
 /// A cloneable handle to the request's session, shared between the
@@ -57,6 +57,11 @@ impl Deref for SessionHandle {
 /// (signature mismatch) is logged and replaced with a fresh session rather
 /// than failing the request.
 ///
+/// With a [`FallibleSessionStore`](crate::FallibleSessionStore), backend
+/// failures stop the request with a generic `503`. A load error prevents the
+/// handler from running. Save and refresh errors replace its response. Logout
+/// and ID rotation do not report success when revocation fails.
+///
 /// # Example
 ///
 /// ```rust
@@ -97,6 +102,9 @@ impl Middleware for SessionLayer {
     let loaded = match self.manager.get_cookie_value_str(req.inner.headers()) {
       Some(cookie) => match self.manager.read_session(cookie).await {
         Ok(session) => session,
+        Err(err) if matches!(err, crate::Error::Session(SessionError::Backend(_))) => {
+          return Err(err);
+        }
         Err(err) => {
           debug!(%err, "session cookie rejected, starting a fresh session");
           None
@@ -121,28 +129,29 @@ impl Middleware for SessionLayer {
     // A regenerated ID revokes the entry the request arrived with (the
     // potentially-fixated pre-login session). The lock is dropped (via a
     // snapshot) before awaiting the store, so the future stays Send.
-    if let Ok(res) = &mut response {
-      let snapshot = {
-        let session = persist.lock().expect("session mutex poisoned");
-        if !session.is_modified() && !session.is_destroyed() && !renew {
-          return response;
-        }
-        session.clone()
-      };
-      if let Some(old) = original_id.as_deref().filter(|id| *id != snapshot.id()) {
-        self.manager.revoke_session(old).await;
+    let Ok(res) = &mut response else {
+      return response;
+    };
+    let snapshot = {
+      let session = persist.lock().expect("session mutex poisoned");
+      if !session.is_modified() && !session.is_destroyed() && !renew {
+        return response;
       }
-      let header = if snapshot.is_destroyed() {
-        self.manager.revoke_session(snapshot.id()).await;
-        Some(self.manager.make_deletion_cookie())
-      } else if snapshot.is_modified() {
-        Some(self.manager.persist_session(&snapshot).await)
-      } else {
-        self.manager.renew(snapshot).await
-      };
-      if let Some(header) = header {
-        res.append_header(hyper::header::SET_COOKIE, header);
-      }
+      session.clone()
+    };
+    if let Some(old) = original_id.as_deref().filter(|id| *id != snapshot.id()) {
+      self.manager.try_revoke_session(old).await?;
+    }
+    let header = if snapshot.is_destroyed() {
+      self.manager.try_revoke_session(snapshot.id()).await?;
+      Some(self.manager.make_deletion_cookie())
+    } else if snapshot.is_modified() {
+      Some(self.manager.try_persist_session(&snapshot).await?)
+    } else {
+      self.manager.renew(snapshot).await?
+    };
+    if let Some(header) = header {
+      res.append_header(hyper::header::SET_COOKIE, header);
     }
 
     response

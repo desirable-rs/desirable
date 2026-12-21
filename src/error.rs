@@ -219,6 +219,7 @@ impl Error {
       | Error::InvalidParam { .. }
       | Error::Urlencoded(_)
       | Error::Json(_) => StatusCode::BAD_REQUEST,
+      Error::Session(crate::session::SessionError::Backend(_)) => StatusCode::SERVICE_UNAVAILABLE,
       Error::Spawn(crate::SpawnError::Draining) => StatusCode::SERVICE_UNAVAILABLE,
       Error::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
       Error::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,

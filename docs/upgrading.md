@@ -1,0 +1,114 @@
+# Upgrading desirable
+
+Desirable follows semantic versioning for its public Rust API.
+
+- Patch releases fix defects and documentation without requiring source
+  changes.
+- Minor releases add APIs and may change documented failure-path behavior
+  when the new result is safer. Every such change appears in the changelog
+  with an upgrade note.
+- Major releases may remove or change public types and behavior.
+
+The Rust minimum supported version is declared in `Cargo.toml` and tested in
+CI. Raising it is called out in the release notes.
+
+## Before changing the version
+
+1. Read the changelog entries between the deployed version and the target.
+   Pay particular attention to upgrade notes, MSRV changes and feature flags.
+2. Decide whether to pin the exact version or accept compatible minor
+   updates with a caret requirement.
+3. Update the lockfile for the application, not only for a workspace member.
+4. Keep the previous lockfile and binary available for rollback.
+5. Review `cargo tree -e features` when feature flags changed. A disabled
+   default feature stays disabled across an upgrade.
+
+```sh
+cargo update -p desirable --precise 5.6.0
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo test --all-features
+```
+
+Run the application's own integration tests against real sockets, database
+and cache services. Unit tests alone cannot reveal cookie, proxy, drain or
+session-backend regressions.
+
+## Upgrade behavior in 5.6
+
+`FallibleSessionStore` and `SessionManager::with_fallible_store` are additive.
+Applications using the existing `SessionStore` and `with_store` keep their
+current behavior.
+
+Applications that adopt `FallibleSessionStore` opt into fail-closed handling.
+A session backend error during load, save, refresh or revocation now becomes
+a generic `503 Service Unavailable`. The handler does not run after a load
+failure, protected output is discarded after a refresh failure, and no
+success or replacement cookie is sent when persistence or revocation fails.
+Monitor `503` responses and the server-side session error logs during the
+rollout.
+
+The reference authentication application adds explicit `migrate`,
+`bootstrap-admin` and `serve` commands. Existing deployments that copied the
+old example must run migrations and bootstrap separately before serving.
+`serve` no longer mutates the database schema or an existing administrator
+password.
+
+## Major-version migrations
+
+The repository keeps detailed guides for breaking releases:
+
+- [Desirable 4.x to 5.0](migration-5.md) replaces the public route parameter
+  type with `desirable::Params`.
+- [Desirable 3.x to 4.0](migration-4.md) covers the parameter and response
+  changes from that release.
+
+Update one major version at a time. Compile after each migration, then run
+the full test suite and inspect public helper signatures that name framework
+types.
+
+## Deploy an upgrade
+
+Use a backward-compatible database migration before the application rollout.
+The deployment guide describes the full expand and contract sequence.
+
+1. Run the migration job and verify its result.
+2. Deploy one new replica with the new configuration.
+3. Check liveness, readiness, authentication, error rate and latency.
+4. Drain old replicas through the configured readiness notice.
+5. Observe the new version through a complete traffic cycle.
+6. Remove old schema or configuration in a later release.
+
+Keep old and new replicas compatible during the overlap. A signing-key change,
+cookie format change, serialized session change or stricter proxy rule can
+break requests that reach the wrong replica even when both binaries start
+successfully.
+
+## Roll back safely
+
+Stop the rollout first, then restore the previous artifact and configuration.
+Keep the readiness notice and drain timeout in effect during rollback so
+connections finish normally.
+
+Application rollback requires a schema that the previous version can still
+read and write. A destructive migration is not reversible by replacing the
+binary. Restore data from a verified backup or run a separately tested
+down-migration with its own compatibility checks.
+
+After rollback, inspect session revocation, rate-limit counters and audit
+logs. State written by the newer version may still be present even when the
+old binary is running.
+
+## Upgrade checklist
+
+- [ ] Read every intervening changelog entry and upgrade note.
+- [ ] Confirm the toolchain satisfies the declared MSRV.
+- [ ] Review feature flags and the resolved dependency tree.
+- [ ] Run default and all-feature tests plus application socket tests.
+- [ ] Keep a previous artifact and lockfile for rollback.
+- [ ] Apply additive migrations as a separate job.
+- [ ] Validate new configuration before removing old configuration.
+- [ ] Roll out one replica and verify probes and critical requests.
+- [ ] Drain old replicas with enough readiness notice and timeout.
+- [ ] Delay destructive cleanup until the rollback window closes.

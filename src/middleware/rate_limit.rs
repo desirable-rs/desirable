@@ -80,8 +80,11 @@ impl Default for MemoryRateLimitStore {
 
 impl MemoryRateLimitStore {
   fn take(&self, key: RateLimitKey, policy: RateLimitPolicy) -> RateLimitDecision {
+    self.take_at(key, policy, Instant::now())
+  }
+
+  fn take_at(&self, key: RateLimitKey, policy: RateLimitPolicy, now: Instant) -> RateLimitDecision {
     let mut state = self.state.lock().expect("rate limit mutex poisoned");
-    let now = Instant::now();
     if state.len() >= self.max_buckets && !state.contains_key(&key) {
       let idle = Duration::from_secs(BUCKET_IDLE_SECS);
       state.retain(|_, bucket| now.duration_since(bucket.last_refill) <= idle);
@@ -257,36 +260,65 @@ mod tests {
   fn test_token_bucket_enforces_capacity() {
     let limiter = RateLimit::per_second(3);
     let ip: IpAddr = "10.0.0.1".parse().unwrap();
+    let key = RateLimitKey::Ip(ip);
+    let now = Instant::now();
 
-    assert!(limiter.try_acquire(&ip));
-    assert!(limiter.try_acquire(&ip));
-    assert!(limiter.try_acquire(&ip));
-    // Bucket exhausted within the same instant.
-    assert!(!limiter.try_acquire(&ip));
+    for _ in 0..3 {
+      assert_eq!(
+        limiter.local.take_at(key.clone(), limiter.policy, now),
+        RateLimitDecision::Allow
+      );
+    }
+    assert!(matches!(
+      limiter.local.take_at(key, limiter.policy, now),
+      RateLimitDecision::Deny(_)
+    ));
   }
 
   #[test]
   fn test_token_bucket_refills_over_time() {
     let limiter = RateLimit::new(1, 1000.0); // refills 1000 tokens/sec
     let ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let key = RateLimitKey::Ip(ip);
+    let now = Instant::now();
 
-    assert!(limiter.try_acquire(&ip));
-    assert!(!limiter.try_acquire(&ip));
-    // Wait long enough for ~10 tokens to accumulate.
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    assert!(limiter.try_acquire(&ip));
+    assert_eq!(
+      limiter.local.take_at(key.clone(), limiter.policy, now),
+      RateLimitDecision::Allow
+    );
+    assert!(matches!(
+      limiter.local.take_at(key.clone(), limiter.policy, now),
+      RateLimitDecision::Deny(_)
+    ));
+    assert_eq!(
+      limiter.local.take_at(
+        key,
+        limiter.policy,
+        now + std::time::Duration::from_millis(10),
+      ),
+      RateLimitDecision::Allow
+    );
   }
 
   #[test]
   fn test_clients_are_isolated() {
     let limiter = RateLimit::per_second(1);
-    let a: IpAddr = "10.0.0.3".parse().unwrap();
-    let b: IpAddr = "10.0.0.4".parse().unwrap();
+    let a = RateLimitKey::Ip("10.0.0.3".parse().unwrap());
+    let b = RateLimitKey::Ip("10.0.0.4".parse().unwrap());
+    let now = Instant::now();
 
-    assert!(limiter.try_acquire(&a));
-    assert!(!limiter.try_acquire(&a));
-    // Client b is unaffected by client a's exhaustion.
-    assert!(limiter.try_acquire(&b));
+    assert_eq!(
+      limiter.local.take_at(a.clone(), limiter.policy, now),
+      RateLimitDecision::Allow
+    );
+    assert!(matches!(
+      limiter.local.take_at(a, limiter.policy, now),
+      RateLimitDecision::Deny(_)
+    ));
+    assert_eq!(
+      limiter.local.take_at(b, limiter.policy, now),
+      RateLimitDecision::Allow
+    );
   }
 
   #[test]

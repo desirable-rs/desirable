@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 
 use super::config::SessionConfig;
 use super::error::SessionError;
-use super::store::SessionStore;
+use super::store::{FallibleSessionStore, SessionStore};
 use super::{Session, SessionData};
 use crate::Result;
 
@@ -25,6 +25,12 @@ struct Window {
 
 fn elapsed(now: OffsetDateTime, start: OffsetDateTime) -> Duration {
   (now - start).try_into().unwrap_or_default()
+}
+
+#[derive(Clone)]
+enum Store {
+  Infallible(Arc<dyn SessionStore>),
+  Fallible(Arc<dyn FallibleSessionStore>),
 }
 
 /// Manages session creation, reading, and cookie generation.
@@ -90,14 +96,14 @@ pub struct SessionManager {
   deletion_cookie: std::sync::OnceLock<http::HeaderValue>,
   /// Server-side session storage. When set, cookies carry only the signed
   /// session ID and data lives in the store (revocable, unbounded size).
-  store: Option<Arc<dyn SessionStore>>,
+  store: Option<Store>,
 }
 
 impl std::fmt::Debug for SessionManager {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("SessionManager")
       .field("config", &self.config)
-      .field("store", &self.store.is_some())
+      .field("store", &self.store_kind())
       .finish()
   }
 }
@@ -203,20 +209,74 @@ impl SessionManager {
       .is_some_and(|w| elapsed(OffsetDateTime::now_utc(), session.accessed()) >= w.renew_after)
   }
 
+  fn store_kind(&self) -> &'static str {
+    match &self.store {
+      None => "none",
+      Some(Store::Infallible(_)) => "infallible",
+      Some(Store::Fallible(_)) => "fallible",
+    }
+  }
+
+  async fn load_store(&self, id: &str) -> Result<Option<SessionData>> {
+    match &self.store {
+      Some(Store::Infallible(store)) => Ok(store.load(id).await),
+      Some(Store::Fallible(store)) => Ok(store.load(id).await.map_err(SessionError::from)?),
+      None => Ok(None),
+    }
+  }
+
+  async fn save_store(&self, data: &SessionData, ttl: Option<Duration>) -> Result<()> {
+    match &self.store {
+      Some(Store::Infallible(store)) => {
+        store.save_with_ttl(data, ttl).await;
+        Ok(())
+      }
+      Some(Store::Fallible(store)) => Ok(store.save(data, ttl).await.map_err(SessionError::from)?),
+      None => Ok(()),
+    }
+  }
+
+  async fn refresh_store(&self, id: &str, accessed: OffsetDateTime, ttl: Duration) -> Result<bool> {
+    match &self.store {
+      Some(Store::Infallible(store)) => Ok(store.refresh(id, accessed, ttl).await),
+      Some(Store::Fallible(store)) => Ok(
+        store
+          .refresh(id, accessed, ttl)
+          .await
+          .map_err(SessionError::from)?,
+      ),
+      None => Ok(true),
+    }
+  }
+
+  async fn remove_store(&self, id: &str) -> Result<()> {
+    match &self.store {
+      Some(Store::Infallible(store)) => {
+        store.remove(id).await;
+        Ok(())
+      }
+      Some(Store::Fallible(store)) => Ok(store.remove(id).await.map_err(SessionError::from)?),
+      None => Ok(()),
+    }
+  }
+
   // A read-only renewal must not overwrite concurrent updates or undo logout.
-  pub(crate) async fn renew(&self, mut session: Session) -> Option<http::HeaderValue> {
+  pub(crate) async fn renew(&self, mut session: Session) -> Result<Option<http::HeaderValue>> {
     let now = OffsetDateTime::now_utc();
-    if self.remaining(&session.inner, now)?.is_zero() {
-      return None;
+    let Some(remaining) = self.remaining(&session.inner, now) else {
+      return Ok(None);
+    };
+    if remaining.is_zero() {
+      return Ok(None);
     }
     session.inner.accessed = now;
-    let ttl = self.remaining(&session.inner, now)?;
-    if let Some(store) = &self.store
-      && !store.refresh(session.id(), now, ttl).await
-    {
-      return None;
+    let Some(ttl) = self.remaining(&session.inner, now) else {
+      return Ok(None);
+    };
+    if !self.refresh_store(session.id(), now, ttl).await? {
+      return Ok(None);
     }
-    Some(self.make_cookie_header(&session))
+    Ok(Some(self.make_cookie_header(&session)))
   }
 
   /// Installs server-side session storage: the cookie carries only the
@@ -237,7 +297,36 @@ impl SessionManager {
   /// ```
   #[must_use]
   pub fn with_store(mut self, store: impl SessionStore) -> Self {
-    self.store = Some(Arc::new(store));
+    self.store = Some(Store::Infallible(Arc::new(store)));
+    self
+  }
+
+  /// Installs a fallible server-side session store.
+  ///
+  /// [`SessionLayer`](crate::SessionLayer) fails closed on backend errors.
+  /// Direct manager callers use [`Self::read_session`] and the `try_*`
+  /// persistence and revocation methods to observe those errors.
+  ///
+  /// ```rust
+  /// # use std::time::Duration;
+  /// # use desirable::session::{OffsetDateTime, SessionData};
+  /// # use desirable::{AnyResult, FallibleSessionStore, SessionConfig, SessionManager};
+  /// # struct Store;
+  /// # #[async_trait::async_trait]
+  /// # impl FallibleSessionStore for Store {
+  /// #   async fn load(&self, _: &str) -> AnyResult<Option<SessionData>> { Ok(None) }
+  /// #   async fn save(&self, _: &SessionData, _: Option<Duration>) -> AnyResult<()> { Ok(()) }
+  /// #   async fn refresh(&self, _: &str, _: OffsetDateTime, _: Duration) -> AnyResult<bool> { Ok(false) }
+  /// #   async fn remove(&self, _: &str) -> AnyResult<()> { Ok(()) }
+  /// # }
+  /// let manager = SessionManager::new(SessionConfig::new(
+  ///   b"your-32-byte-secret-key-here!!!!",
+  /// ))
+  /// .with_fallible_store(Store);
+  /// ```
+  #[must_use]
+  pub fn with_fallible_store(mut self, store: impl FallibleSessionStore) -> Self {
+    self.store = Some(Store::Fallible(Arc::new(store)));
     self
   }
 
@@ -327,13 +416,15 @@ impl SessionManager {
   ///   session still exists in the store
   /// - `Ok(None)` if the cookie is empty, or the session was revoked or
   ///   evicted — the request then starts a fresh session
-  /// - `Err(SessionError)` if the cookie is invalid or tampered
+  /// - `Err(SessionError)` if the cookie is invalid, tampered or expired, or
+  ///   a [`FallibleSessionStore`] cannot answer
   ///
   /// # Errors
   ///
   /// - `SessionError::InvalidCookie` if the cookie format is invalid
   /// - `SessionError::SignatureMismatch` if the signature verification fails
   /// - `SessionError::Serialization` if JSON deserialization fails
+  /// - `SessionError::Backend` if a fallible store cannot complete the load
   ///
   /// # Example
   ///
@@ -381,9 +472,9 @@ impl SessionManager {
       // Store mode: the payload is the bare session ID; the data lives
       // server-side. An unknown ID means the session was revoked, evicted,
       // or the store restarted — start fresh rather than failing.
-      let session_data = if let Some(store) = &self.store {
+      let session_data = if self.store.is_some() {
         let id = std::str::from_utf8(data_bytes).map_err(|_| SessionError::InvalidCookie)?;
-        match store.load(id).await {
+        match self.load_store(id).await? {
           Some(data) => data,
           None => return Ok(None),
         }
@@ -421,7 +512,8 @@ impl SessionManager {
   /// This method does not set any cookie attributes (path, domain, etc.).
   /// Use [`SessionManager::make_cookie_header`] for a complete cookie header.
   /// In store mode, call [`SessionManager::persist_session`] instead — it
-  /// saves to the store *and* returns the complete header.
+  /// saves to the store *and* returns the complete header. Fallible stores
+  /// use [`SessionManager::try_persist_session`].
   ///
   /// # Example
   ///
@@ -456,15 +548,35 @@ impl SessionManager {
   /// returns the complete `Set-Cookie` header value. Rolling policies update
   /// the access time on a snapshot and return a deletion cookie on expiry.
   ///
+  /// This infallible method is retained for [`SessionStore`]. With a
+  /// [`FallibleSessionStore`], use [`Self::try_persist_session`] or
+  /// [`SessionLayer`](crate::SessionLayer) so a backend failure is not hidden.
+  ///
   /// # Arguments
   ///
   /// * `session` - The session to persist
   pub async fn persist_session(&self, session: &Session) -> http::HeaderValue {
+    match self.try_persist_session(session).await {
+      Ok(header) => header,
+      Err(err) => {
+        tracing::error!(%err, "could not persist session");
+        self.make_deletion_cookie()
+      }
+    }
+  }
+
+  /// Saves a modified session and reports backend failures.
+  ///
+  /// Returns a deletion cookie when the session has expired. With a fallible
+  /// store, a failed save returns an error that the session middleware renders
+  /// as a generic `503`.
+  pub async fn try_persist_session(&self, session: &Session) -> Result<http::HeaderValue> {
     let mut updated;
     let now = OffsetDateTime::now_utc();
     let session = if self.window.is_some() {
       if self.remaining(&session.inner, now) == Some(Duration::ZERO) {
-        return self.make_deletion_cookie();
+        self.remove_store(session.id()).await?;
+        return Ok(self.make_deletion_cookie());
       }
       updated = session.clone();
       updated.inner.accessed = now;
@@ -472,12 +584,10 @@ impl SessionManager {
     } else {
       session
     };
-    if let Some(store) = &self.store {
-      store
-        .save_with_ttl(&session.inner, self.remaining(&session.inner, now))
-        .await;
-    }
-    self.make_cookie_header(session)
+    self
+      .save_store(&session.inner, self.remaining(&session.inner, now))
+      .await?;
+    Ok(self.make_cookie_header(session))
   }
 
   /// Deletes the session with the given ID from the configured store —
@@ -488,9 +598,18 @@ impl SessionManager {
   ///
   /// * `id` - The session ID to revoke
   pub async fn revoke_session(&self, id: &str) {
-    if let Some(store) = &self.store {
-      store.remove(id).await;
+    if let Err(err) = self.try_revoke_session(id).await {
+      tracing::error!(%err, "could not revoke session");
     }
+  }
+
+  /// Deletes the session from the configured store and reports backend
+  /// failures.
+  ///
+  /// In client-cookie mode and with an infallible [`SessionStore`], this is
+  /// an infallible no-op or delete exposed through the same result type.
+  pub async fn try_revoke_session(&self, id: &str) -> Result<()> {
+    self.remove_store(id).await
   }
 
   /// Creates a complete Set-Cookie header value for a session.

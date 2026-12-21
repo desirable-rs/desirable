@@ -55,6 +55,14 @@ pub enum SessionError {
   #[error("session signature mismatch")]
   SignatureMismatch,
 
+  /// A server-side session backend could not complete an operation.
+  ///
+  /// The source is retained for server diagnostics. Middleware renders this
+  /// variant as a generic `503 Service Unavailable` so backend details never
+  /// reach the client.
+  #[error("session store error: {0}")]
+  Backend(#[from] anyhow::Error),
+
   /// The session has expired and is no longer valid.
   ///
   /// Sessions automatically expire after their configured maximum age.

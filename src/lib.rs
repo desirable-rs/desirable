@@ -82,7 +82,8 @@ pub use response::Response;
 pub use router::{RouteConflict, Router};
 pub use server::Server;
 pub use session::{
-  MemorySessionStore, Session, SessionConfig, SessionError, SessionManager, SessionStore,
+  FallibleSessionStore, MemorySessionStore, Session, SessionConfig, SessionError, SessionManager,
+  SessionStore,
 };
 pub use sse::{Sse, SseReplay};
 pub use task::SpawnError;
@@ -134,3 +135,11 @@ mod migration_5 {}
 #[cfg(doctest)]
 #[doc = include_str!("../docs/composition.md")]
 mod composition_guide {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../docs/deployment.md")]
+mod deployment_guide {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../docs/upgrading.md")]
+mod upgrading_guide {}
