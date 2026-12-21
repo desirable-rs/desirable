@@ -127,6 +127,14 @@ impl WebSocketLimits {
 
 type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 
+fn origin_allowed(headers: &hyper::HeaderMap, allowed_origin: Option<&str>) -> bool {
+  let mut origins = headers.get_all("origin").iter();
+  origins.next().is_none_or(|origin| {
+    origins.next().is_none()
+      && allowed_origin.is_some_and(|allowed| origin.to_str().ok() == Some(allowed))
+  })
+}
+
 fn too_large() -> Message {
   Message::Close(Some(CloseFrame {
     code: CloseCode::Size,
@@ -254,15 +262,47 @@ impl WebSocketUpgrade {
   /// Validates a request as a WebSocket handshake.
   ///
   /// Requires version 13 and either an HTTP/1.1 GET with Upgrade and
-  /// Sec-WebSocket-Key or an HTTP/2 CONNECT with protocol websocket.
+  /// Sec-WebSocket-Key or an HTTP/2 CONNECT with protocol websocket. Requests
+  /// carrying an `Origin` header are rejected; use
+  /// [`Self::from_request_with_origin`] to allow one trusted browser origin.
   /// Returns a 400 response for an invalid handshake.
   pub fn from_request(req: &Request) -> std::result::Result<Self, Box<Response>> {
+    Self::from_request_with_origin_policy(req, None)
+  }
+
+  /// Validates a WebSocket handshake and allows requests from exactly `origin`.
+  ///
+  /// `origin` must be a single HTTP(S) origin (scheme, host, and optional port,
+  /// with no path). Requests without an `Origin` header, such as native
+  /// WebSocket clients, remain allowed.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `origin` is not a valid HTTP(S) origin.
+  pub fn from_request_with_origin(
+    req: &Request,
+    origin: &str,
+  ) -> std::result::Result<Self, Box<Response>> {
+    assert!(
+      crate::cors::valid_origin(origin),
+      "invalid WebSocket origin"
+    );
+    Self::from_request_with_origin_policy(req, Some(origin))
+  }
+
+  fn from_request_with_origin_policy(
+    req: &Request,
+    allowed_origin: Option<&str>,
+  ) -> std::result::Result<Self, Box<Response>> {
     let bad_request = || {
       Box::new(Response::with_status_code(
         hyper::StatusCode::BAD_REQUEST,
         "expected a websocket upgrade".to_string(),
       ))
     };
+    if !origin_allowed(req.inner.headers(), allowed_origin) {
+      return Err(bad_request());
+    }
     let is_websocket = req
       .header("upgrade")
       .and_then(|v| v.to_str().ok())
@@ -374,6 +414,21 @@ impl WebSocketUpgrade {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn origin_policy_rejects_untrusted_and_ambiguous_origins() {
+    let mut headers = hyper::HeaderMap::new();
+    assert!(origin_allowed(&headers, None));
+    assert!(origin_allowed(&headers, Some("https://app.example")));
+
+    headers.insert("origin", "https://app.example".parse().unwrap());
+    assert!(!origin_allowed(&headers, None));
+    assert!(origin_allowed(&headers, Some("https://app.example")));
+    assert!(!origin_allowed(&headers, Some("https://other.example")));
+
+    headers.append("origin", "https://app.example".parse().unwrap());
+    assert!(!origin_allowed(&headers, Some("https://app.example")));
+  }
 
   #[test]
   fn test_default_limits_match_tungstenite() {

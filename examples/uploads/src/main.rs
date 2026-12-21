@@ -13,7 +13,10 @@
 //! applies — raise it with `Server::body_limit` for big uploads).
 
 use desirable::{Request, Response, Result, Router};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncWriteExt as _;
+
+static NEXT_UPLOAD_ID: AtomicU64 = AtomicU64::new(0);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -40,9 +43,14 @@ async fn main() -> Result<()> {
             saved.push(format!("note={note}"));
           }
           // A file: stream chunks straight to disk.
-          (name, Some(filename)) => {
-            let path = dir.join(format!("{name}-{filename}"));
-            let mut file = tokio::fs::File::create(&path).await?;
+          (_, Some(filename)) => {
+            let id = NEXT_UPLOAD_ID.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("upload-{}-{id}.bin", std::process::id()));
+            let mut file = tokio::fs::OpenOptions::new()
+              .write(true)
+              .create_new(true)
+              .open(&path)
+              .await?;
             let mut written = 0u64;
             while let Some(chunk) = field.chunk().await? {
               file.write_all(&chunk).await?;
