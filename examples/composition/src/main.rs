@@ -32,7 +32,7 @@
 //!   through `?`; `error_handler` reads `err.status()` and `err.public_message()`.
 
 use desirable::{header, http::StatusCode};
-use desirable::{Error, Request, Response, Router, ServeDir, error_msg};
+use desirable::{Error, Request, Response, Router, ServeDir};
 use std::path::Path;
 
 const JSON: &str = "application/json";
@@ -82,51 +82,9 @@ fn spa(name: &str, root: &Path) -> Router {
 /// Builds the composed application. Shared by `main` and the test so the demo
 /// that runs is the demo that is tested.
 fn build_app(root: &Path, pings: u32) -> Router {
-  // The API sub-router keeps its state and its JSON error renderer: both
-  // apply inside `/api` when nested.
-  let mut api = Router::new()
-    .with_state(ApiState {
-      items: ["alpha", "beta", "gamma"],
-    })
-    .error_handler(|err| {
-      Response::builder()
-        .status(err.status())
-        .json(serde_json::json!({ "error": err.public_message() }))
-    });
-  api.get("/items/:id", |req: Request| async move {
-    let state = req
-      .state::<ApiState>()
-      .ok_or_else(|| error_msg("missing ApiState"))?;
-    let id: usize = req.param("id")?;
-    let item = state
-      .items
-      .get(id)
-      .ok_or_else(|| Error::with_status(StatusCode::NOT_FOUND, format!("no item {id}")))?;
-    let response = match req.preferred_media_type(&[JSON, HTML]) {
-      Some(JSON) => Response::json(serde_json::json!({ "id": id, "name": item })),
-      // The demo names are fixed literals. Escape any untrusted HTML content.
-      Some(HTML) => Response::html(format!("<h1>{item}</h1>")),
-      _ => Response::with_status(406, "Expected JSON or HTML".into())?,
-    };
-    Ok::<Response, Error>(response.vary(header::ACCEPT))
-  });
-  api.post("/items", |_req: Request| async {
-    Err::<Response, Error>(Error::with_status(
-      StatusCode::CONFLICT,
-      "items are read-only in this demo",
-    ))
-  });
-
-  // A router mounted under a parameterized prefix: `:id` reaches the handler.
-  let mut tenants = Router::new();
-  tenants.get("/", |req: Request| async move {
-    Ok::<Response, Error>(Response::json(serde_json::json!({
-      "tenant": req.param::<String>("id")?,
-    })))
-  });
-
   // A plain sub-router merged into the app; its MergedState type rides along.
-  let mut merged = Router::new().with_state(MergedState { pings });
+  let mut merged = Router::new();
+  merged.set_state(MergedState { pings });
   merged.get("/ping", |req: Request| async move {
     let pings = req.state::<MergedState>().map(|state| state.pings).unwrap_or(0);
     let response = match req.preferred_media_type(&[JSON, TEXT]) {
@@ -137,14 +95,13 @@ fn build_app(root: &Path, pings: u32) -> Router {
     Ok::<Response, Error>(response.vary(header::ACCEPT))
   });
 
-  let mut app = Router::new().with_state(AppInfo {
+  let mut app = Router::new();
+  app.set_state(AppInfo {
     name: "examples/composition",
     version: env!("CARGO_PKG_VERSION"),
   });
   app.get("/", |req: Request| async move {
-    let info = req
-      .state::<AppInfo>()
-      .ok_or_else(|| error_msg("missing AppInfo"))?;
+    let info = req.require_state::<AppInfo>()?;
     Ok::<Response, Error>(Response::json(serde_json::json!({
       "name": info.name,
       "version": info.version,
@@ -152,10 +109,54 @@ fn build_app(root: &Path, pings: u32) -> Router {
       "merged": ["/ping"],
     })))
   });
-  app.nest("/api", api);
+
+  // The API sub-router keeps its state and its JSON error renderer: both
+  // apply inside `/api` when nested.
+  app.nest_with("/api", |api| {
+    api.set_state(ApiState {
+      items: ["alpha", "beta", "gamma"],
+    });
+    api.set_error_handler(|err| {
+      Response::builder()
+        .status(err.status())
+        .header_str("x-api-error", "json")
+        .json(serde_json::json!({ "error": err.public_message() }))
+    });
+    api.get("/items/:id", |req: Request| async move {
+      let state = req.require_state::<ApiState>()?;
+      let id: usize = req.param("id")?;
+      let item = state
+        .items
+        .get(id)
+        .ok_or_else(|| Error::with_status(StatusCode::NOT_FOUND, format!("no item {id}")))?;
+      let response = match req.preferred_media_type(&[JSON, HTML]) {
+        Some(JSON) => Response::json(serde_json::json!({ "id": id, "name": item })),
+        // The demo names are fixed literals. Escape any untrusted HTML content.
+        Some(HTML) => Response::html(format!("<h1>{item}</h1>")),
+        _ => Response::with_status(406, "Expected JSON or HTML".into())?,
+      };
+      Ok::<Response, Error>(response.vary(header::ACCEPT))
+    });
+    api.post("/items", |_req: Request| async {
+      Err::<Response, Error>(Error::with_status(
+        StatusCode::CONFLICT,
+        "items are read-only in this demo",
+      ))
+    });
+  });
+
   app.nest("/app-a", spa("app-a", root));
   app.nest("/app-b", spa("app-b", root));
-  app.nest("/tenants/:id", tenants);
+
+  // A router mounted under a parameterized prefix: `:id` reaches the handler.
+  app.nest_with("/tenants/:id", |tenants| {
+    tenants.get("/", |req: Request| async move {
+      Ok::<Response, Error>(Response::json(serde_json::json!({
+        "tenant": req.param::<String>("id")?,
+      })))
+    });
+  });
+
   app.merge(merged);
   let conflicts = app.route_conflicts();
   assert!(conflicts.is_empty(), "unexpected route conflicts: {conflicts:?}");
@@ -213,6 +214,7 @@ mod tests {
     );
     let res = client.get("/api/items/99").await;
     assert_eq!(res.status(), 404u16);
+    assert_eq!(res.header_str("x-api-error"), Some("json"));
     assert_eq!(
       res.json::<serde_json::Value>(),
       serde_json::json!({ "error": "no item 99" })

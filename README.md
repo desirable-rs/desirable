@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
 
     app.get("/", |_| async { "Hello, World!" });
     app.get("/users/:id", |req: Request| async move {
-        let users = req.state::<Vec<User>>().ok_or_else(|| desirable::error_msg("missing users"))?;
+        let users = req.require_state::<Vec<User>>()?;
         let id: i32 = req.param("id")?;
         let user = users.iter().find(|user| user.id == id).ok_or_else(|| {
             desirable::Error::with_status(desirable::http::StatusCode::NOT_FOUND, "user not found")
@@ -208,6 +208,13 @@ assert_eq!(client.get("/tenants/acme").await.text(), "tenant acme");
 assert_eq!(client.post("/webhook", "x").await.text(), "POST");
 # }
 ```
+
+For an inline child router, `app.nest_with("/api", |api| { ... })` is
+equivalent to building a separate `Router` and calling `app.nest("/api", api)`.
+`set_state` and `set_error_handler` configure a router in place, and
+`req.require_state::<T>()` turns missing state into the standard internal 500.
+See the [composition guide](docs/composition.md) for the isolation rules and
+when to use `merge` instead.
 
 **Built-in middleware** — one line each (gzip compression behind the
 optional `compression` feature; everything else dependency-free):
@@ -1043,7 +1050,9 @@ grow an opt-in cookie jar (`server.cookie_jar()` stores `Set-Cookie` headers
 and replays them unless a request carries its own `Cookie` header; `Max-Age`
 and `Expires` are honored, and an empty value, non-positive `Max-Age`, or
 past `Expires` deletes; `cookie(name)` and `clear_cookies()` inspect it) and
-`request_stream(method, path, headers, Body)` for chunked uploads:
+`request_stream(method, path, headers, Body)` for chunked uploads. Both also
+provide `put`, `patch`, `delete`, and `head` helpers alongside `get` and
+`post`:
 
 ```rust
 # use desirable::{Router, test::TestClient};
@@ -1060,8 +1069,10 @@ Router registration and middleware methods — `at`, the verb helpers, `any`,
 `websocket`, `with`, `route_layer`, `fallback`, `method_not_allowed`, `merge`,
 and `nest` — return `&mut Self`, so a mutable router chains naturally
 (`app.with(Auth).get("/", home).merge(sub).nest("/app-a", spa).fallback(not_found)`).
-Configuration builders (`prefix`, `with_state`, `error_handler`) consume and
-return `Self`.
+`prefix` consumes and returns `Self`. State and error rendering are available
+in both forms: `with_state`/`error_handler` for builder setup and
+`set_state`/`set_error_handler` for mutable setup that chains with route
+registration.
 
 ## Install
 
@@ -1078,6 +1089,7 @@ desirable = "5"
 - [docs.rs/desirable](https://docs.rs/desirable) — full API reference; every Rust example in these docs and this README compiles in `cargo test --doc`
 - [CHANGELOG](CHANGELOG.md) — release notes for every version
 - [ROADMAP](ROADMAP.md) — what shipped, what comes next, what is deliberately deferred, and why
+- [Composition guide](docs/composition.md) — `with` vs `route_layer`, `nest` vs `merge`, state and error scope
 - [examples/](examples/) — one focused runnable demo per feature: SSE, sessions, static files, middleware tour, composition/nesting, WebSocket, TLS, uploads
 
 ## Performance

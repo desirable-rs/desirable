@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.5.0] - 2026-12-21
+
+- Add `Request::header_str`, `Request::request_id`, and
+  `Request::require_state`. Missing required state becomes the standard
+  generic internal 500 while keeping the Rust type name in server diagnostics.
+- Add mutable `Router::set_state` and `Router::set_error_handler` alongside
+  the existing consuming configuration methods.
+- Add `Router::nest_with` for closure-configured child applications with the
+  same isolation as `Router::nest`.
+- Add `ResponseBuilder::header_str`; invalid names and values surface through
+  the fallible `body`/`text` terminal methods.
+- Add `put`, `patch`, `delete`, and `head` helpers to `TestServer` and
+  `TestClient`.
+- Add a doctested composition guide and update the composition example and
+  README to use the new helpers. No existing signature, dependency, or feature
+  flag changes.
+
 ## [5.4.0] - 2026-12-21
 
 - Replace the private parameter tree with a compact sorted vector that reserves
@@ -1565,6 +1582,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[5.5.0]: https://github.com/desirable-rs/desirable/compare/v5.4.0...v5.5.0
 [5.4.0]: https://github.com/desirable-rs/desirable/compare/v5.3.0...v5.4.0
 [5.3.0]: https://github.com/desirable-rs/desirable/compare/v5.2.0...v5.3.0
 [5.2.0]: https://github.com/desirable-rs/desirable/compare/v5.1.0...v5.2.0

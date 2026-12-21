@@ -631,6 +631,30 @@ impl Request {
     self.inner.headers().get(name)
   }
 
+  /// Returns the first value of a header when it is valid visible ASCII.
+  ///
+  /// This is the borrowing string view of [`Request::header`] and mirrors
+  /// [`TestResponse::header_str`](crate::test::TestResponse::header_str).
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Router, test::TestClient};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.get("/", |req: Request| async move {
+  ///   req.header_str("x-language").unwrap_or("en").to_string()
+  /// });
+  /// # let client = TestClient::new(app);
+  /// # let res = client
+  /// #   .request_with("GET", "/", &[("x-language", "zh")], None)
+  /// #   .await;
+  /// # assert_eq!(res.text(), "zh");
+  /// # }
+  /// ```
+  pub fn header_str(&self, name: &str) -> Option<&str> {
+    self.header(name)?.to_str().ok()
+  }
+
   /// Returns the cookie with the given name from the request's `Cookie` header.
   ///
   /// Names are compared with a zero-allocation scan; only the matching
@@ -904,7 +928,8 @@ impl Request {
   /// coexist on one router, and each is looked up by the `T` requested here.
   /// Inside a [`Router::nest`](crate::Router::nest)ed router the child's
   /// value wins for the same type while the parent's other types stay
-  /// visible.
+  /// visible. Use [`Request::require_state`] when missing state should become
+  /// the standard internal 500 through `?`.
   ///
   /// # Type Parameters
   ///
@@ -937,6 +962,63 @@ impl Request {
       layer = current.outer.as_deref();
     }
     None
+  }
+
+  /// Returns shared application state of type `T`, or an internal 500 error.
+  ///
+  /// This is the `?`-friendly form of [`Request::state`]. The error keeps the
+  /// Rust type name in its diagnostic `Display` text for server logs, while
+  /// [`Error::public_message`](crate::Error::public_message) and the default
+  /// renderer still return the generic internal error body.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Result, Router, test::TestClient};
+  /// # struct AppState(u32);
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.set_state(AppState(7)).get("/", |req: Request| async move {
+  ///   let state = req.require_state::<AppState>()?;
+  ///   Ok::<_, desirable::Error>(state.0.to_string())
+  /// });
+  /// # let client = TestClient::new(app);
+  /// # assert_eq!(client.get("/").await.text(), "7");
+  /// # }
+  /// ```
+  pub fn require_state<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {
+    self.state::<T>().ok_or_else(|| crate::Error::Message {
+      msg: format!("missing application state: {}", std::any::type_name::<T>()),
+    })
+  }
+
+  /// Returns the request ID installed by an earlier
+  /// [`RequestId`](crate::RequestId) middleware.
+  ///
+  /// The value is `None` when that middleware has not run or when a manually
+  /// constructed request has no [`RequestIdValue`](crate::RequestIdValue).
+  ///
+  /// ```rust
+  /// # use desirable::{Request, RequestId, Router, test::TestClient};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # let mut app = Router::new();
+  /// app.with(RequestId).get("/", |req: Request| async move {
+  ///   req.request_id().unwrap_or("none").to_string()
+  /// });
+  /// # let client = TestClient::new(app);
+  /// # let res = client
+  /// #   .request_with("GET", "/", &[("x-request-id", "req-42")], None)
+  /// #   .await;
+  /// # assert_eq!(res.text(), "req-42");
+  /// # }
+  /// ```
+  pub fn request_id(&self) -> Option<&str> {
+    self
+      .extensions()
+      .get::<crate::middleware::RequestIdValue>()
+      .map(|id| id.0.as_str())
   }
 
   /// Returns the request's session, loaded by the

@@ -3,7 +3,7 @@ use std::time::Instant;
 use tracing::info;
 
 use super::completion::Completion;
-use crate::{Middleware, Next, Request, RequestIdValue, Result};
+use crate::{Middleware, Next, Request, Result};
 
 /// Formatted access logs. See [`Logger::structured`] for final response events.
 ///
@@ -141,10 +141,7 @@ impl Middleware for StructuredLogger {
         start: Instant::now(),
         method: req.method().clone(),
         request_id: if self.request_id {
-          req
-            .extensions()
-            .get::<RequestIdValue>()
-            .map(|id| id.0.clone())
+          req.request_id().map(str::to_owned)
         } else {
           None
         },

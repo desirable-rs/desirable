@@ -213,6 +213,28 @@ impl TestServer {
     self.request("POST", path, Some(body.into())).await
   }
 
+  /// Sends a PUT with a body and returns the response.
+  pub async fn put(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+    self.request("PUT", path, Some(body.into())).await
+  }
+
+  /// Sends a PATCH with a body and returns the response.
+  pub async fn patch(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+    self.request("PATCH", path, Some(body.into())).await
+  }
+
+  /// Sends a bodyless DELETE and returns the response.
+  ///
+  /// Use [`TestServer::request`] when the endpoint needs a DELETE body.
+  pub async fn delete(&self, path: &str) -> TestResponse {
+    self.request("DELETE", path, None).await
+  }
+
+  /// Sends a bodyless HEAD and returns the response.
+  pub async fn head(&self, path: &str) -> TestResponse {
+    self.request("HEAD", path, None).await
+  }
+
   /// Sends `method` to `path` with an optional body and returns the
   /// response. Each call opens its own connection (no keep-alive bookkeeping
   /// in tests).
@@ -462,6 +484,28 @@ impl TestClient {
   /// Sends a POST with a body and returns the response.
   pub async fn post(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
     self.request("POST", path, Some(body.into())).await
+  }
+
+  /// Sends a PUT with a body and returns the response.
+  pub async fn put(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+    self.request("PUT", path, Some(body.into())).await
+  }
+
+  /// Sends a PATCH with a body and returns the response.
+  pub async fn patch(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+    self.request("PATCH", path, Some(body.into())).await
+  }
+
+  /// Sends a bodyless DELETE and returns the response.
+  ///
+  /// Use [`TestClient::request`] when the endpoint needs a DELETE body.
+  pub async fn delete(&self, path: &str) -> TestResponse {
+    self.request("DELETE", path, None).await
+  }
+
+  /// Sends a bodyless HEAD and returns the response.
+  pub async fn head(&self, path: &str) -> TestResponse {
+    self.request("HEAD", path, None).await
   }
 
   /// Sends `method` to `path` with an optional body and returns the

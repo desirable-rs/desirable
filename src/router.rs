@@ -459,6 +459,33 @@ impl Router {
   /// ```
   #[must_use]
   pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
+    self.set_state(state);
+    self
+  }
+
+  /// Sets shared application state through a mutable reference.
+  ///
+  /// This is the mutable counterpart of [`Router::with_state`]. It can be
+  /// called before or after route registration and chains directly with
+  /// route, middleware, and composition methods.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Router, test::TestClient};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// let mut app = Router::new();
+  /// app
+  ///   .set_state(42u32)
+  ///   .get("/", |req: Request| async move {
+  ///     Ok::<_, desirable::Error>(req.require_state::<u32>()?.to_string())
+  ///   });
+  /// # let client = TestClient::new(app);
+  /// # assert_eq!(client.get("/").await.text(), "42");
+  /// # }
+  /// ```
+  pub fn set_state<T: Send + Sync + 'static>(&mut self, state: T) -> &mut Self {
     let state: Arc<dyn Any + Send + Sync> = Arc::new(state);
     Arc::make_mut(&mut self.states).insert(TypeId::of::<T>(), state);
     self
@@ -502,6 +529,32 @@ impl Router {
     mut self,
     renderer: impl Fn(crate::Error) -> Response + Send + Sync + 'static,
   ) -> Self {
+    self.set_error_handler(renderer);
+    self
+  }
+
+  /// Installs a router-local error renderer through a mutable reference.
+  ///
+  /// This is the mutable counterpart of [`Router::error_handler`]. The
+  /// renderer applies at dispatch time, so it may be installed before or
+  /// after routes and middleware.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Response, Router};
+  /// let mut app = Router::new();
+  /// app.set_error_handler(|err| {
+  ///   Response::builder()
+  ///     .status(err.status())
+  ///     .text(err.public_message().to_string())
+  ///     .expect("error response")
+  /// });
+  /// ```
+  pub fn set_error_handler(
+    &mut self,
+    renderer: impl Fn(crate::Error) -> Response + Send + Sync + 'static,
+  ) -> &mut Self {
     self.error_handler = Some(Arc::new(renderer));
     self
   }
@@ -1030,6 +1083,35 @@ impl Router {
       router,
     });
     self
+  }
+
+  /// Builds and mounts a nested application with a closure.
+  ///
+  /// This is shorthand for creating a fresh [`Router`], configuring it, and
+  /// passing it to [`Router::nest`]. Isolation is identical to `nest`: the
+  /// child's routes, middleware, state, fallbacks, and error renderer apply
+  /// under `prefix`, while the parent handles paths outside every mount.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Router, test::TestClient};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// let mut app = Router::new();
+  /// app.nest_with("/api", |api| {
+  ///   api.set_state("api-state").get("/", |req: Request| async move {
+  ///     req.require_state::<&'static str>().map(|state| (*state).to_string())
+  ///   });
+  /// });
+  /// # let client = TestClient::new(app);
+  /// # assert_eq!(client.get("/api").await.text(), "api-state");
+  /// # }
+  /// ```
+  pub fn nest_with(&mut self, prefix: &str, configure: impl FnOnce(&mut Router)) -> &mut Self {
+    let mut child = Router::new();
+    configure(&mut child);
+    self.nest(prefix, child)
   }
 
   /// Adds router-wide middleware.

@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-21, against 5.4.0.
+Last updated 2026-12-21, against 5.5.0.
 
 ## Release plan
 
@@ -24,7 +24,7 @@ exercises all three APIs with the default feature set.
 | 5.2.0 | P1 | Diagnose duplicate routes and serve cache-aware representations | Released |
 | 5.3.0 | P0 | Finish resource lifetimes on failure paths | Released |
 | 5.4.0 | P1 | Measure and protect hot-path performance | Released |
-| 5.5.0 | P2 | Make the public API and documentation more coherent | Planned |
+| 5.5.0 | P2 | Make the public API and documentation more coherent | Released |
 | 5.6.0 | P2 | Validate the production deployment story | Planned |
 | 6.0.0 | Demand-gated | Remove APIs only when concrete breakage buys real simplicity | Not scheduled |
 
@@ -91,14 +91,29 @@ start:
 - Keep the public middleware traits unchanged. The measured per-layer boxing
   cost does not justify a breaking redesign.
 
-### 5.5.0 and later — engineering depth
+### 5.5.0 — API and composition ergonomics
+
+**Released 2026-12-21**
+[Design](docs/superpowers/specs/2026-12-21-desirable-v5.5-design.md).
+
+- Add `Request::require_state`, `Request::header_str`, and
+  `Request::request_id` to remove repeated extension and missing-state
+  plumbing while preserving the optional forms.
+- Add mutable `Router::set_state` and `Router::set_error_handler`, plus
+  closure-based `Router::nest_with` with the same isolation as `nest`.
+- Add `ResponseBuilder::header_str` for string-like header construction whose
+  validation errors surface through the terminal body method.
+- Add `put`, `patch`, `delete`, and `head` helpers to both test clients.
+- Add a doctested composition guide and update the composition example and
+  README to use the new helpers.
+
+### 5.6.0 and later — engineering depth
 
 These milestones are intentionally smaller and evidence-driven:
 
 | Target | Focus | Entry condition |
 | --- | --- | --- |
-| 5.5.0 | Public API audit, composition ergonomics, documentation and examples | 5.4 allocation gate passes |
-| 5.6.0 | Complete reference application, deployment and upgrade practices | API surface stabilizes |
+| 5.6.0 | Complete reference application, deployment and upgrade practices | 5.5 API audit passes |
 | 6.0.0 | Breaking simplification | A concrete usage or maintenance cost justifies it |
 
 Nonessential feature additions stay frozen while these milestones run. Each
@@ -255,6 +270,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 5.2.0 | Route diagnostics and representation selection | Duplicate registrations, Vary handling and weighted Accept selection |
 | 5.3.0 | Failure-path resource ownership | Atomic uploads, safe Unix socket lifecycle, bounded streaming drain, TLS shutdown cancellation and tracked SSE pumps |
 | 5.4.0 | Measured request-path allocations | Compact shared-name Params, inline capture/observer storage, allocation benchmark and thread-local regression budgets |
+| 5.5.0 | API and composition ergonomics | Request helpers, mutable router configuration, `nest_with`, string response headers, test verbs and a doctested composition guide |
 
 ## Historical baseline at 3.11
 

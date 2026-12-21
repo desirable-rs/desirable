@@ -16,9 +16,9 @@ fn request_header_name() -> &'static hyper::header::HeaderName {
 /// Downstream handlers and middleware can read it with:
 ///
 /// ```rust
-/// # use desirable::{Request, RequestIdValue};
+/// # use desirable::Request;
 /// # fn handler(req: Request) {
-/// let id = req.extensions().get::<RequestIdValue>().unwrap().0.clone();
+/// let id = req.request_id().unwrap_or_default();
 /// # let _ = id;
 /// # }
 /// ```

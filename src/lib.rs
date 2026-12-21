@@ -130,3 +130,7 @@ mod readme {}
 #[cfg(doctest)]
 #[doc = include_str!("../docs/migration-5.md")]
 mod migration_5 {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../docs/composition.md")]
+mod composition_guide {}

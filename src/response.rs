@@ -518,6 +518,28 @@ impl ResponseBuilder {
     self
   }
 
+  /// Sets a header from string-like values.
+  ///
+  /// Invalid names or values are recorded by the underlying HTTP builder and
+  /// returned by the terminal [`ResponseBuilder::body`] or
+  /// [`ResponseBuilder::text`] call. [`ResponseBuilder::json`] returns
+  /// `Response` directly and panics on builder errors like its other
+  /// infallible terminal path.
+  ///
+  /// ```rust
+  /// # use desirable::Response;
+  /// let response = Response::builder()
+  ///   .header_str("x-service", "catalog")
+  ///   .text("ok")
+  ///   .unwrap();
+  /// assert_eq!(response.headers()["x-service"], "catalog");
+  /// ```
+  #[must_use]
+  pub fn header_str(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+    self.inner = self.inner.header(name.as_ref(), value.as_ref());
+    self
+  }
+
   /// Sets the response body as plain text with `Content-Type: text/plain; charset=utf-8`.
   ///
   /// # Returns
@@ -769,6 +791,20 @@ mod tests {
       response.inner.headers().get("x-custom").unwrap(),
       "builder-value"
     );
+  }
+
+  #[test]
+  fn test_response_builder_header_str_and_invalid_error() {
+    let response = Response::builder()
+      .header_str("x-builder", "string-value")
+      .text("ok")
+      .unwrap();
+    assert_eq!(response.headers()["x-builder"], "string-value");
+
+    let invalid = Response::builder()
+      .header_str("bad header", "value")
+      .text("ok");
+    assert!(invalid.is_err());
   }
 
   #[test]
