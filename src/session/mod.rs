@@ -70,7 +70,7 @@ pub use config::SessionConfig;
 pub use data::SessionData;
 pub use error::SessionError;
 pub use manager::SessionManager;
-pub use store::{FallibleSessionStore, MemorySessionStore, SessionStore};
+pub use store::{MemorySessionStore, SessionStore};
 
 use base64::Engine as _;
 use rand::Rng as _;

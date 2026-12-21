@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-21, against 5.6.0.
+Last updated 2026-12-21, against 6.0.0.
 
 ## Release plan
 
@@ -26,7 +26,7 @@ exercises all three APIs with the default feature set.
 | 5.4.0 | P1 | Measure and protect hot-path performance | Released |
 | 5.5.0 | P2 | Make the public API and documentation more coherent | Released |
 | 5.6.0 | P2 | Validate the production deployment story | Released |
-| 6.0.0 | Demand-gated | Remove APIs only when concrete breakage buys real simplicity | Not scheduled |
+| 6.0.0 | Demand-gated | Remove APIs only when concrete breakage buys real simplicity | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -129,9 +129,28 @@ start:
 - Make the token-bucket unit tests deterministic instead of depending on
   wall-clock sleep scheduling.
 
-### 6.0.0 and later — engineering depth
+### 6.0.0 — One fail-closed session contract
 
-Breaking simplification remains demand-gated. Each change must identify the
+**Released 2026-12-21**
+[Design](docs/superpowers/specs/2026-12-21-desirable-v6.0-design.md) and
+[migration guide](docs/migration-6.md).
+
+- Unify `SessionStore` around result-returning load, save, refresh and remove
+  operations. Remove `FallibleSessionStore` and
+  `SessionManager::with_fallible_store`.
+- Make `persist_session` and `revoke_session` return framework results.
+  Remove their infallible and `try_*` compatibility pairs.
+- Make fail-closed backend handling the default for every server-side
+  session. Preserve cookie format, rolling expiration, fixation defense and
+  middleware ordering.
+- Update the README, deployment, upgrade, Redis adapter and authentication
+  reference documentation.
+- Let CI accept an explicit major semver check while keeping same-major API
+  compatibility checks strict.
+
+### Later — demand-gated simplification
+
+Further breaking changes remain demand-gated. Each change must identify the
 real application problem it removes or the maintenance cost it lowers.
 
 ## Previous design decisions
@@ -286,6 +305,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 5.4.0 | Measured request-path allocations | Compact shared-name Params, inline capture/observer storage, allocation benchmark and thread-local regression budgets |
 | 5.5.0 | API and composition ergonomics | Request helpers, mutable router configuration, `nest_with`, string response headers, test verbs and a doctested composition guide |
 | 5.6.0 | Production deployment and fail-closed sessions | Fallible session storage, generic 503 failure semantics, production auth reference, deployment/upgrade guides and container workflow |
+| 6.0.0 | One fail-closed session contract | Unified result-returning SessionStore, removed transitional session APIs, migration guide and explicit major-version semver policy |
 
 ## Historical baseline at 3.11
 
@@ -527,6 +547,10 @@ version, never folded or skipped:
 
 Patch versions are fixes and docs, minor versions are additive, and a
 behavior change — even a fix — gets an upgrade note.
+
+Semver checks are strict within a major version. A major release records its
+intentional break in the migration guide and runs semver-checks with the
+explicit major release type against the previous release.
 
 ## Principles
 

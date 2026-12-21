@@ -4,8 +4,8 @@ use std::time::Duration;
 use desirable::session::SessionData;
 use desirable::test::{TestClient, TestResponse, TestServer};
 use desirable::{
-  MemorySessionStore, Request, Router, Session, SessionConfig, SessionLayer, SessionManager,
-  SessionStore,
+  AnyResult, MemorySessionStore, Request, Router, Session, SessionConfig, SessionLayer,
+  SessionManager, SessionStore,
 };
 use time::OffsetDateTime;
 
@@ -156,7 +156,7 @@ async fn store_renewal_preserves_identity_and_logout_wins() {
     .idle_timeout_secs(600)
     .with_store(MemorySessionStore::new());
   let s = aged(200, 100);
-  manager.persist_session(&s).await;
+  manager.persist_session(&s).await.unwrap();
   let before = manager
     .read_session(&manager.write_session(&s))
     .await
@@ -189,21 +189,23 @@ async fn refresh_does_not_replace_data_or_revive_a_deleted_entry() {
   let mut data = aged(300, 200).into_data();
   data.data.insert("new".into(), "true".into());
   let ttl = Duration::from_secs(60);
-  store.save_with_ttl(&data, Some(ttl)).await;
+  store.save(&data, Some(ttl)).await.unwrap();
   assert!(
     store
       .refresh(&data.id, OffsetDateTime::now_utc(), ttl)
       .await
+      .unwrap()
   );
-  assert!(!store.refresh(&data.id, data.accessed, ttl).await);
-  assert_eq!(store.load(&data.id).await.unwrap().data, data.data);
-  store.remove(&data.id).await;
+  assert!(!store.refresh(&data.id, data.accessed, ttl).await.unwrap());
+  assert_eq!(store.load(&data.id).await.unwrap().unwrap().data, data.data);
+  store.remove(&data.id).await.unwrap();
   assert!(
     !store
       .refresh(&data.id, OffsetDateTime::now_utc(), ttl)
       .await
+      .unwrap()
   );
-  assert!(store.load(&data.id).await.is_none());
+  assert!(store.load(&data.id).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -212,7 +214,7 @@ async fn concurrent_logout_prevents_read_only_cookie_renewal() {
     .idle_timeout_secs(60)
     .with_store(MemorySessionStore::new());
   let s = aged(20, 10);
-  manager.persist_session(&s).await;
+  manager.persist_session(&s).await.unwrap();
   let pair = cookie(&manager, &s);
   let mut router = app(manager.clone());
   router.get("/revoke", move |req: Request| {
@@ -220,7 +222,7 @@ async fn concurrent_logout_prevents_read_only_cookie_renewal() {
     async move {
       let id = req.session().lock().unwrap().id().to_owned();
       assert!(req.session().lock().unwrap().contains_key("user"));
-      manager.revoke_session(&id).await;
+      manager.revoke_session(&id).await.unwrap();
       "ok"
     }
   });
@@ -241,30 +243,33 @@ async fn concurrent_logout_prevents_read_only_cookie_renewal() {
 }
 
 #[tokio::test]
-async fn legacy_store_saves_normally_and_declines_unsupported_refresh() {
-  struct Legacy(MemorySessionStore);
+async fn custom_store_saves_and_refreshes_normally() {
+  struct Custom(MemorySessionStore);
   #[async_trait::async_trait]
-  impl SessionStore for Legacy {
-    async fn save(&self, data: &SessionData) {
-      self.0.save(data).await;
+  impl SessionStore for Custom {
+    async fn save(&self, data: &SessionData, ttl: Option<Duration>) -> AnyResult<()> {
+      self.0.save(data, ttl).await
     }
-    async fn load(&self, id: &str) -> Option<SessionData> {
+    async fn load(&self, id: &str) -> AnyResult<Option<SessionData>> {
       self.0.load(id).await
     }
-    async fn remove(&self, id: &str) {
-      self.0.remove(id).await;
+    async fn refresh(&self, id: &str, accessed: OffsetDateTime, ttl: Duration) -> AnyResult<bool> {
+      self.0.refresh(id, accessed, ttl).await
+    }
+    async fn remove(&self, id: &str) -> AnyResult<()> {
+      self.0.remove(id).await
     }
   }
   let manager = SessionManager::new(config())
     .idle_timeout_secs(90)
-    .with_store(Legacy(MemorySessionStore::new()));
+    .with_store(Custom(MemorySessionStore::new()));
   let s = aged(200, 10);
-  manager.persist_session(&s).await;
+  manager.persist_session(&s).await.unwrap();
   let client = TestClient::new(app(manager.clone()));
   let r = client
     .request_with("GET", "/", &[("Cookie", &cookie(&manager, &s))], None)
     .await;
-  assert!(r.header("set-cookie").is_none());
+  assert!(r.header("set-cookie").is_some());
   assert_eq!(r.text(), "alice");
 }
 

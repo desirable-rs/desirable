@@ -148,7 +148,7 @@ async fn serve() -> AnyResult<()> {
       .max_age_secs(3600)
       .secure(config.cookie_secure),
   )
-  .with_fallible_store(RedisSessionStore::new(redis.clone()));
+  .with_store(RedisSessionStore::new(redis.clone()));
   let auth_rate_limit = RateLimit::new(AUTH_RATE_BURST, AUTH_RATE_PER_SECOND)
     .with_store(Arc::new(RedisRateLimitStore::new(redis)));
   let app = build_app(&config, state, session_manager, auth_rate_limit);

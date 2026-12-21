@@ -130,7 +130,7 @@ async fn manager_store_roundtrip_and_revoke() {
 
   let mut session = manager.create_session();
   session.insert("user_id", 7).unwrap();
-  let header = manager.persist_session(&session).await;
+  let header = manager.persist_session(&session).await.unwrap();
   let header = header.to_str().unwrap();
   let cookie_value = header.split(';').next().unwrap().split_once('=').unwrap().1;
 
@@ -140,7 +140,7 @@ async fn manager_store_roundtrip_and_revoke() {
   assert_eq!(user_id, Some(7));
 
   // Revocation: the same cookie now resolves to nothing.
-  manager.revoke_session(session.id()).await;
+  manager.revoke_session(session.id()).await.unwrap();
   assert!(manager.read_session(cookie_value).await.unwrap().is_none());
 }
 

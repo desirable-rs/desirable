@@ -6,13 +6,12 @@ and policies into distinct key namespaces. Keep credentials, cookie values
 and session data out of logs. These are adapter recipes, with no driver or
 Redis server required by the framework.
 
-## SessionStore and FallibleSessionStore
+## SessionStore
 
-Production adapters should implement
-[`FallibleSessionStore`](../src/session/store.rs) and install it with
-`SessionManager::with_fallible_store`. The session middleware then fails
-closed. A backend error stops the request with a generic `503` instead of
-starting an anonymous session or reporting a login that was never stored.
+Implement [`SessionStore`](../src/session/store.rs) and install it with
+`SessionManager::with_store`. The session middleware fails closed. A backend
+error stops the request with a generic `503` instead of starting an anonymous
+session or reporting a login that was never stored.
 
 Give every replica the same signing key and cookie settings. A server-side
 cookie holds only a signed ID.
@@ -31,18 +30,12 @@ number of times after a concurrent full write. A missing key stays missing,
 so refresh cannot undo logout. Return an error when contention remains
 unresolved rather than pretending that renewal succeeded.
 
-The older [`SessionStore`](../src/session/store.rs) trait and
-`SessionManager::with_store` remain available for compatible in-process
-stores. Its save, refresh and remove signatures cannot propagate backend
-errors. Use `FallibleSessionStore` when revocation or login success must be
-confirmed by an external service.
-
 `SessionLayer` owns the fail-closed ordering. Load errors stop before the
 handler. Save and refresh errors replace the handler response with a generic
 `503` and emit no session cookie. A failed logout or ID-rotation revocation
 returns `503` so the client can retry while the old session is still live.
-Direct manager callers use `SessionManager::try_persist_session` and
-`SessionManager::try_revoke_session`.
+Direct manager callers use `SessionManager::persist_session` and
+`SessionManager::revoke_session`, which return framework results.
 
 ## RateLimitStore
 

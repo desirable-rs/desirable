@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.0.0] - 2026-12-21
+
+### Breaking change
+
+> **Upgrade note** — `SessionStore` is now the single fail-closed storage
+> contract. `FallibleSessionStore`, `SessionManager::with_fallible_store`,
+> `try_persist_session` and `try_revoke_session` are removed. See the
+> [6.0 migration guide](docs/migration-6.md).
+
+- Change `SessionStore` methods to return `AnyResult`: `load` returns
+  `AnyResult<Option<SessionData>>`, `save` accepts the remaining lifetime,
+  `refresh` returns `AnyResult<bool>` and `remove` returns `AnyResult<()>`.
+- Remove `FallibleSessionStore` and `SessionManager::with_fallible_store`.
+  `SessionManager::with_store` installs the unified contract.
+- Change `SessionManager::persist_session` and `revoke_session` to return
+  framework results. Remove their infallible and `try_*` compatibility pairs.
+- Make fail-closed backend handling the default for every server-side
+  session. Cookie format, rolling expiration, session fixation defense,
+  serialized session data and middleware ordering are unchanged.
+- Add a compiled 6.0 migration guide and update the README, deployment,
+  upgrade, Redis adapter and authentication reference documentation.
+- Update CI semver checks to keep same-major releases strict while allowing
+  an explicitly versioned major release.
+
 ## [5.6.0] - 2026-12-21
 
 > **Upgrade note** — `FallibleSessionStore` is opt-in. Existing `SessionStore`
@@ -1607,6 +1631,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.0.0]: https://github.com/desirable-rs/desirable/compare/v5.6.0...v6.0.0
 [5.6.0]: https://github.com/desirable-rs/desirable/compare/v5.5.0...v5.6.0
 [5.5.0]: https://github.com/desirable-rs/desirable/compare/v5.4.0...v5.5.0
 [5.4.0]: https://github.com/desirable-rs/desirable/compare/v5.3.0...v5.4.0

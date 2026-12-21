@@ -57,10 +57,10 @@ impl Deref for SessionHandle {
 /// (signature mismatch) is logged and replaced with a fresh session rather
 /// than failing the request.
 ///
-/// With a [`FallibleSessionStore`](crate::FallibleSessionStore), backend
-/// failures stop the request with a generic `503`. A load error prevents the
-/// handler from running. Save and refresh errors replace its response. Logout
-/// and ID rotation do not report success when revocation fails.
+/// Backend failures stop the request with a generic `503`. A load error
+/// prevents the handler from running. Save and refresh errors replace its
+/// response. Logout and ID rotation do not report success when revocation
+/// fails.
 ///
 /// # Example
 ///
@@ -140,13 +140,13 @@ impl Middleware for SessionLayer {
       session.clone()
     };
     if let Some(old) = original_id.as_deref().filter(|id| *id != snapshot.id()) {
-      self.manager.try_revoke_session(old).await?;
+      self.manager.revoke_session(old).await?;
     }
     let header = if snapshot.is_destroyed() {
-      self.manager.try_revoke_session(snapshot.id()).await?;
+      self.manager.revoke_session(snapshot.id()).await?;
       Some(self.manager.make_deletion_cookie())
     } else if snapshot.is_modified() {
-      Some(self.manager.try_persist_session(&snapshot).await?)
+      Some(self.manager.persist_session(&snapshot).await?)
     } else {
       self.manager.renew(snapshot).await?
     };

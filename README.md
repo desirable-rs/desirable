@@ -10,14 +10,15 @@
 
 Built on [hyper](https://github.com/hyperium/hyper) and [tokio](https://github.com/tokio-rs/tokio), desirable keeps the concepts you already know — plain functions as handlers, one-line middleware, typed state — and skips the rest. No macros, no extractor generics, no tower ecosystem required.
 
-Upgrading from 4.x? Read the [5.0 migration guide](docs/migration-5.md).
+Upgrading from 5.x? Read the [6.0 migration guide](docs/migration-6.md).
+From 4.x? Start with the [5.0 migration guide](docs/migration-5.md).
 For 3.x projects, start with the [4.0 migration guide](docs/migration-4.md).
 
 ## Quick start
 
 ```toml
 [dependencies]
-desirable = "5"
+desirable = "6"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -596,13 +597,11 @@ app.post("/login", |req: Request| async move {
 only the signed session ID while data lives server-side. That enables real
 revocation (destroy deletes the stored entry, so stolen cookies die
 immediately instead of surviving to `max_age`), unbounded session size, and
-(with the built-in in-memory store) invalidation on restart. Implement the
-`SessionStore` trait for an in-process store. Remote stores that must report
-outages implement `FallibleSessionStore` and install it with
-`SessionManager::with_fallible_store`. `SessionLayer` then fails closed on
-load, save, refresh and revocation errors with a generic `503`. A load error
-runs no handler, save and refresh errors discard its response, and failed
-revocation sends no false success cookie:
+(with the built-in in-memory store) invalidation on restart. Implement
+`SessionStore` for in-process or remote storage. `SessionLayer` fails closed
+on load, save, refresh and revocation errors with a generic `503`. A load
+error runs no handler, save and refresh errors discard its response, and
+failed revocation sends no false success cookie:
 
 ```rust
 # use desirable::SessionConfig;
@@ -1086,7 +1085,7 @@ throughout).
 
 ```toml
 [dependencies]
-desirable = "5"
+desirable = "6"
 ```
 
 ## Documentation
@@ -1095,6 +1094,7 @@ desirable = "5"
 - [CHANGELOG](CHANGELOG.md) — release notes for every version
 - [ROADMAP](ROADMAP.md) — what shipped, what comes next, what is deliberately deferred, and why
 - [Composition guide](docs/composition.md) — `with` vs `route_layer`, `nest` vs `merge`, state and error scope
+- [6.0 migration guide](docs/migration-6.md) — unified fail-closed session storage
 - [Deployment guide](docs/deployment.md) — migrations, probes, proxy trust, limits, drain and rollout
 - [Upgrade guide](docs/upgrading.md) — semantic-version policy, preflight checks and safe rollback
 - [Redis adapters](docs/redis-stores.md) — fail-closed sessions and shared rate limits

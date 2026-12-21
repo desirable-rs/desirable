@@ -7,8 +7,8 @@ use std::time::Duration;
 use desirable::session::{OffsetDateTime, SessionData};
 use desirable::test::{TestResponse, TestServer};
 use desirable::{
-  AnyResult, FallibleSessionStore, MemorySessionStore, Request, Response, Router, Session,
-  SessionConfig, SessionLayer, SessionManager, SessionStore,
+  AnyResult, MemorySessionStore, Request, Response, Router, Session, SessionConfig, SessionLayer,
+  SessionManager, SessionStore,
 };
 
 const KEY: &[u8] = b"test-key-32-bytes-0123456789abcd!";
@@ -66,38 +66,36 @@ impl ControlledStore {
 }
 
 #[async_trait::async_trait]
-impl FallibleSessionStore for ControlledStore {
+impl SessionStore for ControlledStore {
   async fn load(&self, id: &str) -> AnyResult<Option<SessionData>> {
     self.control.loads.fetch_add(1, Ordering::SeqCst);
     Self::fail_if(&self.control.fail_load)?;
-    Ok(SessionStore::load(self.inner.as_ref(), id).await)
+    self.inner.load(id).await
   }
 
   async fn save(&self, data: &SessionData, ttl: Option<Duration>) -> AnyResult<()> {
     self.control.saves.fetch_add(1, Ordering::SeqCst);
     Self::fail_if(&self.control.fail_save)?;
-    SessionStore::save_with_ttl(self.inner.as_ref(), data, ttl).await;
-    Ok(())
+    self.inner.save(data, ttl).await
   }
 
   async fn refresh(&self, id: &str, accessed: OffsetDateTime, ttl: Duration) -> AnyResult<bool> {
     self.control.refreshes.fetch_add(1, Ordering::SeqCst);
     Self::fail_if(&self.control.fail_refresh)?;
-    Ok(SessionStore::refresh(self.inner.as_ref(), id, accessed, ttl).await)
+    self.inner.refresh(id, accessed, ttl).await
   }
 
   async fn remove(&self, id: &str) -> AnyResult<()> {
     self.control.removes.fetch_add(1, Ordering::SeqCst);
     Self::fail_if(&self.control.fail_remove)?;
-    SessionStore::remove(self.inner.as_ref(), id).await;
-    Ok(())
+    self.inner.remove(id).await
   }
 }
 
 fn manager(store: ControlledStore) -> SessionManager {
   SessionManager::new(SessionConfig::new(KEY).max_age_secs(3600))
     .idle_timeout_secs(60)
-    .with_fallible_store(store)
+    .with_store(store)
 }
 
 fn app(manager: SessionManager, control: Arc<Control>) -> Router {
@@ -189,7 +187,7 @@ async fn refresh_failure_hides_the_handlers_protected_output() {
   data.accessed -= time::Duration::seconds(31);
   let mut session = Session::new(data);
   session.insert("user", "alice").unwrap();
-  manager.try_persist_session(&session).await.unwrap();
+  manager.persist_session(&session).await.unwrap();
   let cookie = cookie(&manager, &session);
   control.set_failure("refresh", true);
 
@@ -210,7 +208,7 @@ async fn revocation_failure_keeps_the_session_and_allows_retry() {
   let manager = manager(store);
   let mut session = manager.create_session();
   session.insert("user", "alice").unwrap();
-  manager.try_persist_session(&session).await.unwrap();
+  manager.persist_session(&session).await.unwrap();
   let cookie = cookie(&manager, &session);
   control.set_failure("remove", true);
 
@@ -235,7 +233,7 @@ async fn rotation_does_not_store_a_replacement_when_revocation_fails() {
   let manager = manager(store);
   let mut session = manager.create_session();
   session.insert("user", "alice").unwrap();
-  manager.try_persist_session(&session).await.unwrap();
+  manager.persist_session(&session).await.unwrap();
   let cookie = cookie(&manager, &session);
   let saves_before = control.saves.load(Ordering::SeqCst);
   control.set_failure("remove", true);
@@ -274,4 +272,23 @@ async fn invalid_client_cookie_still_starts_a_fresh_session() {
   assert_eq!(response.text(), "guest");
   assert_eq!(control.loads.load(Ordering::SeqCst), 0);
   server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_manager_operations_return_backend_errors() {
+  let (store, control) = ControlledStore::new();
+  let manager = manager(store);
+  let session = manager.create_session();
+
+  control.set_failure("save", true);
+  let save = manager.persist_session(&session).await.unwrap_err();
+  assert_eq!(save.status(), 503);
+  assert!(save.to_string().contains("internal-secret"));
+
+  control.set_failure("save", false);
+  manager.persist_session(&session).await.unwrap();
+  control.set_failure("remove", true);
+  let remove = manager.revoke_session(session.id()).await.unwrap_err();
+  assert_eq!(remove.status(), 503);
+  assert!(remove.to_string().contains("internal-secret"));
 }

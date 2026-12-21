@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use desirable::session::{OffsetDateTime, SessionData};
 use desirable::{
-  AnyResult, FallibleSessionStore, RateLimitDecision, RateLimitKey, RateLimitPolicy, RateLimitStore,
+  AnyResult, RateLimitDecision, RateLimitKey, RateLimitPolicy, RateLimitStore, SessionStore,
 };
 use redis::aio::ConnectionManager;
 
@@ -67,7 +67,7 @@ fn ttl_millis(ttl: Duration) -> u64 {
 }
 
 #[async_trait::async_trait]
-impl FallibleSessionStore for RedisSessionStore {
+impl SessionStore for RedisSessionStore {
   async fn load(&self, id: &str) -> AnyResult<Option<SessionData>> {
     let mut connection = self.connection.clone();
     let encoded: Option<String> = redis::cmd("GET")

@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "desirable"
-version = "5.6.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "async-compression",

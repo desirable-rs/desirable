@@ -82,8 +82,9 @@ jobs:
     - name: Clippy on the examples workspace
       run: cargo clippy --workspace --all-targets -- -D warnings
 
-  # A minor release must not change the public API in a breaking way. The
-  # baseline is the latest release tag reachable from the parent commit.
+  # Same-major releases must not change the public API in a breaking way.
+  # A versioned major release may break it and is checked with that release
+  # type explicitly. The baseline is the latest reachable release tag.
   semver-checks:
 
     runs-on: ubuntu-latest
@@ -102,7 +103,19 @@ jobs:
           exit 0
         fi
         echo "Baseline: $baseline"
-        cargo semver-checks --all-features --baseline-rev "$baseline"
+        current="$(
+          cargo metadata --no-deps --format-version 1 |
+            python3 -c 'import json, sys; data = json.load(sys.stdin); print(next(package["version"] for package in data["packages"] if package["name"] == "desirable"))'
+        )"
+        current_major="${current%%.*}"
+        baseline_major="${baseline#v}"
+        baseline_major="${baseline_major%%.*}"
+        if (( current_major > baseline_major )); then
+          echo "Current $current is a major update from $baseline"
+          cargo semver-checks --all-features --baseline-rev "$baseline" --release-type major
+        else
+          cargo semver-checks --all-features --baseline-rev "$baseline"
+        fi
 
   # Vulnerabilities and unmaintained crates fail CI. Yanked crates warn.
   audit:

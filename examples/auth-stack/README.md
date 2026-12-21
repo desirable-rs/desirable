@@ -5,7 +5,7 @@ This application is a deployment-oriented reference for desirable. It combines:
 - PostgreSQL users, roles and permissions managed by embedded SQLx migrations.
 - Argon2id password hashing on Tokio's blocking pool with a shared concurrency
   bound.
-- Redis-backed, signed, server-side sessions using `FallibleSessionStore`.
+- Redis-backed, signed, server-side sessions using `SessionStore`.
 - Fail-closed session behavior. Redis errors return `503` instead of creating
   an anonymous replacement session or reporting a login that was not stored.
 - Redis token-bucket quotas shared by login and token issuance across replicas.

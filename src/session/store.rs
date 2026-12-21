@@ -13,8 +13,6 @@
 //!
 //! The trait is object-safe (`Arc<dyn SessionStore>`), so deployments can
 //! swap in a Redis/database implementation without touching the framework.
-//! Remote stores that must propagate outages should implement
-//! [`FallibleSessionStore`] instead.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -28,44 +26,8 @@ use crate::AnyResult;
 /// Server-side session storage.
 ///
 /// Implement this trait to persist sessions anywhere (memory, Redis, a
-/// database). The manager calls `save_with_ttl` for modifications,
-/// `refresh` for read-only rolling renewals and
-/// `remove` on `Session::destroy()`; `load` must return `None` for unknown,
-/// expired, or revoked IDs — the request then simply starts a fresh session.
-#[async_trait::async_trait]
-pub trait SessionStore: Send + Sync + 'static {
-  /// Loads the data stored under `id`, if present.
-  async fn load(&self, id: &str) -> Option<SessionData>;
-
-  /// Persists `data` under `data.id`.
-  async fn save(&self, data: &SessionData);
-
-  /// Persist the session with a remaining lifetime. None means no TTL.
-  /// Legacy stores can rely on manager-side validation until they implement TTL.
-  async fn save_with_ttl(&self, data: &SessionData, ttl: Option<Duration>) {
-    if ttl == Some(Duration::ZERO) {
-      self.remove(&data.id).await;
-    } else {
-      self.save(data).await;
-    }
-  }
-
-  /// Atomically advance only the access time and expiry of a live entry.
-  /// Return false on missing, expired, revoked or unsupported sessions.
-  /// Rolling policies require an implementation. Never recreate a missing ID.
-  async fn refresh(&self, _id: &str, _accessed: OffsetDateTime, _ttl: Duration) -> bool {
-    false
-  }
-
-  /// Deletes the session with the given ID (revocation).
-  async fn remove(&self, id: &str);
-}
-
-/// A server-side session backend that reports infrastructure failures.
-///
-/// Unlike [`SessionStore`], every operation can fail. Use this trait for
-/// Redis, SQL and other remote stores where silently treating a backend
-/// outage as an anonymous or logged-out request would be unsafe.
+/// database). The manager calls `save` for modifications, `refresh` for
+/// read-only rolling renewals and `remove` on `Session::destroy()`.
 ///
 /// The session middleware fails closed: a load, save, refresh or revocation
 /// error stops the request with a generic `503 Service Unavailable`. Return
@@ -78,12 +40,12 @@ pub trait SessionStore: Send + Sync + 'static {
 /// use std::time::Duration;
 ///
 /// use desirable::session::{OffsetDateTime, SessionData};
-/// use desirable::{AnyResult, FallibleSessionStore};
+/// use desirable::{AnyResult, SessionStore};
 ///
 /// struct Store;
 ///
 /// #[async_trait::async_trait]
-/// impl FallibleSessionStore for Store {
+/// impl SessionStore for Store {
 ///   async fn load(&self, _id: &str) -> AnyResult<Option<SessionData>> {
 ///     Ok(None)
 ///   }
@@ -107,7 +69,7 @@ pub trait SessionStore: Send + Sync + 'static {
 /// }
 /// ```
 #[async_trait::async_trait]
-pub trait FallibleSessionStore: Send + Sync + 'static {
+pub trait SessionStore: Send + Sync + 'static {
   /// Loads the data stored under `id`.
   ///
   /// Return `Ok(None)` for an unknown, expired or revoked session. Return an
@@ -260,24 +222,22 @@ impl MemorySessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for MemorySessionStore {
-  async fn load(&self, id: &str) -> Option<SessionData> {
+  async fn load(&self, id: &str) -> AnyResult<Option<SessionData>> {
     let mut map = self.entries.lock().expect("session store mutex poisoned");
     let now = Instant::now();
-    let entry = Self::live_entry(&mut map, id, now)?;
+    let Some(entry) = Self::live_entry(&mut map, id, now) else {
+      return Ok(None);
+    };
     entry.touched = now;
-    Some(entry.data.clone())
+    Ok(Some(entry.data.clone()))
   }
 
-  async fn save(&self, data: &SessionData) {
-    self.save_with_ttl(data, None).await;
-  }
-
-  async fn save_with_ttl(&self, data: &SessionData, ttl: Option<Duration>) {
+  async fn save(&self, data: &SessionData, ttl: Option<Duration>) -> AnyResult<()> {
     let mut map = self.entries.lock().expect("session store mutex poisoned");
     let now = Instant::now();
     if self.max_capacity == 0 || ttl == Some(Duration::ZERO) {
       map.remove(&data.id);
-      return;
+      return Ok(());
     }
     if map.len() >= self.max_capacity && !map.contains_key(&data.id) {
       map.retain(|_, e| !e.expired(now) && now.duration_since(e.touched) <= IDLE_EVICTION);
@@ -298,29 +258,31 @@ impl SessionStore for MemorySessionStore {
         deadline: ttl.and_then(|t| now.checked_add(t)),
       },
     );
+    Ok(())
   }
 
-  async fn refresh(&self, id: &str, accessed: OffsetDateTime, ttl: Duration) -> bool {
+  async fn refresh(&self, id: &str, accessed: OffsetDateTime, ttl: Duration) -> AnyResult<bool> {
     let mut map = self.entries.lock().expect("session store mutex poisoned");
     let now = Instant::now();
     let Some(entry) = Self::live_entry(&mut map, id, now) else {
-      return false;
+      return Ok(false);
     };
     if ttl.is_zero() || accessed < entry.data.accessed {
-      return false;
+      return Ok(false);
     }
     entry.data.accessed = accessed;
     entry.deadline = now.checked_add(ttl);
     entry.touched = now;
-    true
+    Ok(true)
   }
 
-  async fn remove(&self, id: &str) {
+  async fn remove(&self, id: &str) -> AnyResult<()> {
     self
       .entries
       .lock()
       .expect("session store mutex poisoned")
       .remove(id);
+    Ok(())
   }
 }
 
@@ -336,21 +298,21 @@ mod tests {
       .data
       .insert("user".to_string(), "\"alice\"".to_string());
 
-    store.save(&data).await;
-    let loaded = store.load(&data.id).await.unwrap();
+    store.save(&data, None).await.unwrap();
+    let loaded = store.load(&data.id).await.unwrap().unwrap();
     assert_eq!(
       loaded.data.get("user").map(String::as_str),
       Some("\"alice\"")
     );
 
-    store.remove(&data.id).await;
-    assert!(store.load(&data.id).await.is_none());
+    store.remove(&data.id).await.unwrap();
+    assert!(store.load(&data.id).await.unwrap().is_none());
   }
 
   #[tokio::test]
   async fn test_load_unknown_id_is_none() {
     let store = MemorySessionStore::new();
-    assert!(store.load("does-not-exist").await.is_none());
+    assert!(store.load("does-not-exist").await.unwrap().is_none());
   }
 
   #[tokio::test]
@@ -360,12 +322,12 @@ mod tests {
     for i in 0..64u32 {
       let mut data = SessionData::new();
       data.data.insert("n".to_string(), i.to_string());
-      store.save(&data).await;
+      store.save(&data, None).await.unwrap();
       ids.push(data.id);
     }
     // Hard cap enforced; the most recently saved session survives.
     assert!(store.entries.lock().unwrap().len() <= 8);
-    assert!(store.load(&ids[63]).await.is_some());
+    assert!(store.load(&ids[63]).await.unwrap().is_some());
   }
 
   #[tokio::test]
@@ -373,7 +335,7 @@ mod tests {
     let store = MemorySessionStore::default();
     let data = SessionData::new();
     let live = SessionData::new();
-    store.save(&live).await;
+    store.save(&live, None).await.unwrap();
     let expire = || {
       let mut entries = store.entries.lock().unwrap();
       let entry = entries.get_mut(&data.id).unwrap();
@@ -381,14 +343,14 @@ mod tests {
       entry.deadline = Some(Instant::now());
     };
     let ttl = Some(Duration::from_secs(60));
-    store.save_with_ttl(&data, ttl).await;
+    store.save(&data, ttl).await.unwrap();
     expire();
-    assert!(store.load(&data.id).await.is_none());
-    store.save_with_ttl(&data, ttl).await;
+    assert!(store.load(&data.id).await.unwrap().is_none());
+    store.save(&data, ttl).await.unwrap();
     expire();
     assert_eq!(store.sweep_expired(), 1);
     assert_eq!(store.sweep_expired(), 0);
-    store.save_with_ttl(&data, ttl).await;
+    store.save(&data, ttl).await.unwrap();
     expire();
     let store = store.with_sweep_interval(Duration::from_millis(5));
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -398,7 +360,7 @@ mod tests {
     })
     .await
     .unwrap();
-    assert!(store.load(&live.id).await.is_some());
+    assert!(store.load(&live.id).await.unwrap().is_some());
     let weak = Arc::downgrade(&store.entries);
     drop(store);
     assert!(weak.upgrade().is_none());
@@ -409,11 +371,11 @@ mod tests {
     let store = MemorySessionStore::with_capacity(2);
     let a = SessionData::new();
     let b = SessionData::new();
-    store.save(&a).await;
-    store.save(&b).await;
-    store.save(&b).await;
-    assert!(store.load(&a.id).await.is_some());
-    store.save_with_ttl(&a, Some(Duration::ZERO)).await;
-    assert!(store.load(&a.id).await.is_none());
+    store.save(&a, None).await.unwrap();
+    store.save(&b, None).await.unwrap();
+    store.save(&b, None).await.unwrap();
+    assert!(store.load(&a.id).await.unwrap().is_some());
+    store.save(&a, Some(Duration::ZERO)).await.unwrap();
+    assert!(store.load(&a.id).await.unwrap().is_none());
   }
 }

@@ -136,7 +136,7 @@ origin checks and CSRF origin checks must use the browser-visible origin.
 In-memory sessions and rate limits are process-local. Use a remote backend
 when multiple replicas must revoke sessions or enforce one quota.
 
-Implement `FallibleSessionStore` for production session storage. The session
+Implement `SessionStore` for production session storage. The session
 middleware returns `503` when a load, save, refresh or revocation fails.
 This prevents a backend outage from becoming an anonymous request or a
 reported login with no stored session.

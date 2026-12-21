@@ -24,7 +24,7 @@ CI. Raising it is called out in the release notes.
    default feature stays disabled across an upgrade.
 
 ```sh
-cargo update -p desirable --precise 5.6.0
+cargo update -p desirable --precise 6.0.0
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
@@ -55,10 +55,23 @@ old example must run migrations and bootstrap separately before serving.
 `serve` no longer mutates the database schema or an existing administrator
 password.
 
+## Upgrade behavior in 6.0
+
+Version 6.0 unifies `SessionStore` and removes the transitional
+`FallibleSessionStore`, `SessionManager::with_fallible_store`,
+`try_persist_session` and `try_revoke_session` APIs. Every store now returns
+results and every server-side session fails closed.
+
+Follow the [6.0 migration guide](migration-6.md) before deploying. Cookie
+format and stored session data are unchanged, so mixed 5.6 and 6.0 replicas
+can share a Redis store during a rolling deployment once both versions use
+compatible fail-closed adapters.
+
 ## Major-version migrations
 
 The repository keeps detailed guides for breaking releases:
 
+- [Desirable 5.x to 6.0](migration-6.md) unifies fail-closed session storage.
 - [Desirable 4.x to 5.0](migration-5.md) replaces the public route parameter
   type with `desirable::Params`.
 - [Desirable 3.x to 4.0](migration-4.md) covers the parameter and response
