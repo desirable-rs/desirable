@@ -126,7 +126,7 @@ struct RouteEntry {
 #[derive(Clone)]
 enum MountSegment {
   Literal(String),
-  Param(String),
+  Param(Arc<str>),
 }
 
 /// A compiled mount prefix: literal and `:param` segments matched against the
@@ -154,7 +154,7 @@ impl MountPattern {
       .split('/')
       .map(|segment| {
         if let Some(name) = segment.strip_prefix(':').filter(|name| !name.is_empty()) {
-          MountSegment::Param(name.to_string())
+          MountSegment::Param(Arc::from(name))
         } else {
           literal_count += 1;
           MountSegment::Literal(segment.to_string())
@@ -202,7 +202,7 @@ impl MountPattern {
         .zip(path.strip_prefix('/').unwrap_or(path).split('/'))
       {
         if let MountSegment::Param(name) = segment {
-          params.insert(name.clone(), value.to_owned());
+          params.insert_shared(Arc::clone(name), value.to_owned());
         }
       }
     }

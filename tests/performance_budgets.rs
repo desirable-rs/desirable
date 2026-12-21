@@ -1,0 +1,157 @@
+//! Machine-independent allocation budgets for the routing match path.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
+
+#[path = "../src/router/matcher/index.rs"]
+mod index;
+#[path = "../src/params.rs"]
+mod params;
+#[path = "../src/router/pattern.rs"]
+mod pattern;
+
+use index::Index;
+pub use params::Params;
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+  calls: u64,
+  bytes: u64,
+}
+
+thread_local! {
+  static COUNTS: Cell<Counts> = const { Cell::new(Counts { calls: 0, bytes: 0 }) };
+}
+
+fn record(size: usize) {
+  let _ = COUNTS.try_with(|cell| {
+    let mut counts = cell.get();
+    counts.calls += 1;
+    counts.bytes += size as u64;
+    cell.set(counts);
+  });
+}
+
+fn measure<T>(operation: impl FnOnce() -> T) -> (T, Counts) {
+  COUNTS.with(|cell| cell.set(Counts::default()));
+  let output = operation();
+  let counts = COUNTS.with(|cell| cell.get());
+  (output, counts)
+}
+
+struct Counting;
+
+// SAFETY: every operation forwards the original pointer and layout to System.
+// The counters use const-initialized thread-local Cells and allocate nothing.
+unsafe impl GlobalAlloc for Counting {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    record(layout.size());
+    unsafe { System.alloc(layout) }
+  }
+
+  unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+    record(layout.size());
+    unsafe { System.alloc_zeroed(layout) }
+  }
+
+  unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    record(size);
+    unsafe { System.realloc(ptr, layout, size) }
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    unsafe { System.dealloc(ptr, layout) }
+  }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn index() -> Index<()> {
+  let mut index = Index::default();
+  index.add("/health", ());
+  index.add("/items/:id", ());
+  index.add("/teams/:team/items/:id", ());
+  index.add("/files/*path", ());
+  index
+}
+
+#[test]
+fn probes_and_misses_do_not_allocate() {
+  let index = index();
+  let ((), counts) = measure(|| {
+    for _ in 0..1_000 {
+      assert!(black_box(index.contains(black_box("/health"))));
+      assert!(black_box(index.contains(black_box("/items/42"))));
+      assert!(!black_box(index.contains(black_box("/missing"))));
+    }
+  });
+  assert_eq!(counts.calls, 0, "probes must remain allocation-free");
+  assert_eq!(counts.bytes, 0);
+}
+
+#[test]
+fn captures_share_one_small_collection_and_allocate_only_values() {
+  let index = index();
+  let (one, one_counts) = measure(|| {
+    for _ in 0..1_000 {
+      let (_, params) = black_box(index.recognize(black_box("/items/42"))).unwrap();
+      assert_eq!(params.find("id"), Some("42"));
+    }
+  });
+  assert_eq!(one, ());
+  assert_eq!(
+    one_counts.calls, 2_000,
+    "one capture must allocate one small collection and one owned value"
+  );
+
+  let (two, two_counts) = measure(|| {
+    for _ in 0..1_000 {
+      let (_, params) = black_box(index.recognize(black_box("/teams/acme/items/42"))).unwrap();
+      assert_eq!(params.find("team"), Some("acme"));
+      assert_eq!(params.find("id"), Some("42"));
+    }
+  });
+  assert_eq!(two, ());
+  assert_eq!(
+    two_counts.calls, 3_000,
+    "two captures must reuse the collection and allocate two owned values"
+  );
+
+  let (wildcard, wildcard_counts) = measure(|| {
+    for _ in 0..1_000 {
+      let (_, params) = black_box(index.recognize(black_box("/files/a/b/c"))).unwrap();
+      assert_eq!(params.find("path"), Some("a/b/c"));
+    }
+  });
+  assert_eq!(wildcard, ());
+  assert_eq!(wildcard_counts.calls, 2_000);
+}
+
+#[test]
+fn params_content_equality_does_not_depend_on_name_storage() {
+  let mut public = Params::new();
+  public.insert("team".to_string(), "acme".to_string());
+  public.insert("id".to_string(), "42".to_string());
+
+  let index = index();
+  let (_, matched) = index.recognize("/teams/acme/items/42").unwrap();
+  assert_eq!(matched.find("id"), Some("42"));
+  assert_eq!(matched.find("team"), Some("acme"));
+  assert_eq!(
+    matched.iter().collect::<Vec<_>>(),
+    [("id", "42"), ("team", "acme")]
+  );
+
+  let mut merged = Params::new();
+  merged.insert("team".to_string(), "old".to_string());
+  merged.merge(matched);
+  assert_eq!(merged.find("team"), Some("acme"));
+  assert_eq!(merged.find("id"), Some("42"));
+  assert_eq!(
+    merged.iter().collect::<Vec<_>>(),
+    [("id", "42"), ("team", "acme")]
+  );
+  assert_eq!(public.find("team"), Some("acme"));
+}

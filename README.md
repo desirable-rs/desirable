@@ -1088,7 +1088,9 @@ Static paths use an exact-match map. Desirable compiles dynamic paths into
 a per-method segment trie. It tracks competing matches iteratively and only
 copies parameters for the winner. Method probes skip capture collection.
 `Request::params()` borrows `desirable::Params`. Nested routes move captured
-strings into the request, with inner values taking precedence.
+strings into the request, with inner values taking precedence. Route and mount
+parameter names are shared, while a compact two-entry allocation keeps the
+common parameter collection small.
 Nested routers inspect candidate prefixes without collecting segments and
 materialize captures only for the winning mount.
 
@@ -1099,6 +1101,10 @@ case at the same table size. Per-request measurements cover
 allocation calls, requested bytes, p50, p99 and throughput. Both ends of the
 connection run in one process, so these counts include the client. For
 middleware overhead use `cargo bench --bench middleware_overhead`.
+
+Use `cargo bench --bench allocations` for matcher-only and in-memory service
+allocation counts. `tests/performance_budgets.rs` enforces machine-independent
+allocation budgets for probes, misses, captures, and wildcard matching.
 
 Use `cargo bench --bench routing_load` for mixed HTTP/1.1 traffic on 1, 8
 and 32 persistent connections. The benchmark checks client-specific captures,

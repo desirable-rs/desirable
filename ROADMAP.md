@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-21, against 5.3.0.
+Last updated 2026-12-21, against 5.4.0.
 
 ## Release plan
 
@@ -23,7 +23,7 @@ exercises all three APIs with the default feature set.
 | 5.1.0 | P0 | Choose client-facing text in custom error responses | Released |
 | 5.2.0 | P1 | Diagnose duplicate routes and serve cache-aware representations | Released |
 | 5.3.0 | P0 | Finish resource lifetimes on failure paths | Released |
-| 5.4.0 | P1 | Measure and protect hot-path performance | Planned |
+| 5.4.0 | P1 | Measure and protect hot-path performance | Released |
 | 5.5.0 | P2 | Make the public API and documentation more coherent | Planned |
 | 5.6.0 | P2 | Validate the production deployment story | Planned |
 | 6.0.0 | Demand-gated | Remove APIs only when concrete breakage buys real simplicity | Not scheduled |
@@ -74,14 +74,30 @@ start:
 - Seeded adversarial routing, cancellation, and connection-churn tests extend
   the reliability baseline.
 
-### 5.4.0 and later — engineering depth
+### 5.4.0 — Measured request-path allocations
+
+**Released 2026-12-21**
+[Design](docs/superpowers/specs/2026-12-21-desirable-v5.4-design.md) and
+[measurements](docs/superpowers/specs/2026-12-21-desirable-v5.4-release.md).
+
+- Replace the parameter tree with a compact sorted vector that reserves two
+  entries and shares route/mount names as `Arc<str>`.
+- Keep up to two matcher capture ranges inline, removing spill allocation for
+  common one- and two-capture routes.
+- Keep the first completion observation and structured log inline and share
+  reserved fallback labels.
+- Add `cargo bench --bench allocations` plus thread-local allocation budgets
+  in `tests/performance_budgets.rs`; wall-clock timing stays out of CI.
+- Keep the public middleware traits unchanged. The measured per-layer boxing
+  cost does not justify a breaking redesign.
+
+### 5.5.0 and later — engineering depth
 
 These milestones are intentionally smaller and evidence-driven:
 
 | Target | Focus | Entry condition |
 | --- | --- | --- |
-| 5.4.0 | Allocations, reproducible benchmarks, regression budgets | 5.3 reliability gate passes |
-| 5.5.0 | Public API audit, composition ergonomics, documentation and examples | Hot paths are measured |
+| 5.5.0 | Public API audit, composition ergonomics, documentation and examples | 5.4 allocation gate passes |
 | 5.6.0 | Complete reference application, deployment and upgrade practices | API surface stabilizes |
 | 6.0.0 | Breaking simplification | A concrete usage or maintenance cost justifies it |
 
@@ -238,6 +254,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 5.1.0 | Client-facing errors | Opt-in public messages for custom renderers and updated JSON examples |
 | 5.2.0 | Route diagnostics and representation selection | Duplicate registrations, Vary handling and weighted Accept selection |
 | 5.3.0 | Failure-path resource ownership | Atomic uploads, safe Unix socket lifecycle, bounded streaming drain, TLS shutdown cancellation and tracked SSE pumps |
+| 5.4.0 | Measured request-path allocations | Compact shared-name Params, inline capture/observer storage, allocation benchmark and thread-local regression budgets |
 
 ## Historical baseline at 3.11
 

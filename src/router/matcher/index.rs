@@ -1,6 +1,7 @@
 //! Ordered segment trie. Node IDs follow creation order and never change.
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::pattern::{Part, parts, tokens};
 use crate::Params;
@@ -54,7 +55,7 @@ impl Literals {
 
 struct Route<T> {
   handler: T,
-  names: Vec<String>,
+  names: Vec<Arc<str>>,
   // Lexicographic specificity: literal segments, parameters, then tails.
   rank: [usize; 3],
 }
@@ -102,12 +103,48 @@ impl<T> InlineFirst<T> {
   }
 }
 
-type Spans = InlineFirst<Range<usize>>;
+#[derive(Clone, Default)]
+struct InlineTwo<T> {
+  first: Option<T>,
+  second: Option<T>,
+  rest: Vec<T>,
+}
+
+impl<T> InlineTwo<T> {
+  fn push(&mut self, value: T) {
+    if self.first.is_none() {
+      self.first = Some(value);
+    } else if self.second.is_none() {
+      self.second = Some(value);
+    } else {
+      self.rest.push(value);
+    }
+  }
+
+  fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
+    self
+      .first
+      .take()
+      .into_iter()
+      .chain(self.second.take())
+      .chain(self.rest.drain(..))
+  }
+
+  fn last_mut(&mut self) -> Option<&mut T> {
+    self
+      .rest
+      .last_mut()
+      .or(self.second.as_mut())
+      .or(self.first.as_mut())
+  }
+}
+
+type CaptureSpans = InlineTwo<Range<usize>>;
 
 #[derive(Default)]
 struct State {
   node: usize,
-  spans: Spans,
+  spans: CaptureSpans,
 }
 
 impl<T> Index<T> {
@@ -129,11 +166,11 @@ impl<T> Index<T> {
       }
       separator = boundary;
       at = if part == Part::Param {
-        route.names.push(value.into());
+        route.names.push(Arc::from(value));
         route.rank[1] += 1;
         *node.param.get_or_insert(next)
       } else if part == Part::Tail {
-        route.names.push(value.into());
+        route.names.push(Arc::from(value));
         route.rank[2] += 1;
         *node.tail.get_or_insert(next)
       } else {
@@ -167,7 +204,7 @@ impl<T> Index<T> {
     let mut params = Params::new();
     for (name, span) in route.names.iter().zip(spans.drain()) {
       if !name.is_empty() {
-        params.insert(name.clone(), path[span].to_owned());
+        params.insert_shared(Arc::clone(name), path[span].to_owned());
       }
     }
     Some((&route.handler, params))
@@ -177,7 +214,7 @@ impl<T> Index<T> {
     self.walk::<false>(path).is_some()
   }
 
-  fn walk<const CAPTURE: bool>(&self, path: &str) -> Option<(&Route<T>, Spans)> {
+  fn walk<const CAPTURE: bool>(&self, path: &str) -> Option<(&Route<T>, CaptureSpans)> {
     let body = path.strip_prefix('/').unwrap_or(path);
     let mut start = path.len() - body.len();
     let mut active = InlineFirst::default();
@@ -222,7 +259,7 @@ impl<T> Index<T> {
           };
           if CAPTURE && kind != Edge::Literal {
             if state.node == id {
-              let last = ranges.rest.last_mut().or(ranges.first.as_mut());
+              let last = ranges.last_mut();
               last.expect("capture continuation has an open span").end = end;
             } else {
               ranges.push(start..end);

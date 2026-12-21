@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.4.0] - 2026-12-21
+
+- Replace the private parameter tree with a compact sorted vector that reserves
+  two entries and shares route/mount parameter names as `Arc<str>`. Public
+  `Params` behavior, ordering and owned values are unchanged.
+- Keep up to two matcher capture ranges inline, removing spill allocation for
+  common one- and two-capture routes.
+- Keep the first completion observation and structured log inline, and share
+  reserved fallback labels for observed 404/405 responses.
+- Add `cargo bench --bench allocations` and thread-local allocation budgets in
+  `tests/performance_budgets.rs`. Matcher capture allocations fall from 3 to 2
+  for one parameter and from 6 to 3 for two; dynamic `TestClient` requests
+  remove one allocation and about 466 requested bytes.
+- Keep middleware trait dispatch and all public APIs unchanged. Quick latency
+  runs showed no statistically significant change, so no timing improvement is
+  claimed. No new dependency or feature flag.
+
 ## [5.3.0] - 2026-12-21
 
 > **Upgrade note** — `Request::save_body_to` now commits through a temporary
@@ -1548,6 +1565,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[5.4.0]: https://github.com/desirable-rs/desirable/compare/v5.3.0...v5.4.0
 [5.3.0]: https://github.com/desirable-rs/desirable/compare/v5.2.0...v5.3.0
 [5.2.0]: https://github.com/desirable-rs/desirable/compare/v5.1.0...v5.2.0
 [5.1.0]: https://github.com/desirable-rs/desirable/compare/v5.0.0...v5.1.0

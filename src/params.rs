@@ -1,7 +1,14 @@
 //! Named path captures from routes and enclosing mounts.
 
-use std::collections::{BTreeMap, btree_map};
 use std::ops::Index;
+use std::slice;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Entry {
+  name: Arc<str>,
+  value: String,
+}
 
 /// Owned path parameters in ascending name order.
 ///
@@ -20,7 +27,7 @@ use std::ops::Index;
 /// ```
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Params {
-  entries: BTreeMap<String, String>,
+  entries: Vec<Entry>,
 }
 
 impl Params {
@@ -32,13 +39,46 @@ impl Params {
 
   /// Adds a named capture, replacing any previous value for the name.
   pub fn insert(&mut self, name: String, value: String) {
-    self.entries.insert(name, value);
+    self.insert_entry(Entry {
+      name: Arc::from(name),
+      value,
+    });
+  }
+
+  /// Adds a capture whose name is shared with a compiled route or mount.
+  pub(crate) fn insert_shared(&mut self, name: Arc<str>, value: String) {
+    self.insert_entry(Entry { name, value });
+  }
+
+  fn insert_entry(&mut self, entry: Entry) {
+    match self
+      .entries
+      .binary_search_by(|probe| probe.name.as_ref().cmp(entry.name.as_ref()))
+    {
+      Ok(index) => self.entries[index] = entry,
+      Err(index) => {
+        if self.entries.is_empty() {
+          // Most routes have one or two captures. One small allocation avoids
+          // reallocating when the second value arrives.
+          self.entries.reserve_exact(2);
+        }
+        self.entries.insert(index, entry);
+      }
+    }
+  }
+
+  fn get_entry(&self, name: &str) -> Option<&Entry> {
+    self
+      .entries
+      .binary_search_by(|probe| probe.name.as_ref().cmp(name))
+      .ok()
+      .map(|index| &self.entries[index])
   }
 
   /// Returns the raw capture, or `None` if the name is absent.
   #[must_use]
   pub fn find(&self, name: &str) -> Option<&str> {
-    self.entries.get(name).map(String::as_str)
+    self.get_entry(name).map(|entry| entry.value.as_str())
   }
 
   /// Returns the number of distinct names.
@@ -61,8 +101,10 @@ impl Params {
   pub(crate) fn merge(&mut self, inner: Self) {
     if self.is_empty() {
       *self = inner;
-    } else {
-      self.entries.extend(inner.entries);
+      return;
+    }
+    for entry in inner.entries {
+      self.insert_entry(entry);
     }
   }
 }
@@ -72,7 +114,7 @@ impl Index<&str> for Params {
   type Output = String;
 
   fn index(&self, name: &str) -> &String {
-    &self.entries[name]
+    &self.get_entry(name).expect("no entry found for key").value
   }
 }
 
@@ -87,13 +129,16 @@ impl<'a> IntoIterator for &'a Params {
 
 /// Borrowed entries from [`Params::iter`], sorted by name.
 #[derive(Clone, Debug)]
-pub struct Iter<'a>(btree_map::Iter<'a, String, String>);
+pub struct Iter<'a>(slice::Iter<'a, Entry>);
 
 impl<'a> Iterator for Iter<'a> {
   type Item = (&'a str, &'a str);
 
   fn next(&mut self) -> Option<Self::Item> {
-    self.0.next().map(|(k, v)| (k.as_str(), v.as_str()))
+    self
+      .0
+      .next()
+      .map(|entry| (entry.name.as_ref(), entry.value.as_str()))
   }
 
   fn size_hint(&self) -> (usize, Option<usize>) {
@@ -107,6 +152,7 @@ impl std::iter::FusedIterator for Iter<'_> {}
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::collections::BTreeMap;
 
   #[test]
   fn merge_moves_values_and_preserves_order() {
@@ -126,6 +172,66 @@ mod tests {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries.next(), Some(("z", "last")));
     assert_eq!(entries.next(), None);
+  }
+
+  #[test]
+  fn shared_names_compare_by_content_and_keep_sorted_order() {
+    let mut params = Params::new();
+    params.insert_shared(Arc::from("z"), "last".into());
+    params.insert_shared(Arc::from("a"), "first".into());
+    params.insert_shared(Arc::from("m"), "middle".into());
+
+    let mut owned = Params::new();
+    owned.insert("a".into(), "first".into());
+    owned.insert("m".into(), "middle".into());
+    owned.insert("z".into(), "last".into());
+    assert_eq!(params, owned);
+    assert_eq!(
+      params.iter().collect::<Vec<_>>(),
+      [("a", "first"), ("m", "middle"), ("z", "last")]
+    );
+
+    params.insert_shared(Arc::from("m"), "updated".into());
+    assert_eq!(params.find("m"), Some("updated"));
+    assert_eq!(params.len(), 3);
+  }
+
+  #[test]
+  fn compact_storage_matches_btreemap_across_updates_and_merges() {
+    let mut params = Params::new();
+    let mut expected = BTreeMap::new();
+    for i in 0..256 {
+      let name = format!("k{:02}", (i * 37) % 19);
+      let value = format!("v{i}");
+      params.insert(name.clone(), value.clone());
+      expected.insert(name, value);
+      assert_eq!(params.len(), expected.len());
+    }
+    assert_eq!(
+      params.iter().collect::<Vec<_>>(),
+      expected
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect::<Vec<_>>()
+    );
+
+    let mut inner = Params::new();
+    inner.insert("k05".into(), "inner-05".into());
+    inner.insert("k99".into(), "inner-99".into());
+    inner.insert("k00".into(), "inner-00".into());
+    params.merge(inner);
+    expected.insert("k05".into(), "inner-05".into());
+    expected.insert("k99".into(), "inner-99".into());
+    expected.insert("k00".into(), "inner-00".into());
+    assert_eq!(
+      params.iter().collect::<Vec<_>>(),
+      expected
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(params.find("k99"), Some("inner-99"));
+    assert_eq!(params.find("absent"), None);
   }
 
   #[test]

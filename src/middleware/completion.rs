@@ -1,5 +1,5 @@
 //! One completion boundary shared by all routers in a request.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use hyper::{StatusCode, header::HeaderValue};
@@ -8,11 +8,53 @@ use super::logger::AccessLog;
 use super::metrics::Observation;
 use crate::{Request, Response};
 
+static UNKNOWN_ROUTE: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("<unknown>"));
+static NOT_FOUND_ROUTE: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("<not_found>"));
+static METHOD_NOT_ALLOWED_ROUTE: LazyLock<Arc<str>> =
+  LazyLock::new(|| Arc::from("<method_not_allowed>"));
+
+struct InlineList<T> {
+  first: Option<T>,
+  rest: Vec<T>,
+}
+
+impl<T> Default for InlineList<T> {
+  fn default() -> Self {
+    Self {
+      first: None,
+      rest: Vec::new(),
+    }
+  }
+}
+
+impl<T> InlineList<T> {
+  fn push(&mut self, value: T) {
+    if self.first.is_none() {
+      self.first = Some(value);
+    } else {
+      self.rest.push(value);
+    }
+  }
+
+  fn is_empty(&self) -> bool {
+    self.first.is_none()
+  }
+}
+
+impl<T> IntoIterator for InlineList<T> {
+  type Item = T;
+  type IntoIter = std::iter::Chain<std::option::IntoIter<T>, std::vec::IntoIter<T>>;
+
+  fn into_iter(self) -> Self::IntoIter {
+    self.first.into_iter().chain(self.rest)
+  }
+}
+
 #[derive(Default)]
 struct Pending {
   route: Option<Arc<str>>,
-  observations: Vec<Observation>,
-  logs: Vec<AccessLog>,
+  observations: InlineList<Observation>,
+  logs: InlineList<AccessLog>,
   echo: Option<HeaderValue>,
 }
 
@@ -26,8 +68,10 @@ impl Completion {
   pub fn select(&self, template: Option<&Arc<str>>, fallback: Option<&'static str>) {
     let mut pending = self.pending.lock().unwrap();
     pending.route = Some(match (fallback, template, &pending.route) {
+      (Some("<not_found>"), _, _) => Arc::clone(&NOT_FOUND_ROUTE),
+      (Some("<method_not_allowed>"), _, _) => Arc::clone(&METHOD_NOT_ALLOWED_ROUTE),
       (Some(label), _, _) => Arc::from(label),
-      (_, None, _) => Arc::from("<unknown>"),
+      (_, None, _) => Arc::clone(&UNKNOWN_ROUTE),
       (_, Some(route), None) => route.clone(),
       (_, Some(route), Some(prefix)) => Arc::from(format!(
         "{}/{}",
