@@ -119,8 +119,13 @@ The drain timeout stops waiting. It does not forcibly cancel every task.
 For WebSocket routes, configure `WebSocketOptions` heartbeat and idle
 timeouts shorter than the edge idle timeout. The default drain behavior sends
 `1001 Going Away`, so clients can reconnect during a rolling deployment.
+Set `send_timeout` below the edge write timeout so one peer that stops reading
+cannot retain the shared writer or a blocked receive task indefinitely.
+Advertise only subprotocols the application implements through
+`WebSocketOptions::subprotocols`, ordered by server preference.
 Expose `WebSocketMetrics` beside HTTP metrics to observe active connections,
-message volume, connection duration and close reasons after response handoff.
+message volume, connection duration, close reasons and send timeouts after
+response handoff.
 
 ## Terminate TLS at a trusted edge
 

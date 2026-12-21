@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.2.0] - 2026-12-22
+
+- Add `WebSocketOptions::subprotocols` for RFC 6455 subprotocol negotiation.
+  Server preference order is preserved, configured routes reject handshakes
+  with no matching offer, and malformed protocol lists return `400`. HTTP/1.1
+  Upgrade and HTTP/2 extended CONNECT use the same selection rules.
+- Expose the selected protocol through `WebSocketContext::protocol()` and
+  `TestWebSocket::protocol()`.
+- Add opt-in `WebSocketOptions::send_timeout` for the complete outbound wait,
+  including the shared writer lock and transport flush. A timed-out write
+  returns `ErrorKind::TimedOut`, closes the connection as abnormal and wakes a
+  blocked receiver.
+- Make `WebSocketSender` cloneable so multiple tasks can produce messages on
+  one split connection without an application-side writer lock.
+- Add `WebSocketMetrics::send_timeouts()` and the
+  `desirable_websocket_send_timeouts_total` Prometheus counter. Timed-out
+  connections remain visible through the existing closed and abnormal-close
+  counters.
+- Update the README, deployment guide and WebSocket example with protocol
+  negotiation and bounded-write guidance. No dependency or feature-flag
+  changes.
+
 ## [6.1.0] - 2026-12-22
 
 > **Upgrade note** — Established WebSocket connections now send
@@ -1663,6 +1685,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.2.0]: https://github.com/desirable-rs/desirable/compare/v6.1.0...v6.2.0
 [6.1.0]: https://github.com/desirable-rs/desirable/compare/v6.0.0...v6.1.0
 [6.0.0]: https://github.com/desirable-rs/desirable/compare/v5.6.0...v6.0.0
 [5.6.0]: https://github.com/desirable-rs/desirable/compare/v5.5.0...v5.6.0

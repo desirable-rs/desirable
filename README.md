@@ -531,13 +531,21 @@ receiving. Keep both tasks within the callback to include them in draining.
 
 Use `Router::websocket_with_options` for production connection controls.
 `WebSocketOptions` adds heartbeat Ping, idle timeout, connection metrics and
-graceful shutdown policy. Heartbeats run while the receive side is polled.
+graceful shutdown policy, plus optional send timeouts and subprotocol
+negotiation. Heartbeats run while the receive side is polled.
 Listener drain sends `1001 Going Away` by default. Use
 `close_on_shutdown(false)` when the callback needs to send its own close code.
 `conn.context()` exposes the connection ID, request ID, client IP, readiness
-and drain tokens. `WebSocketMetrics` continues after HTTP response accounting
-ends and renders Prometheus counters for active connections, messages, bytes,
-duration and close reasons. `TestServer::websocket` and
+and drain tokens, and the negotiated subprotocol. Configure
+`subprotocols(["chat.v2", "chat.v1"])` in server-preference order. A
+configured list rejects handshakes that offer no supported protocol.
+`send_timeout` bounds each write, including waiting for the shared writer, and
+wakes a blocked receiver when a slow peer exhausts the timeout. It is
+disabled by default. Cloned
+`WebSocketSender` values share one connection for multi-task producers.
+`WebSocketMetrics` continues after HTTP response accounting ends and renders
+Prometheus counters for active connections, messages, bytes, duration, close
+reasons and send timeouts. `TestServer::websocket` and
 `TestServer::websocket_h2` provide HTTP/1.1 and extended-CONNECT test clients.
 
 ```rust
@@ -577,6 +585,7 @@ app.websocket_with_options(
     WebSocketOptions::new()
         .heartbeat_interval(Duration::from_secs(15))
         .idle_timeout(Duration::from_secs(45))
+        .send_timeout(Duration::from_secs(10))
         .metrics(websocket_metrics.clone()),
     |mut conn: WebSocketConn| async move {
         while let Some(Ok(Message::Text(text))) = conn.recv().await {

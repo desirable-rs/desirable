@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-22, against 6.1.0.
+Last updated 2026-12-22, against 6.2.0.
 
 ## Release plan
 
@@ -28,6 +28,7 @@ exercises all three APIs with the default feature set.
 | 5.6.0 | P2 | Validate the production deployment story | Released |
 | 6.0.0 | Demand-gated | Remove APIs only when concrete breakage buys real simplicity | Released |
 | 6.1.0 | P1 | Operate long-lived WebSocket connections in production | Released |
+| 6.2.0 | P1 | Negotiate WebSocket protocols and bound slow writers | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -167,6 +168,24 @@ start:
   HTTP/1.1 and HTTP/2 extended-CONNECT helpers on `TestServer`.
 - Update the WebSocket example with production lifecycle controls and a
   `/metrics` endpoint.
+
+### 6.2.0 — WebSocket negotiation and bounded delivery
+
+**Released 2026-12-22**
+[Design](docs/superpowers/specs/2026-12-22-desirable-v6.2-design.md).
+
+- Add server-preference subprotocol negotiation for HTTP/1.1 Upgrade and
+  HTTP/2 extended CONNECT, with strict validation and `400` rejection for
+  missing or malformed offers.
+- Expose the negotiated protocol through `WebSocketContext::protocol()` and
+  the WebSocket test client.
+- Add an opt-in send timeout covering writer-lock wait and transport flush.
+  Timed-out writes wake blocked receivers, close as abnormal and increment a
+  dedicated metric.
+- Make `WebSocketSender` cloneable for multi-task producers sharing one split
+  connection.
+- Add send-timeout Prometheus accounting and update the README, deployment
+  guide and WebSocket example.
 
 ### Later — demand-gated simplification
 
@@ -327,6 +346,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 5.6.0 | Production deployment and fail-closed sessions | Fallible session storage, generic 503 failure semantics, production auth reference, deployment/upgrade guides and container workflow |
 | 6.0.0 | One fail-closed session contract | Unified result-returning SessionStore, removed transitional session APIs, migration guide and explicit major-version semver policy |
 | 6.1.0 | Production WebSocket lifecycle | Connection context, heartbeat and idle controls, graceful 1001 drain, close-reason metrics and WebSocket test clients |
+| 6.2.0 | WebSocket negotiation and bounded delivery | Subprotocol selection, bounded writes, cloneable senders, receiver wake-up and send-timeout metrics |
 
 ## Historical baseline at 3.11
 

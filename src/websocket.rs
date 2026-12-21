@@ -21,6 +21,7 @@
 
 use std::fmt::{self, Write as _};
 use std::future::pending;
+use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -158,6 +159,7 @@ struct WebSocketMetricsState {
   protocol_closes: AtomicU64,
   abnormal_closes: AtomicU64,
   other_closes: AtomicU64,
+  send_timeouts: AtomicU64,
   duration_us: AtomicU64,
 }
 
@@ -260,7 +262,22 @@ impl WebSocketMetrics {
       s.total_duration_us as f64 / 1e6
     )
     .unwrap();
+    writeln!(
+      text,
+      "# HELP desirable_websocket_send_timeouts_total WebSocket writes cancelled by send timeout.\n\
+       # TYPE desirable_websocket_send_timeouts_total counter\n\
+       desirable_websocket_send_timeouts_total {}",
+      self.send_timeouts()
+    )
+    .unwrap();
     text
+  }
+
+  /// Number of writes cancelled because they exceeded the configured send
+  /// timeout.
+  #[must_use]
+  pub fn send_timeouts(&self) -> u64 {
+    self.state.send_timeouts.load(Ordering::Relaxed)
   }
 
   fn opened(&self) {
@@ -304,6 +321,10 @@ impl WebSocketMetrics {
     }
     .fetch_add(1, Ordering::Relaxed);
   }
+
+  fn send_timed_out(&self) {
+    self.state.send_timeouts.fetch_add(1, Ordering::Relaxed);
+  }
 }
 
 /// Metadata and server signals captured for one upgraded connection.
@@ -311,6 +332,7 @@ impl WebSocketMetrics {
 pub struct WebSocketContext {
   connection_id: Arc<str>,
   request_id: Option<Arc<str>>,
+  protocol: Option<Arc<str>>,
   client_ip: Option<IpAddr>,
   shutdown: Option<CancellationToken>,
   ready: Option<CancellationToken>,
@@ -321,6 +343,7 @@ impl fmt::Debug for WebSocketContext {
     f.debug_struct("WebSocketContext")
       .field("connection_id", &self.connection_id)
       .field("request_id", &self.request_id)
+      .field("protocol", &self.protocol)
       .field("client_ip", &self.client_ip)
       .field("shutdown", &self.shutdown.is_some())
       .field("ready", &self.ready.is_some())
@@ -331,6 +354,7 @@ impl fmt::Debug for WebSocketContext {
 impl WebSocketContext {
   fn new(
     request_id: Option<String>,
+    protocol: Option<String>,
     client_ip: Option<IpAddr>,
     shutdown: Option<CancellationToken>,
     ready: Option<CancellationToken>,
@@ -338,6 +362,7 @@ impl WebSocketContext {
     Self {
       connection_id: Arc::from(generate_id()),
       request_id: request_id.map(Arc::from),
+      protocol: protocol.map(Arc::from),
       client_ip,
       shutdown,
       ready,
@@ -354,6 +379,12 @@ impl WebSocketContext {
   #[must_use]
   pub fn request_id(&self) -> Option<&str> {
     self.request_id.as_deref()
+  }
+
+  /// The WebSocket subprotocol selected during the handshake, when any.
+  #[must_use]
+  pub fn protocol(&self) -> Option<&str> {
+    self.protocol.as_deref()
   }
 
   /// The proxy-aware client address captured before the upgrade.
@@ -466,7 +497,8 @@ impl WebSocketLimits {
 /// Lifecycle configuration for an accepted WebSocket connection.
 ///
 /// [`WebSocketLimits`] continues to configure protocol resource bounds.
-/// Options add heartbeats, idle expiry, metrics and graceful-drain behavior.
+/// Options add heartbeats, idle expiry, bounded writes, subprotocol
+/// negotiation, metrics and graceful-drain behavior.
 ///
 /// ```rust
 /// # use std::time::Duration;
@@ -475,13 +507,17 @@ impl WebSocketLimits {
 /// let options = WebSocketOptions::new()
 ///   .limits(WebSocketLimits::new().max_message_size(64 * 1024))
 ///   .heartbeat_interval(Duration::from_secs(15))
-///   .idle_timeout(Duration::from_secs(45));
+///   .idle_timeout(Duration::from_secs(45))
+///   .send_timeout(Duration::from_secs(10))
+///   .subprotocols(["chat.v2", "chat.v1"]);
 /// ```
 #[derive(Clone, Debug)]
 pub struct WebSocketOptions {
   limits: WebSocketLimits,
   heartbeat_interval: Option<Duration>,
   idle_timeout: Option<Duration>,
+  send_timeout: Option<Duration>,
+  subprotocols: Vec<String>,
   metrics: Option<WebSocketMetrics>,
   close_on_shutdown: bool,
 }
@@ -492,6 +528,8 @@ impl Default for WebSocketOptions {
       limits: WebSocketLimits::default(),
       heartbeat_interval: None,
       idle_timeout: None,
+      send_timeout: None,
+      subprotocols: Vec::new(),
       metrics: None,
       close_on_shutdown: true,
     }
@@ -542,6 +580,49 @@ impl WebSocketOptions {
     self
   }
 
+  /// Bounds the complete wait for one outbound write, including waiting for
+  /// the shared writer and flushing to the transport.
+  ///
+  /// A timed-out write closes the connection and wakes a blocked receiver.
+  /// Disabled by default. Panics on a zero duration.
+  #[must_use]
+  pub fn send_timeout(mut self, timeout: Duration) -> Self {
+    assert!(
+      !timeout.is_zero(),
+      "WebSocket send timeout must be positive"
+    );
+    self.send_timeout = Some(timeout);
+    self
+  }
+
+  /// Configures accepted WebSocket subprotocols in server-preference order.
+  ///
+  /// When the list is non-empty, the first configured protocol also offered
+  /// by the client is selected. A handshake with no matching protocol is
+  /// rejected with `400 Bad Request`.
+  ///
+  /// # Panics
+  ///
+  /// Panics when a value is not an RFC 6455 HTTP token or the list contains
+  /// duplicates.
+  #[must_use]
+  pub fn subprotocols<I, S>(mut self, protocols: I) -> Self
+  where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+  {
+    let protocols = protocols.into_iter().map(Into::into).collect::<Vec<_>>();
+    for (index, protocol) in protocols.iter().enumerate() {
+      assert!(valid_subprotocol(protocol), "invalid WebSocket subprotocol");
+      assert!(
+        !protocols[..index].contains(protocol),
+        "duplicate WebSocket subprotocol"
+      );
+    }
+    self.subprotocols = protocols;
+    self
+  }
+
   /// Shares connection counters across one or more WebSocket routes.
   #[must_use]
   pub fn metrics(mut self, metrics: WebSocketMetrics) -> Self {
@@ -559,6 +640,63 @@ impl WebSocketOptions {
 }
 
 type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+
+fn valid_subprotocol(value: &str) -> bool {
+  !value.is_empty()
+    && value.bytes().all(|byte| {
+      matches!(
+        byte,
+        b'!'
+          | b'#'
+          | b'$'
+          | b'%'
+          | b'&'
+          | b'\''
+          | b'*'
+          | b'+'
+          | b'-'
+          | b'.'
+          | b'^'
+          | b'_'
+          | b'`'
+          | b'|'
+          | b'~'
+          | b'0'..=b'9'
+          | b'A'..=b'Z'
+          | b'a'..=b'z'
+      )
+    })
+}
+
+fn requested_subprotocols(headers: &hyper::HeaderMap) -> Option<Vec<&str>> {
+  let mut requested = Vec::new();
+  for value in headers.get_all("sec-websocket-protocol") {
+    let value = value.to_str().ok()?;
+    for protocol in value.split(',') {
+      let protocol = protocol.trim();
+      if !valid_subprotocol(protocol) {
+        return None;
+      }
+      requested.push(protocol);
+    }
+  }
+  Some(requested)
+}
+
+fn select_subprotocol<'a>(
+  headers: &hyper::HeaderMap,
+  configured: &'a [String],
+) -> std::result::Result<Option<&'a str>, ()> {
+  let requested = requested_subprotocols(headers).ok_or(())?;
+  if configured.is_empty() {
+    return Ok(None);
+  }
+  configured
+    .iter()
+    .find(|protocol| requested.contains(&protocol.as_str()))
+    .map(|protocol| Some(protocol.as_str()))
+    .ok_or(())
+}
 
 fn origin_allowed(headers: &hyper::HeaderMap, allowed_origin: Option<&str>) -> bool {
   let mut origins = headers.get_all("origin").iter();
@@ -586,6 +724,20 @@ fn data_len(message: &Message) -> Option<usize> {
   (message.is_text() || message.is_binary()).then(|| message.len())
 }
 
+fn closed_error() -> WsError {
+  WsError::Io(io::Error::new(
+    io::ErrorKind::BrokenPipe,
+    "websocket connection is closing",
+  ))
+}
+
+fn send_timeout_error() -> WsError {
+  WsError::Io(io::Error::new(
+    io::ErrorKind::TimedOut,
+    "websocket send timed out",
+  ))
+}
+
 struct ControlState {
   last_inbound: Instant,
   next_ping: Option<Instant>,
@@ -595,10 +747,12 @@ struct ConnectionState {
   context: WebSocketContext,
   heartbeat_interval: Option<Duration>,
   idle_timeout: Option<Duration>,
+  send_timeout: Option<Duration>,
   close_on_shutdown: bool,
   metrics: Option<WebSocketMetrics>,
   control: StdMutex<ControlState>,
   closing: AtomicBool,
+  terminal: CancellationToken,
   close_reason: StdMutex<Option<WebSocketCloseReason>>,
   opened: Instant,
 }
@@ -613,6 +767,7 @@ impl ConnectionState {
     debug!(
       connection_id = context.connection_id(),
       request_id = context.request_id().unwrap_or("-"),
+      protocol = context.protocol().unwrap_or("-"),
       client_ip = ?context.client_ip(),
       "websocket connected"
     );
@@ -620,6 +775,7 @@ impl ConnectionState {
       context,
       heartbeat_interval: options.heartbeat_interval,
       idle_timeout: options.idle_timeout,
+      send_timeout: options.send_timeout,
       close_on_shutdown: options.close_on_shutdown,
       metrics: options.metrics,
       control: StdMutex::new(ControlState {
@@ -627,6 +783,7 @@ impl ConnectionState {
         next_ping,
       }),
       closing: AtomicBool::new(false),
+      terminal: CancellationToken::new(),
       close_reason: StdMutex::new(None),
       opened,
     }
@@ -658,7 +815,11 @@ impl ConnectionState {
   }
 
   fn claim_close(&self) -> bool {
-    !self.closing.swap(true, Ordering::AcqRel)
+    if self.closing.swap(true, Ordering::AcqRel) {
+      return false;
+    }
+    self.terminal.cancel();
+    true
   }
 
   fn record_inbound(&self, message: &Message) {
@@ -674,6 +835,7 @@ impl ConnectionState {
     }
     if let Message::Close(frame) = message {
       self.closing.store(true, Ordering::Release);
+      self.terminal.cancel();
       self.mark_reason(frame.as_ref().map_or(WebSocketCloseReason::Other, |frame| {
         WebSocketCloseReason::from_code(frame.code)
       }));
@@ -688,6 +850,15 @@ impl ConnectionState {
 
   fn record_abnormal(&self) {
     self.mark_reason(WebSocketCloseReason::Abnormal);
+  }
+
+  fn send_timed_out(&self) {
+    self.closing.store(true, Ordering::Release);
+    self.terminal.cancel();
+    self.record_abnormal();
+    if let Some(metrics) = &self.metrics {
+      metrics.send_timed_out();
+    }
   }
 
   fn deadlines(&self) -> (Option<Instant>, Option<Instant>) {
@@ -713,6 +884,51 @@ impl ConnectionState {
     }
   }
 
+  async fn send_sink_message(
+    &self,
+    sink: &Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+    message: Message,
+    allow_closing: bool,
+  ) -> std::result::Result<(), WsError> {
+    let send = async {
+      let mut sink = sink.lock().await;
+      if !allow_closing && self.is_closing() {
+        return Err(closed_error());
+      }
+      sink.send(message).await
+    };
+    match self.send_timeout {
+      Some(timeout) => match tokio::time::timeout(timeout, send).await {
+        Ok(result) => result,
+        Err(_) => {
+          self.send_timed_out();
+          Err(send_timeout_error())
+        }
+      },
+      None => send.await,
+    }
+  }
+
+  async fn flush_sink(
+    &self,
+    sink: &Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+  ) -> std::result::Result<(), WsError> {
+    let flush = async {
+      let mut sink = sink.lock().await;
+      sink.flush().await
+    };
+    match self.send_timeout {
+      Some(timeout) => match tokio::time::timeout(timeout, flush).await {
+        Ok(result) => result,
+        Err(_) => {
+          self.send_timed_out();
+          Err(send_timeout_error())
+        }
+      },
+      None => flush.await,
+    }
+  }
+
   async fn send_close_message(
     &self,
     sink: &Arc<AsyncMutex<SplitSink<Socket, Message>>>,
@@ -725,7 +941,7 @@ impl ConnectionState {
       Message::Close(Some(frame)) => WebSocketCloseReason::from_code(frame.code),
       _ => WebSocketCloseReason::Other,
     };
-    let result = sink.lock().await.send(message).await;
+    let result = self.send_sink_message(sink, message, true).await;
     self.mark_reason(if result.is_ok() {
       reason
     } else {
@@ -744,7 +960,9 @@ impl ConnectionState {
     if !self.claim_close() {
       return Ok(());
     }
-    let result = sink.lock().await.send(close_message(code, reason)).await;
+    let result = self
+      .send_sink_message(sink, close_message(code, reason), true)
+      .await;
     self.mark_reason(if result.is_ok() {
       close_reason
     } else {
@@ -760,7 +978,20 @@ impl ConnectionState {
     if !self.claim_close() {
       return Ok(());
     }
-    let result = sink.lock().await.close().await;
+    let close = async {
+      let mut sink = sink.lock().await;
+      sink.close().await
+    };
+    let result = match self.send_timeout {
+      Some(timeout) => match tokio::time::timeout(timeout, close).await {
+        Ok(result) => result,
+        Err(_) => {
+          self.send_timed_out();
+          Err(send_timeout_error())
+        }
+      },
+      None => close.await,
+    };
     self.mark_reason(if result.is_ok() {
       WebSocketCloseReason::Normal
     } else {
@@ -790,8 +1021,12 @@ impl Drop for ConnectionState {
   }
 }
 
-/// Sending half of a split WebSocket. Only control-frame replies from
-/// the receiver share the writer. Waiting for data never locks it.
+/// Sending half of a split WebSocket.
+///
+/// Clones share one writer and one terminal connection state, so separate
+/// tasks can produce messages without an application-side lock. Closing any
+/// clone closes the shared connection.
+#[derive(Clone)]
 pub struct WebSocketSender {
   sink: Arc<AsyncMutex<SplitSink<Socket, Message>>>,
   state: Arc<ConnectionState>,
@@ -969,7 +1204,7 @@ impl WebSocketConn {
   /// Call this after receiving a `Close` message: `tungstenite` has already
   /// queued the reply, and this flushes it before the stream is dropped.
   pub async fn close(&mut self) -> std::result::Result<(), WsError> {
-    self.sink.lock().await.flush().await
+    self.state.flush_sink(&self.sink).await
   }
 
   /// Send a Close frame with an explicit code and reason.
@@ -995,8 +1230,11 @@ async fn send_message(
   if message.is_close() {
     return state.send_close_message(sink, message).await;
   }
+  if state.is_closing() {
+    return Err(closed_error());
+  }
   let bytes = data_len(&message);
-  let result = sink.lock().await.send(message).await;
+  let result = state.send_sink_message(sink, message, false).await;
   if result.is_ok() {
     if let Some(bytes) = bytes {
       state.record_outbound(bytes);
@@ -1038,7 +1276,12 @@ async fn recv_next(
           Some(Ok(message)) => {
             state.record_inbound(&message);
             if message.is_ping() || message.is_close() {
-              let _ = sink.lock().await.flush().await;
+              let flush = state.flush_sink(sink).await;
+              if message.is_ping()
+                && let Err(error) = flush
+              {
+                return Some(Err(error));
+              }
             }
             return Some(Ok(message));
           }
@@ -1088,6 +1331,9 @@ async fn recv_next(
             WebSocketCloseReason::GoingAway,
           )
           .await;
+        return None;
+      }
+      _ = state.terminal.cancelled() => {
         return None;
       }
     }
@@ -1256,6 +1502,15 @@ impl WebSocketUpgrade {
     F: FnOnce(WebSocketConn) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
+    let protocol = match select_subprotocol(req.inner.headers(), &options.subprotocols) {
+      Ok(protocol) => protocol.map(str::to_owned),
+      Err(()) => {
+        return Ok(Response::with_status_code(
+          hyper::StatusCode::BAD_REQUEST,
+          "websocket subprotocol negotiation failed".to_string(),
+        ));
+      }
+    };
     // Grab the connection task tracker (if the server provided one) before
     // moving the request into the session future.
     let tracker = req.extensions().get::<Arc<TaskTracker>>().cloned();
@@ -1268,6 +1523,7 @@ impl WebSocketUpgrade {
     let client_ip = req.client_ip();
     let request_span = tracing::Span::current();
     let mut inner = req.inner;
+    let context_protocol = protocol.clone();
     let ws_fut = async move {
       let Ok(upgraded) = hyper::upgrade::on(&mut inner).await else {
         // The request or connection was aborted before the handshake
@@ -1280,7 +1536,13 @@ impl WebSocketUpgrade {
         Some(options.limits.to_config()),
       )
       .await;
-      let context = WebSocketContext::new(request_id, client_ip, shutdown.clone(), ready);
+      let context = WebSocketContext::new(
+        request_id,
+        context_protocol,
+        client_ip,
+        shutdown.clone(),
+        ready,
+      );
       let state = Arc::new(ConnectionState::new(context, options));
       let (sink, stream) = ws.split();
       let sink = Arc::new(AsyncMutex::new(sink));
@@ -1315,6 +1577,10 @@ impl WebSocketUpgrade {
         .header("Sec-WebSocket-Accept", derive_accept_key(key.as_bytes())),
       None => builder.status(hyper::StatusCode::OK),
     };
+    let builder = match protocol {
+      Some(protocol) => builder.header("Sec-WebSocket-Protocol", protocol),
+      None => builder,
+    };
     let response: hyper::Response<Body> = builder.body(Body::empty())?;
     Ok(response.into())
   }
@@ -1337,6 +1603,44 @@ mod tests {
 
     headers.append("origin", "https://app.example".parse().unwrap());
     assert!(!origin_allowed(&headers, Some("https://app.example")));
+  }
+
+  #[test]
+  fn subprotocol_tokens_follow_rfc_6455() {
+    assert!(valid_subprotocol("chat.v2"));
+    assert!(valid_subprotocol("im+json"));
+    assert!(!valid_subprotocol(""));
+    assert!(!valid_subprotocol("chat v2"));
+    assert!(!valid_subprotocol("chat,v2"));
+  }
+
+  #[test]
+  fn subprotocol_selection_uses_server_preference() {
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+      "sec-websocket-protocol",
+      "chat.v1, chat.v2".parse().unwrap(),
+    );
+    let configured = vec!["chat.v2".to_string(), "chat.v1".to_string()];
+    assert_eq!(
+      select_subprotocol(&headers, &configured),
+      Ok(Some("chat.v2"))
+    );
+    assert_eq!(
+      select_subprotocol(&headers, &["im.v1".to_string()]),
+      Err(())
+    );
+    assert_eq!(select_subprotocol(&headers, &[]), Ok(None));
+  }
+
+  #[test]
+  fn malformed_subprotocol_offer_is_rejected() {
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert("sec-websocket-protocol", "chat v1".parse().unwrap());
+    assert_eq!(
+      select_subprotocol(&headers, &["chat.v1".to_string()]),
+      Err(())
+    );
   }
 
   #[test]
@@ -1371,5 +1675,23 @@ mod tests {
   #[should_panic(expected = "WebSocket idle timeout must be positive")]
   fn idle_timeout_rejects_zero() {
     let _ = WebSocketOptions::new().idle_timeout(Duration::ZERO);
+  }
+
+  #[test]
+  #[should_panic(expected = "WebSocket send timeout must be positive")]
+  fn send_timeout_rejects_zero() {
+    let _ = WebSocketOptions::new().send_timeout(Duration::ZERO);
+  }
+
+  #[test]
+  #[should_panic(expected = "invalid WebSocket subprotocol")]
+  fn subprotocol_rejects_invalid_token() {
+    let _ = WebSocketOptions::new().subprotocols(["chat v2"]);
+  }
+
+  #[test]
+  #[should_panic(expected = "duplicate WebSocket subprotocol")]
+  fn subprotocol_rejects_duplicates() {
+    let _ = WebSocketOptions::new().subprotocols(["chat.v1", "chat.v1"]);
   }
 }

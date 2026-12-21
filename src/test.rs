@@ -135,6 +135,12 @@ impl TestWebSocket {
     self.headers.get(name)
   }
 
+  /// The negotiated WebSocket subprotocol, when the server selected one.
+  #[must_use]
+  pub fn protocol(&self) -> Option<&str> {
+    self.header("sec-websocket-protocol")?.to_str().ok()
+  }
+
   /// Sends one WebSocket message.
   pub async fn send(
     &mut self,

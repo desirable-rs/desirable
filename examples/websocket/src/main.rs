@@ -10,8 +10,11 @@
 //! non-WebSocket request to `/ws` gets 400, an upgrade request runs the
 //! callback with the established connection. The connection task counts
 //! toward graceful shutdown, and `WebSocketOptions` combines size limits with
-//! heartbeat, idle expiry, metrics and automatic `1001 Going Away` closure.
-//! Visit `/metrics` to see upgraded connection counters.
+//! heartbeat, idle expiry, bounded writes, metrics and automatic
+//! `1001 Going Away` closure. Visit `/metrics` to see upgraded connection
+//! counters.
+
+use std::time::Duration;
 
 use desirable::websocket::Message;
 use desirable::{Router, WebSocketConn, WebSocketLimits, WebSocketMetrics, WebSocketOptions};
@@ -26,8 +29,9 @@ async fn main() -> desirable::Result<()> {
     "/ws",
     WebSocketOptions::new()
       .limits(WebSocketLimits::new().max_message_size(64 * 1024))
-      .heartbeat_interval(std::time::Duration::from_secs(15))
-      .idle_timeout(std::time::Duration::from_secs(45))
+      .heartbeat_interval(Duration::from_secs(15))
+      .idle_timeout(Duration::from_secs(45))
+      .send_timeout(Duration::from_secs(10))
       .metrics(metrics.clone()),
     |mut conn: WebSocketConn| async move {
       while let Some(Ok(msg)) = conn.recv().await {
