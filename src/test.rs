@@ -10,7 +10,9 @@
 //!
 //! - [`TestServer`](crate::test::TestServer) runs the real server on an
 //!   ephemeral TCP port — use it for raw malformed input
-//!   ([`raw_request`](crate::test::raw_request)) and WebSocket upgrades.
+//!   ([`raw_request`](crate::test::raw_request)) and WebSocket upgrades
+//!   through `websocket`, `websocket_with`, `websocket_h2`, and
+//!   `websocket_h2_with`.
 //! - [`TestClient`](crate::test::TestClient) speaks HTTP/1.1 over an
 //!   in-process duplex pipe with no socket and no port, through the same
 //!   dispatch path the server uses.
@@ -76,13 +78,110 @@
 
 use crate::Router;
 use bytes::Bytes;
+#[cfg(feature = "websocket")]
+use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::BodyExt as _;
 use hyper_util::rt::TokioIo;
 use ipnet::IpNet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+#[cfg(feature = "websocket")]
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(feature = "websocket")]
+trait TestWebSocketIo: AsyncRead + AsyncWrite + Unpin + Send {}
+
+#[cfg(feature = "websocket")]
+impl<T> TestWebSocketIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+#[cfg(feature = "websocket")]
+type BoxedTestWebSocketIo = Box<dyn TestWebSocketIo>;
+
+/// A connected WebSocket test client returned by [`TestServer::websocket`].
+///
+/// The client uses the same `websocket` feature dependencies as the server
+/// and supports HTTP/1.1 Upgrade or HTTP/2 extended CONNECT.
+#[cfg(feature = "websocket")]
+pub struct TestWebSocket {
+  inner: tokio_tungstenite::WebSocketStream<BoxedTestWebSocketIo>,
+  status: hyper::StatusCode,
+  headers: hyper::HeaderMap,
+  driver: Option<tokio::task::JoinHandle<Result<(), hyper::Error>>>,
+}
+
+#[cfg(feature = "websocket")]
+impl Drop for TestWebSocket {
+  fn drop(&mut self) {
+    if let Some(driver) = &self.driver {
+      driver.abort();
+    }
+  }
+}
+
+#[cfg(feature = "websocket")]
+impl TestWebSocket {
+  /// The handshake response status. HTTP/1.1 uses `101`; HTTP/2 extended
+  /// CONNECT uses `200`.
+  #[must_use]
+  pub fn status(&self) -> hyper::StatusCode {
+    self.status
+  }
+
+  /// The first handshake response header with the given name.
+  #[must_use]
+  pub fn header(&self, name: &str) -> Option<&hyper::header::HeaderValue> {
+    self.headers.get(name)
+  }
+
+  /// Sends one WebSocket message.
+  pub async fn send(
+    &mut self,
+    message: crate::websocket::Message,
+  ) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+    self.inner.send(message).await
+  }
+
+  /// Sends a UTF-8 text message.
+  pub async fn send_text(
+    &mut self,
+    text: impl Into<String>,
+  ) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+    self
+      .send(crate::websocket::Message::text(text.into()))
+      .await
+  }
+
+  /// Receives the next message. `None` means the stream ended.
+  pub async fn recv(
+    &mut self,
+  ) -> Option<std::result::Result<crate::websocket::Message, tokio_tungstenite::tungstenite::Error>>
+  {
+    self.inner.next().await
+  }
+
+  /// Initiates a normal client close handshake.
+  pub async fn close(&mut self) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+    self.inner.close(None).await
+  }
+
+  /// Sends a Close frame with an explicit code and reason.
+  pub async fn close_with(
+    &mut self,
+    code: crate::websocket::CloseCode,
+    reason: impl Into<String>,
+  ) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+    self
+      .send(crate::websocket::Message::Close(Some(
+        crate::websocket::CloseFrame {
+          code,
+          reason: reason.into().into(),
+        },
+      )))
+      .await
+  }
+}
 
 /// A running server on an ephemeral port, for integration tests.
 ///
@@ -130,6 +229,91 @@ impl TestServer {
   /// The address the server is listening on.
   pub fn addr(&self) -> SocketAddr {
     self.addr
+  }
+
+  /// Opens a WebSocket over HTTP/1.1 Upgrade.
+  ///
+  /// Panics when the handshake fails, matching the other test helpers.
+  #[cfg(feature = "websocket")]
+  pub async fn websocket(&self, path: &str) -> TestWebSocket {
+    self.websocket_with(path, &[]).await
+  }
+
+  /// Opens a WebSocket over HTTP/1.1 with extra request headers.
+  #[cfg(feature = "websocket")]
+  pub async fn websocket_with(&self, path: &str, headers: &[(&str, &str)]) -> TestWebSocket {
+    let stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+    let request = websocket_request(&format!("ws://{}{path}", self.addr), headers);
+    let (inner, response) =
+      tokio_tungstenite::client_async(request, Box::new(stream) as BoxedTestWebSocketIo)
+        .await
+        .expect("test WebSocket HTTP/1.1 handshake failed");
+    TestWebSocket {
+      inner,
+      status: response.status(),
+      headers: response.headers().clone(),
+      driver: None,
+    }
+  }
+
+  /// Opens a WebSocket over HTTP/2 extended CONNECT.
+  ///
+  /// The handshake response status is `200`, as required for extended
+  /// CONNECT. Panics when negotiation or upgrade fails.
+  #[cfg(feature = "websocket")]
+  pub async fn websocket_h2(&self, path: &str) -> TestWebSocket {
+    self.websocket_h2_with(path, &[]).await
+  }
+
+  /// Opens an HTTP/2 extended-CONNECT WebSocket with extra request headers.
+  #[cfg(feature = "websocket")]
+  pub async fn websocket_h2_with(&self, path: &str, headers: &[(&str, &str)]) -> TestWebSocket {
+    let stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake::<_, _, crate::Body>(
+      hyper_util::rt::TokioExecutor::new(),
+      TokioIo::new(stream),
+    )
+    .await
+    .expect("HTTP/2 test handshake failed");
+    let driver = tokio::spawn(connection);
+    let mut builder = hyper::Request::builder()
+      .method(hyper::Method::CONNECT)
+      .version(hyper::Version::HTTP_2)
+      .uri(self.url(path))
+      .extension(hyper::ext::Protocol::from_static("websocket"))
+      .header("sec-websocket-version", "13");
+    for (name, value) in headers {
+      builder = builder.header(*name, *value);
+    }
+    let request = builder
+      .body(crate::Body::empty())
+      .expect("static HTTP/2 WebSocket request cannot fail");
+    let mut response = sender.send_request(request).await.unwrap();
+    let status = response.status();
+    if status != hyper::StatusCode::OK {
+      driver.abort();
+      panic!("HTTP/2 WebSocket handshake returned {status}");
+    }
+    let headers = response.headers().clone();
+    let upgraded = match hyper::upgrade::on(&mut response).await {
+      Ok(upgraded) => upgraded,
+      Err(error) => {
+        driver.abort();
+        panic!("HTTP/2 WebSocket upgrade failed: {error}");
+      }
+    };
+    let inner = tokio_tungstenite::WebSocketStream::from_raw_socket(
+      Box::new(TokioIo::new(upgraded)) as BoxedTestWebSocketIo,
+      tokio_tungstenite::tungstenite::protocol::Role::Client,
+      None,
+    )
+    .await;
+    TestWebSocket {
+      inner,
+      status,
+      headers,
+      driver: Some(driver),
+    }
   }
 
   /// Enables the cookie jar: every `Set-Cookie` response header is stored and
@@ -759,6 +943,24 @@ fn build_request(
   builder
     .body(body)
     .expect("static test request cannot fail to build")
+}
+
+#[cfg(feature = "websocket")]
+fn websocket_request(url: &str, headers: &[(&str, &str)]) -> hyper::Request<()> {
+  use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+  let mut request = url
+    .into_client_request()
+    .expect("static test WebSocket URL cannot fail");
+  for (name, value) in headers {
+    request.headers_mut().append(
+      hyper::header::HeaderName::from_bytes(name.as_bytes())
+        .expect("static test WebSocket header name cannot fail"),
+      hyper::header::HeaderValue::from_str(value)
+        .expect("static test WebSocket header value cannot fail"),
+    );
+  }
+  request
 }
 
 /// Sends `req`, collects the response, and records its cookies in the jar.

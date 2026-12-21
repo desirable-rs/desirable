@@ -47,16 +47,20 @@ pub struct RequestId;
 impl RequestId {
   /// Generates a random 32-character lowercase hex ID.
   fn generate() -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut bytes);
-    let mut out = String::with_capacity(32);
-    for byte in bytes {
-      out.push(HEX[(byte >> 4) as usize] as char);
-      out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
+    generate_id()
   }
+}
+
+pub(crate) fn generate_id() -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut bytes = [0u8; 16];
+  rand::rng().fill_bytes(&mut bytes);
+  let mut out = String::with_capacity(32);
+  for byte in bytes {
+    out.push(HEX[(byte >> 4) as usize] as char);
+    out.push(HEX[(byte & 0x0f) as usize] as char);
+  }
+  out
 }
 
 #[async_trait::async_trait]

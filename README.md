@@ -529,6 +529,17 @@ The latter requires a client and any intervening proxy to support RFC 8441.
 Call `let (mut tx, mut rx) = conn.split();` for concurrent sending and
 receiving. Keep both tasks within the callback to include them in draining.
 
+Use `Router::websocket_with_options` for production connection controls.
+`WebSocketOptions` adds heartbeat Ping, idle timeout, connection metrics and
+graceful shutdown policy. Heartbeats run while the receive side is polled.
+Listener drain sends `1001 Going Away` by default. Use
+`close_on_shutdown(false)` when the callback needs to send its own close code.
+`conn.context()` exposes the connection ID, request ID, client IP, readiness
+and drain tokens. `WebSocketMetrics` continues after HTTP response accounting
+ends and renders Prometheus counters for active connections, messages, bytes,
+duration and close reasons. `TestServer::websocket` and
+`TestServer::websocket_h2` provide HTTP/1.1 and extended-CONNECT test clients.
+
 ```rust
 # #[cfg(feature = "websocket")]
 # mod websocket_demo {
@@ -544,6 +555,37 @@ app.websocket("/ws", |mut conn: WebSocketConn| async move {
         conn.send_text(text.to_string()).await.unwrap(); // echo
     }
 });
+# }
+# }
+# fn main() {}
+```
+
+```rust
+# #[cfg(feature = "websocket")]
+# mod websocket_lifecycle_demo {
+# #[tokio::main]
+# async fn main() {
+use std::time::Duration;
+
+use desirable::websocket::{Message, WebSocketOptions};
+use desirable::{Router, WebSocketConn, WebSocketMetrics};
+
+let websocket_metrics = WebSocketMetrics::new();
+let mut app = Router::new();
+app.websocket_with_options(
+    "/ws",
+    WebSocketOptions::new()
+        .heartbeat_interval(Duration::from_secs(15))
+        .idle_timeout(Duration::from_secs(45))
+        .metrics(websocket_metrics.clone()),
+    |mut conn: WebSocketConn| async move {
+        while let Some(Ok(Message::Text(text))) = conn.recv().await {
+            if conn.send_text(text.to_string()).await.is_err() {
+                break;
+            }
+        }
+    },
+);
 # }
 # }
 # fn main() {}

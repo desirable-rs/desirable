@@ -901,7 +901,7 @@ impl Router {
     F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
-    self.websocket_with(route, crate::websocket::WebSocketLimits::new(), callback)
+    self.websocket_with_options(route, crate::websocket::WebSocketOptions::new(), callback)
   }
 
   /// Registers a WebSocket route (feature `websocket`) with explicit
@@ -918,7 +918,28 @@ impl Router {
     F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
-    self.websocket_configured(route, limits, None, callback)
+    self.websocket_with_options(
+      route,
+      crate::websocket::WebSocketOptions::new().limits(limits),
+      callback,
+    )
+  }
+
+  /// Registers a WebSocket route with lifecycle
+  /// [`WebSocketOptions`](crate::websocket::WebSocketOptions) for limits,
+  /// heartbeat, idle timeout, metrics and drain behavior.
+  #[cfg(feature = "websocket")]
+  pub fn websocket_with_options<F, Fut>(
+    &mut self,
+    route: &str,
+    options: crate::websocket::WebSocketOptions,
+    callback: F,
+  ) -> &mut Self
+  where
+    F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  {
+    self.websocket_configured(route, options, None, callback)
   }
 
   /// Registers a WebSocket route that allows browser handshakes only from
@@ -940,10 +961,10 @@ impl Router {
     F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
-    self.websocket_with_origin_and_limits(
+    self.websocket_with_origin_and_options(
       route,
       origin,
-      crate::websocket::WebSocketLimits::new(),
+      crate::websocket::WebSocketOptions::new(),
       callback,
     )
   }
@@ -961,18 +982,39 @@ impl Router {
     F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
+    self.websocket_with_origin_and_options(
+      route,
+      origin,
+      crate::websocket::WebSocketOptions::new().limits(limits),
+      callback,
+    )
+  }
+
+  /// Like [`Router::websocket_with_origin`], with lifecycle options.
+  #[cfg(feature = "websocket")]
+  pub fn websocket_with_origin_and_options<F, Fut>(
+    &mut self,
+    route: &str,
+    origin: &str,
+    options: crate::websocket::WebSocketOptions,
+    callback: F,
+  ) -> &mut Self
+  where
+    F: Fn(crate::websocket::WebSocketConn) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  {
     assert!(
       crate::cors::valid_origin(origin),
       "invalid WebSocket origin"
     );
-    self.websocket_configured(route, limits, Some(origin.to_owned()), callback)
+    self.websocket_configured(route, options, Some(origin.to_owned()), callback)
   }
 
   #[cfg(feature = "websocket")]
   fn websocket_configured<F, Fut>(
     &mut self,
     route: &str,
-    limits: crate::websocket::WebSocketLimits,
+    options: crate::websocket::WebSocketOptions,
     origin: Option<String>,
     callback: F,
   ) -> &mut Self
@@ -983,7 +1025,7 @@ impl Router {
     let callback = std::sync::Arc::new(callback);
     let handler = move |req: crate::Request| {
       let callback = std::sync::Arc::clone(&callback);
-      let limits = limits.clone();
+      let options = options.clone();
       let origin = origin.clone();
       async move {
         let upgrade = match origin {
@@ -993,7 +1035,7 @@ impl Router {
           None => crate::websocket::WebSocketUpgrade::from_request(&req),
         };
         match upgrade {
-          Ok(upgrade) => upgrade.on_upgrade_with(limits, req, move |conn| callback(conn)),
+          Ok(upgrade) => upgrade.on_upgrade_with_options(options, req, move |conn| callback(conn)),
           Err(response) => Ok(*response),
         }
       }

@@ -19,19 +19,29 @@
 //! });
 //! ```
 
-use std::sync::Arc;
+use std::fmt::{self, Write as _};
+use std::future::pending;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
 use hyper_util::rt::TokioIo;
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tracing::{Instrument as _, debug};
 
 use crate::body::Body;
+use crate::middleware::request_id::generate_id;
 use crate::{Request, Response, Result};
 
 /// A WebSocket message (re-exported from `tungstenite`).
@@ -42,6 +52,334 @@ pub use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 /// WebSocket close codes such as `CloseCode::Normal` and `CloseCode::Size`
 /// (re-exported from `tungstenite`).
 pub use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+/// Why an established WebSocket connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WebSocketCloseReason {
+  /// Normal closure, typically close code `1000`.
+  Normal,
+  /// The server is restarting or draining, close code `1001`.
+  GoingAway,
+  /// No inbound frame arrived within the configured idle timeout.
+  IdleTimeout,
+  /// Application policy, typically close code `1008`.
+  Policy,
+  /// A message exceeded the configured size limit, close code `1009`.
+  TooLarge,
+  /// Protocol, encoding or unsupported-data error.
+  Protocol,
+  /// Transport failure or a connection dropped without a close handshake.
+  Abnormal,
+  /// Any other close code or unclassified close.
+  Other,
+}
+
+impl WebSocketCloseReason {
+  /// Stable lowercase label used by logs and Prometheus output.
+  #[must_use]
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Normal => "normal",
+      Self::GoingAway => "going_away",
+      Self::IdleTimeout => "idle_timeout",
+      Self::Policy => "policy",
+      Self::TooLarge => "too_large",
+      Self::Protocol => "protocol",
+      Self::Abnormal => "abnormal",
+      Self::Other => "other",
+    }
+  }
+
+  fn from_code(code: CloseCode) -> Self {
+    match code {
+      CloseCode::Normal => Self::Normal,
+      CloseCode::Away | CloseCode::Restart | CloseCode::Again => Self::GoingAway,
+      CloseCode::Policy => Self::Policy,
+      CloseCode::Size => Self::TooLarge,
+      CloseCode::Protocol | CloseCode::Unsupported | CloseCode::Invalid => Self::Protocol,
+      CloseCode::Abnormal => Self::Abnormal,
+      _ => Self::Other,
+    }
+  }
+}
+
+/// A point-in-time copy of one [`WebSocketMetrics`] handle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebSocketMetricsSnapshot {
+  /// Established connections that have not dropped yet.
+  pub active_connections: i64,
+  /// Connections established since the handle was created.
+  pub connections_total: u64,
+  /// Inbound text and binary messages.
+  pub messages_in: u64,
+  /// Outbound text and binary messages.
+  pub messages_out: u64,
+  /// Inbound text and binary payload bytes.
+  pub bytes_in: u64,
+  /// Outbound text and binary payload bytes.
+  pub bytes_out: u64,
+  /// Connections that have ended.
+  pub closed: u64,
+  /// Normal closures.
+  pub normal_closes: u64,
+  /// Shutdown or restart closures.
+  pub going_away_closes: u64,
+  /// Idle-timeout closures.
+  pub idle_timeout_closes: u64,
+  /// Explicit application-policy closures.
+  pub policy_closes: u64,
+  /// Oversized-message closures.
+  pub too_large_closes: u64,
+  /// Protocol or invalid-data closures.
+  pub protocol_closes: u64,
+  /// Transport failures or drops without a close handshake.
+  pub abnormal_closes: u64,
+  /// Other close codes.
+  pub other_closes: u64,
+  /// Cumulative connection lifetime in microseconds.
+  pub total_duration_us: u64,
+}
+
+#[derive(Default)]
+struct WebSocketMetricsState {
+  active_connections: AtomicI64,
+  connections_total: AtomicU64,
+  messages_in: AtomicU64,
+  messages_out: AtomicU64,
+  bytes_in: AtomicU64,
+  bytes_out: AtomicU64,
+  closed: AtomicU64,
+  normal_closes: AtomicU64,
+  going_away_closes: AtomicU64,
+  idle_timeout_closes: AtomicU64,
+  policy_closes: AtomicU64,
+  too_large_closes: AtomicU64,
+  protocol_closes: AtomicU64,
+  abnormal_closes: AtomicU64,
+  other_closes: AtomicU64,
+  duration_us: AtomicU64,
+}
+
+/// Zero-dependency metrics for upgraded WebSocket connections.
+///
+/// HTTP [`Metrics`](crate::Metrics) stop at response handoff. This handle
+/// continues through the upgraded connection lifetime and can be shared by
+/// multiple routes through [`WebSocketOptions::metrics`].
+#[derive(Clone, Default)]
+pub struct WebSocketMetrics {
+  state: Arc<WebSocketMetricsState>,
+}
+
+impl fmt::Debug for WebSocketMetrics {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("WebSocketMetrics")
+      .field("snapshot", &self.snapshot())
+      .finish()
+  }
+}
+
+impl WebSocketMetrics {
+  /// Creates a fresh counter set.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Returns a point-in-time copy of every counter.
+  #[must_use]
+  pub fn snapshot(&self) -> WebSocketMetricsSnapshot {
+    let s = &self.state;
+    WebSocketMetricsSnapshot {
+      active_connections: s.active_connections.load(Ordering::Relaxed),
+      connections_total: s.connections_total.load(Ordering::Relaxed),
+      messages_in: s.messages_in.load(Ordering::Relaxed),
+      messages_out: s.messages_out.load(Ordering::Relaxed),
+      bytes_in: s.bytes_in.load(Ordering::Relaxed),
+      bytes_out: s.bytes_out.load(Ordering::Relaxed),
+      closed: s.closed.load(Ordering::Relaxed),
+      normal_closes: s.normal_closes.load(Ordering::Relaxed),
+      going_away_closes: s.going_away_closes.load(Ordering::Relaxed),
+      idle_timeout_closes: s.idle_timeout_closes.load(Ordering::Relaxed),
+      policy_closes: s.policy_closes.load(Ordering::Relaxed),
+      too_large_closes: s.too_large_closes.load(Ordering::Relaxed),
+      protocol_closes: s.protocol_closes.load(Ordering::Relaxed),
+      abnormal_closes: s.abnormal_closes.load(Ordering::Relaxed),
+      other_closes: s.other_closes.load(Ordering::Relaxed),
+      total_duration_us: s.duration_us.load(Ordering::Relaxed),
+    }
+  }
+
+  /// Renders connection counters in Prometheus text exposition format.
+  #[must_use]
+  pub fn render_prometheus(&self) -> String {
+    let s = self.snapshot();
+    let mut text = format!(
+      "# HELP desirable_websocket_connections_total Established WebSocket connections.\n\
+       # TYPE desirable_websocket_connections_total counter\n\
+       desirable_websocket_connections_total {}\n\
+       # HELP desirable_websocket_connections_active Current WebSocket connections.\n\
+       # TYPE desirable_websocket_connections_active gauge\n\
+       desirable_websocket_connections_active {}\n\
+       # TYPE desirable_websocket_messages_total counter\n\
+       desirable_websocket_messages_total{{direction=\"in\"}} {}\n\
+       desirable_websocket_messages_total{{direction=\"out\"}} {}\n\
+       # TYPE desirable_websocket_message_bytes_total counter\n\
+       desirable_websocket_message_bytes_total{{direction=\"in\"}} {}\n\
+       desirable_websocket_message_bytes_total{{direction=\"out\"}} {}\n\
+       # HELP desirable_websocket_closed_total Closed WebSocket connections by reason.\n\
+       # TYPE desirable_websocket_closed_total counter\n",
+      s.connections_total,
+      s.active_connections,
+      s.messages_in,
+      s.messages_out,
+      s.bytes_in,
+      s.bytes_out,
+    );
+    for (reason, count) in [
+      (WebSocketCloseReason::Normal, s.normal_closes),
+      (WebSocketCloseReason::GoingAway, s.going_away_closes),
+      (WebSocketCloseReason::IdleTimeout, s.idle_timeout_closes),
+      (WebSocketCloseReason::Policy, s.policy_closes),
+      (WebSocketCloseReason::TooLarge, s.too_large_closes),
+      (WebSocketCloseReason::Protocol, s.protocol_closes),
+      (WebSocketCloseReason::Abnormal, s.abnormal_closes),
+      (WebSocketCloseReason::Other, s.other_closes),
+    ] {
+      writeln!(
+        text,
+        "desirable_websocket_closed_total{{reason=\"{}\"}} {count}",
+        reason.as_str()
+      )
+      .unwrap();
+    }
+    writeln!(
+      text,
+      "# TYPE desirable_websocket_connection_duration_seconds_total counter\n\
+       desirable_websocket_connection_duration_seconds_total {}",
+      s.total_duration_us as f64 / 1e6
+    )
+    .unwrap();
+    text
+  }
+
+  fn opened(&self) {
+    self.state.connections_total.fetch_add(1, Ordering::Relaxed);
+    self
+      .state
+      .active_connections
+      .fetch_add(1, Ordering::Relaxed);
+  }
+
+  fn inbound(&self, bytes: usize) {
+    self.state.messages_in.fetch_add(1, Ordering::Relaxed);
+    self
+      .state
+      .bytes_in
+      .fetch_add(bytes as u64, Ordering::Relaxed);
+  }
+
+  fn outbound(&self, bytes: usize) {
+    self.state.messages_out.fetch_add(1, Ordering::Relaxed);
+    self
+      .state
+      .bytes_out
+      .fetch_add(bytes as u64, Ordering::Relaxed);
+  }
+
+  fn closed(&self, reason: WebSocketCloseReason, duration_us: u64) {
+    let s = &self.state;
+    s.closed.fetch_add(1, Ordering::Relaxed);
+    s.active_connections.fetch_sub(1, Ordering::Relaxed);
+    s.duration_us.fetch_add(duration_us, Ordering::Relaxed);
+    match reason {
+      WebSocketCloseReason::Normal => &s.normal_closes,
+      WebSocketCloseReason::GoingAway => &s.going_away_closes,
+      WebSocketCloseReason::IdleTimeout => &s.idle_timeout_closes,
+      WebSocketCloseReason::Policy => &s.policy_closes,
+      WebSocketCloseReason::TooLarge => &s.too_large_closes,
+      WebSocketCloseReason::Protocol => &s.protocol_closes,
+      WebSocketCloseReason::Abnormal => &s.abnormal_closes,
+      WebSocketCloseReason::Other => &s.other_closes,
+    }
+    .fetch_add(1, Ordering::Relaxed);
+  }
+}
+
+/// Metadata and server signals captured for one upgraded connection.
+#[derive(Clone)]
+pub struct WebSocketContext {
+  connection_id: Arc<str>,
+  request_id: Option<Arc<str>>,
+  client_ip: Option<IpAddr>,
+  shutdown: Option<CancellationToken>,
+  ready: Option<CancellationToken>,
+}
+
+impl fmt::Debug for WebSocketContext {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("WebSocketContext")
+      .field("connection_id", &self.connection_id)
+      .field("request_id", &self.request_id)
+      .field("client_ip", &self.client_ip)
+      .field("shutdown", &self.shutdown.is_some())
+      .field("ready", &self.ready.is_some())
+      .finish()
+  }
+}
+
+impl WebSocketContext {
+  fn new(
+    request_id: Option<String>,
+    client_ip: Option<IpAddr>,
+    shutdown: Option<CancellationToken>,
+    ready: Option<CancellationToken>,
+  ) -> Self {
+    Self {
+      connection_id: Arc::from(generate_id()),
+      request_id: request_id.map(Arc::from),
+      client_ip,
+      shutdown,
+      ready,
+    }
+  }
+
+  /// A random 32-character lowercase hex identifier for this connection.
+  #[must_use]
+  pub fn connection_id(&self) -> &str {
+    &self.connection_id
+  }
+
+  /// The HTTP request ID installed by [`RequestId`](crate::RequestId).
+  #[must_use]
+  pub fn request_id(&self) -> Option<&str> {
+    self.request_id.as_deref()
+  }
+
+  /// The proxy-aware client address captured before the upgrade.
+  #[must_use]
+  pub fn client_ip(&self) -> Option<IpAddr> {
+    self.client_ip
+  }
+
+  /// The listener drain token, cancelled when connections begin draining.
+  #[must_use]
+  pub fn shutdown(&self) -> Option<CancellationToken> {
+    self.shutdown.clone()
+  }
+
+  /// Whether the listener still considers itself ready for new traffic.
+  ///
+  /// This flips at the start of a configured
+  /// [`Server::drain_notice`](crate::Server::drain_notice) window.
+  #[must_use]
+  pub fn is_ready(&self) -> bool {
+    self
+      .ready
+      .as_ref()
+      .is_none_or(|token| !token.is_cancelled())
+  }
+}
 
 /// Limits applied to an accepted WebSocket connection.
 ///
@@ -125,6 +463,101 @@ impl WebSocketLimits {
   }
 }
 
+/// Lifecycle configuration for an accepted WebSocket connection.
+///
+/// [`WebSocketLimits`] continues to configure protocol resource bounds.
+/// Options add heartbeats, idle expiry, metrics and graceful-drain behavior.
+///
+/// ```rust
+/// # use std::time::Duration;
+/// use desirable::websocket::{WebSocketLimits, WebSocketOptions};
+///
+/// let options = WebSocketOptions::new()
+///   .limits(WebSocketLimits::new().max_message_size(64 * 1024))
+///   .heartbeat_interval(Duration::from_secs(15))
+///   .idle_timeout(Duration::from_secs(45));
+/// ```
+#[derive(Clone, Debug)]
+pub struct WebSocketOptions {
+  limits: WebSocketLimits,
+  heartbeat_interval: Option<Duration>,
+  idle_timeout: Option<Duration>,
+  metrics: Option<WebSocketMetrics>,
+  close_on_shutdown: bool,
+}
+
+impl Default for WebSocketOptions {
+  fn default() -> Self {
+    Self {
+      limits: WebSocketLimits::default(),
+      heartbeat_interval: None,
+      idle_timeout: None,
+      metrics: None,
+      close_on_shutdown: true,
+    }
+  }
+}
+
+impl WebSocketOptions {
+  /// Creates options with default limits, no heartbeat or idle timeout,
+  /// metrics disabled and automatic `1001` closure during listener drain.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Sets the message, frame and write-buffer limits.
+  #[must_use]
+  pub fn limits(mut self, limits: WebSocketLimits) -> Self {
+    self.limits = limits;
+    self
+  }
+
+  /// Sends an empty Ping when the receive side has waited this interval.
+  ///
+  /// The timer runs while [`WebSocketConn::recv`] or
+  /// [`WebSocketReceiver::recv`] is polled. Panics on a zero duration.
+  #[must_use]
+  pub fn heartbeat_interval(mut self, interval: Duration) -> Self {
+    assert!(
+      !interval.is_zero(),
+      "WebSocket heartbeat interval must be positive"
+    );
+    self.heartbeat_interval = Some(interval);
+    self
+  }
+
+  /// Closes an idle connection with `1008 Policy Violation` and reason
+  /// `idle timeout`.
+  ///
+  /// Every inbound frame, including Pong, refreshes the deadline. The timer
+  /// runs while the receive side is polled. Panics on a zero duration.
+  #[must_use]
+  pub fn idle_timeout(mut self, timeout: Duration) -> Self {
+    assert!(
+      !timeout.is_zero(),
+      "WebSocket idle timeout must be positive"
+    );
+    self.idle_timeout = Some(timeout);
+    self
+  }
+
+  /// Shares connection counters across one or more WebSocket routes.
+  #[must_use]
+  pub fn metrics(mut self, metrics: WebSocketMetrics) -> Self {
+    self.metrics = Some(metrics);
+    self
+  }
+
+  /// Enables or disables automatic `1001 Going Away` on listener drain.
+  /// Default: enabled.
+  #[must_use]
+  pub fn close_on_shutdown(mut self, yes: bool) -> Self {
+    self.close_on_shutdown = yes;
+    self
+  }
+}
+
 type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 
 fn origin_allowed(headers: &hyper::HeaderMap, allowed_origin: Option<&str>) -> bool {
@@ -142,16 +575,244 @@ fn too_large() -> Message {
   }))
 }
 
+fn close_message(code: CloseCode, reason: impl Into<String>) -> Message {
+  Message::Close(Some(CloseFrame {
+    code,
+    reason: reason.into().into(),
+  }))
+}
+
+fn data_len(message: &Message) -> Option<usize> {
+  (message.is_text() || message.is_binary()).then(|| message.len())
+}
+
+struct ControlState {
+  last_inbound: Instant,
+  next_ping: Option<Instant>,
+}
+
+struct ConnectionState {
+  context: WebSocketContext,
+  heartbeat_interval: Option<Duration>,
+  idle_timeout: Option<Duration>,
+  close_on_shutdown: bool,
+  metrics: Option<WebSocketMetrics>,
+  control: StdMutex<ControlState>,
+  closing: AtomicBool,
+  close_reason: StdMutex<Option<WebSocketCloseReason>>,
+  opened: Instant,
+}
+
+impl ConnectionState {
+  fn new(context: WebSocketContext, options: WebSocketOptions) -> Self {
+    let opened = Instant::now();
+    let next_ping = options.heartbeat_interval.map(|interval| opened + interval);
+    if let Some(metrics) = &options.metrics {
+      metrics.opened();
+    }
+    debug!(
+      connection_id = context.connection_id(),
+      request_id = context.request_id().unwrap_or("-"),
+      client_ip = ?context.client_ip(),
+      "websocket connected"
+    );
+    Self {
+      context,
+      heartbeat_interval: options.heartbeat_interval,
+      idle_timeout: options.idle_timeout,
+      close_on_shutdown: options.close_on_shutdown,
+      metrics: options.metrics,
+      control: StdMutex::new(ControlState {
+        last_inbound: opened,
+        next_ping,
+      }),
+      closing: AtomicBool::new(false),
+      close_reason: StdMutex::new(None),
+      opened,
+    }
+  }
+
+  fn context(&self) -> &WebSocketContext {
+    &self.context
+  }
+
+  fn is_closing(&self) -> bool {
+    self.closing.load(Ordering::Acquire)
+  }
+
+  fn close_reason(&self) -> Option<WebSocketCloseReason> {
+    *self
+      .close_reason
+      .lock()
+      .expect("close reason mutex poisoned")
+  }
+
+  fn mark_reason(&self, reason: WebSocketCloseReason) {
+    let mut current = self
+      .close_reason
+      .lock()
+      .expect("close reason mutex poisoned");
+    if current.is_none() {
+      *current = Some(reason);
+    }
+  }
+
+  fn claim_close(&self) -> bool {
+    !self.closing.swap(true, Ordering::AcqRel)
+  }
+
+  fn record_inbound(&self, message: &Message) {
+    self
+      .control
+      .lock()
+      .expect("WebSocket control mutex poisoned")
+      .last_inbound = Instant::now();
+    if let Some(bytes) = data_len(message)
+      && let Some(metrics) = &self.metrics
+    {
+      metrics.inbound(bytes);
+    }
+    if let Message::Close(frame) = message {
+      self.closing.store(true, Ordering::Release);
+      self.mark_reason(frame.as_ref().map_or(WebSocketCloseReason::Other, |frame| {
+        WebSocketCloseReason::from_code(frame.code)
+      }));
+    }
+  }
+
+  fn record_outbound(&self, bytes: usize) {
+    if let Some(metrics) = &self.metrics {
+      metrics.outbound(bytes);
+    }
+  }
+
+  fn record_abnormal(&self) {
+    self.mark_reason(WebSocketCloseReason::Abnormal);
+  }
+
+  fn deadlines(&self) -> (Option<Instant>, Option<Instant>) {
+    let control = self
+      .control
+      .lock()
+      .expect("WebSocket control mutex poisoned");
+    (
+      control.next_ping,
+      self
+        .idle_timeout
+        .map(|timeout| control.last_inbound + timeout),
+    )
+  }
+
+  fn heartbeat_sent(&self) {
+    if let Some(interval) = self.heartbeat_interval {
+      self
+        .control
+        .lock()
+        .expect("WebSocket control mutex poisoned")
+        .next_ping = Some(Instant::now() + interval);
+    }
+  }
+
+  async fn send_close_message(
+    &self,
+    sink: &Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+    message: Message,
+  ) -> std::result::Result<(), WsError> {
+    if !self.claim_close() {
+      return Ok(());
+    }
+    let reason = match &message {
+      Message::Close(Some(frame)) => WebSocketCloseReason::from_code(frame.code),
+      _ => WebSocketCloseReason::Other,
+    };
+    let result = sink.lock().await.send(message).await;
+    self.mark_reason(if result.is_ok() {
+      reason
+    } else {
+      WebSocketCloseReason::Abnormal
+    });
+    result
+  }
+
+  async fn initiate_close(
+    &self,
+    sink: &Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+    code: CloseCode,
+    reason: impl Into<String>,
+    close_reason: WebSocketCloseReason,
+  ) -> std::result::Result<(), WsError> {
+    if !self.claim_close() {
+      return Ok(());
+    }
+    let result = sink.lock().await.send(close_message(code, reason)).await;
+    self.mark_reason(if result.is_ok() {
+      close_reason
+    } else {
+      WebSocketCloseReason::Abnormal
+    });
+    result
+  }
+
+  async fn close_transport(
+    &self,
+    sink: &Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+  ) -> std::result::Result<(), WsError> {
+    if !self.claim_close() {
+      return Ok(());
+    }
+    let result = sink.lock().await.close().await;
+    self.mark_reason(if result.is_ok() {
+      WebSocketCloseReason::Normal
+    } else {
+      WebSocketCloseReason::Abnormal
+    });
+    result
+  }
+}
+
+impl Drop for ConnectionState {
+  fn drop(&mut self) {
+    let reason = self
+      .close_reason()
+      .unwrap_or(WebSocketCloseReason::Abnormal);
+    let duration_us = u64::try_from(self.opened.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(metrics) = &self.metrics {
+      metrics.closed(reason, duration_us);
+    }
+    debug!(
+      connection_id = self.context.connection_id(),
+      request_id = self.context.request_id().unwrap_or("-"),
+      client_ip = ?self.context.client_ip(),
+      close_reason = reason.as_str(),
+      duration_ms = duration_us / 1000,
+      "websocket disconnected"
+    );
+  }
+}
+
 /// Sending half of a split WebSocket. Only control-frame replies from
 /// the receiver share the writer. Waiting for data never locks it.
 pub struct WebSocketSender {
-  sink: Arc<Mutex<SplitSink<Socket, Message>>>,
+  sink: Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+  state: Arc<ConnectionState>,
 }
 
 impl WebSocketSender {
+  /// Metadata and listener signals for this connection.
+  #[must_use]
+  pub fn context(&self) -> &WebSocketContext {
+    self.state.context()
+  }
+
+  /// The terminal close reason recorded so far.
+  #[must_use]
+  pub fn close_reason(&self) -> Option<WebSocketCloseReason> {
+    self.state.close_reason()
+  }
+
   /// Send and flush a frame, returning any transport or protocol error.
   pub async fn send(&mut self, message: Message) -> std::result::Result<(), WsError> {
-    self.sink.lock().await.send(message).await
+    send_message(&self.sink, &self.state, message).await
   }
 
   /// Send a UTF-8 text frame.
@@ -159,32 +820,63 @@ impl WebSocketSender {
     self.send(Message::from(text.into())).await
   }
 
+  /// Send a Ping control frame.
+  pub async fn ping(&mut self, payload: impl Into<Vec<u8>>) -> std::result::Result<(), WsError> {
+    self.send(Message::Ping(payload.into().into())).await
+  }
+
+  /// Send an unsolicited Pong control frame.
+  pub async fn pong(&mut self, payload: impl Into<Vec<u8>>) -> std::result::Result<(), WsError> {
+    self.send(Message::Pong(payload.into().into())).await
+  }
+
   /// Initiate a close handshake.
   pub async fn close(&mut self) -> std::result::Result<(), WsError> {
-    self.sink.lock().await.close().await
+    self.state.close_transport(&self.sink).await
+  }
+
+  /// Send a Close frame with an explicit code and reason.
+  ///
+  /// Repeated local close attempts are suppressed after the first one.
+  pub async fn close_with(
+    &mut self,
+    code: CloseCode,
+    reason: impl Into<String>,
+  ) -> std::result::Result<(), WsError> {
+    self
+      .state
+      .send_close_message(&self.sink, close_message(code, reason))
+      .await
   }
 }
 
 /// Receiving half of a split WebSocket.
 pub struct WebSocketReceiver {
   stream: SplitStream<Socket>,
-  sink: Arc<Mutex<SplitSink<Socket, Message>>>,
+  sink: Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+  state: Arc<ConnectionState>,
 }
 
 impl WebSocketReceiver {
-  /// Receive a frame or transport error. On overflow, send close code 1009.
+  /// Metadata and listener signals for this connection.
+  #[must_use]
+  pub fn context(&self) -> &WebSocketContext {
+    self.state.context()
+  }
+
+  /// The terminal close reason recorded so far.
+  #[must_use]
+  pub fn close_reason(&self) -> Option<WebSocketCloseReason> {
+    self.state.close_reason()
+  }
+
+  /// Receive a frame or transport error.
+  ///
+  /// On overflow this sends close code `1009`. Configured heartbeat, idle
+  /// timeout and drain handling run while this future is polled. Locally
+  /// initiated idle and drain closures return `None`.
   pub async fn recv(&mut self) -> Option<std::result::Result<Message, WsError>> {
-    let next = self.stream.next().await;
-    match &next {
-      Some(Err(WsError::Capacity(_))) => {
-        let _ = self.sink.lock().await.send(too_large()).await;
-      }
-      Some(Ok(Message::Ping(_) | Message::Close(_))) => {
-        let _ = self.sink.lock().await.flush().await;
-      }
-      _ => {}
-    }
-    next
+    recv_next(&mut self.stream, &self.sink, &self.state).await
   }
 }
 
@@ -194,23 +886,50 @@ impl WebSocketReceiver {
 /// or [`Router::websocket_with`](crate::Router::websocket_with).
 /// Dropping the connection closes the underlying stream.
 pub struct WebSocketConn {
-  inner: Socket,
+  stream: SplitStream<Socket>,
+  sink: Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+  state: Arc<ConnectionState>,
 }
 
 impl WebSocketConn {
-  fn new(inner: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) -> Self {
-    Self { inner }
+  fn from_parts(
+    stream: SplitStream<Socket>,
+    sink: Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+    state: Arc<ConnectionState>,
+  ) -> Self {
+    Self {
+      stream,
+      sink,
+      state,
+    }
+  }
+
+  /// Metadata and listener signals for this connection.
+  #[must_use]
+  pub fn context(&self) -> &WebSocketContext {
+    self.state.context()
+  }
+
+  /// The terminal close reason recorded so far.
+  #[must_use]
+  pub fn close_reason(&self) -> Option<WebSocketCloseReason> {
+    self.state.close_reason()
   }
 
   /// Split the connection for concurrent use in separate tasks. Drop
   /// both halves to release the underlying transport.
   #[must_use]
   pub fn split(self) -> (WebSocketSender, WebSocketReceiver) {
-    let (sink, stream) = self.inner.split();
-    let sink = Arc::new(Mutex::new(sink));
     (
-      WebSocketSender { sink: sink.clone() },
-      WebSocketReceiver { stream, sink },
+      WebSocketSender {
+        sink: Arc::clone(&self.sink),
+        state: Arc::clone(&self.state),
+      },
+      WebSocketReceiver {
+        stream: self.stream,
+        sink: self.sink,
+        state: self.state,
+      },
     )
   }
 
@@ -222,17 +941,12 @@ impl WebSocketConn {
   /// the connection is closed with `1009 Message Too Big`, so the peer learns
   /// why instead of seeing the socket drop.
   pub async fn recv(&mut self) -> Option<std::result::Result<Message, WsError>> {
-    let next = self.inner.next().await;
-    if let Some(Err(WsError::Capacity(_))) = &next {
-      // tungstenite only reports the overflow; the close frame is up to us.
-      let _ = self.inner.send(too_large()).await;
-    }
-    next
+    recv_next(&mut self.stream, &self.sink, &self.state).await
   }
 
   /// Sends a message.
   pub async fn send(&mut self, message: Message) -> std::result::Result<(), WsError> {
-    self.inner.send(message).await
+    send_message(&self.sink, &self.state, message).await
   }
 
   /// Sends a text message.
@@ -240,12 +954,169 @@ impl WebSocketConn {
     self.send(Message::from(text.into())).await
   }
 
+  /// Send a Ping control frame.
+  pub async fn ping(&mut self, payload: impl Into<Vec<u8>>) -> std::result::Result<(), WsError> {
+    self.send(Message::Ping(payload.into().into())).await
+  }
+
+  /// Send an unsolicited Pong control frame.
+  pub async fn pong(&mut self, payload: impl Into<Vec<u8>>) -> std::result::Result<(), WsError> {
+    self.send(Message::Pong(payload.into().into())).await
+  }
+
   /// Completes the closing handshake.
   ///
   /// Call this after receiving a `Close` message: `tungstenite` has already
   /// queued the reply, and this flushes it before the stream is dropped.
   pub async fn close(&mut self) -> std::result::Result<(), WsError> {
-    self.inner.flush().await
+    self.sink.lock().await.flush().await
+  }
+
+  /// Send a Close frame with an explicit code and reason.
+  ///
+  /// Repeated local close attempts are suppressed after the first one.
+  pub async fn close_with(
+    &mut self,
+    code: CloseCode,
+    reason: impl Into<String>,
+  ) -> std::result::Result<(), WsError> {
+    self
+      .state
+      .send_close_message(&self.sink, close_message(code, reason))
+      .await
+  }
+}
+
+async fn send_message(
+  sink: &Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+  state: &ConnectionState,
+  message: Message,
+) -> std::result::Result<(), WsError> {
+  if message.is_close() {
+    return state.send_close_message(sink, message).await;
+  }
+  let bytes = data_len(&message);
+  let result = sink.lock().await.send(message).await;
+  if result.is_ok() {
+    if let Some(bytes) = bytes {
+      state.record_outbound(bytes);
+    }
+  } else {
+    state.record_abnormal();
+  }
+  result
+}
+
+async fn sleep_optional(deadline: Option<Instant>) {
+  match deadline {
+    Some(deadline) => sleep_until(deadline).await,
+    None => pending::<()>().await,
+  }
+}
+
+async fn wait_for_shutdown(token: Option<CancellationToken>, enabled: bool) {
+  match (enabled, token) {
+    (true, Some(token)) => token.cancelled().await,
+    _ => pending::<()>().await,
+  }
+}
+
+async fn recv_next(
+  stream: &mut SplitStream<Socket>,
+  sink: &Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+  state: &ConnectionState,
+) -> Option<std::result::Result<Message, WsError>> {
+  loop {
+    if state.is_closing() {
+      return None;
+    }
+    let (next_ping, idle_at) = state.deadlines();
+    let shutdown = state.context().shutdown();
+    tokio::select! {
+      next = stream.next() => {
+        match next {
+          Some(Ok(message)) => {
+            state.record_inbound(&message);
+            if message.is_ping() || message.is_close() {
+              let _ = sink.lock().await.flush().await;
+            }
+            return Some(Ok(message));
+          }
+          Some(Err(WsError::Capacity(error))) => {
+            let _ = state
+              .send_close_message(sink, too_large())
+              .await;
+            return Some(Err(WsError::Capacity(error)));
+          }
+          Some(Err(error)) => {
+            state.record_abnormal();
+            return Some(Err(error));
+          }
+          None => {
+            state.record_abnormal();
+            return None;
+          }
+        }
+      }
+      _ = sleep_optional(next_ping) => {
+        if let Err(error) = send_message(
+          sink,
+          state,
+          Message::Ping(Vec::new().into()),
+        ).await {
+          return Some(Err(error));
+        }
+        state.heartbeat_sent();
+      }
+      _ = sleep_optional(idle_at) => {
+        let _ = state
+          .initiate_close(
+            sink,
+            CloseCode::Policy,
+            "idle timeout",
+            WebSocketCloseReason::IdleTimeout,
+          )
+          .await;
+        return None;
+      }
+      _ = wait_for_shutdown(shutdown, state.close_on_shutdown) => {
+        let _ = state
+          .initiate_close(
+            sink,
+            CloseCode::Away,
+            "server shutting down",
+            WebSocketCloseReason::GoingAway,
+          )
+          .await;
+        return None;
+      }
+    }
+  }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+  fn drop(&mut self) {
+    self.0.abort();
+  }
+}
+
+async fn watch_shutdown(
+  shutdown: CancellationToken,
+  sink: Arc<AsyncMutex<SplitSink<Socket, Message>>>,
+  state: Arc<ConnectionState>,
+) {
+  shutdown.cancelled().await;
+  if state.close_on_shutdown {
+    let _ = state
+      .initiate_close(
+        &sink,
+        CloseCode::Away,
+        "server shutting down",
+        WebSocketCloseReason::GoingAway,
+      )
+      .await;
   }
 }
 
@@ -355,7 +1226,7 @@ impl WebSocketUpgrade {
     F: FnOnce(WebSocketConn) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
-    self.on_upgrade_with(WebSocketLimits::default(), req, callback)
+    self.on_upgrade_with_options(WebSocketOptions::default(), req, callback)
   }
 
   /// Like [`WebSocketUpgrade::on_upgrade`], applying `limits` to the
@@ -370,9 +1241,32 @@ impl WebSocketUpgrade {
     F: FnOnce(WebSocketConn) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
+    self.on_upgrade_with_options(WebSocketOptions::new().limits(limits), req, callback)
+  }
+
+  /// Like [`WebSocketUpgrade::on_upgrade`], applying lifecycle `options` to
+  /// the established connection.
+  pub fn on_upgrade_with_options<F, Fut>(
+    self,
+    options: WebSocketOptions,
+    req: Request,
+    callback: F,
+  ) -> Result<Response>
+  where
+    F: FnOnce(WebSocketConn) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  {
     // Grab the connection task tracker (if the server provided one) before
     // moving the request into the session future.
     let tracker = req.extensions().get::<Arc<TaskTracker>>().cloned();
+    let shutdown = req.shutdown();
+    let ready = req
+      .extensions()
+      .get::<crate::request::ReadinessSignal>()
+      .map(|signal| signal.0.clone());
+    let request_id = req.request_id().map(str::to_owned);
+    let client_ip = req.client_ip();
+    let request_span = tracing::Span::current();
     let mut inner = req.inner;
     let ws_fut = async move {
       let Ok(upgraded) = hyper::upgrade::on(&mut inner).await else {
@@ -383,18 +1277,33 @@ impl WebSocketUpgrade {
       let ws = WebSocketStream::from_raw_socket(
         TokioIo::new(upgraded),
         Role::Server,
-        Some(limits.to_config()),
+        Some(options.limits.to_config()),
       )
       .await;
-      callback(WebSocketConn::new(ws)).await;
+      let context = WebSocketContext::new(request_id, client_ip, shutdown.clone(), ready);
+      let state = Arc::new(ConnectionState::new(context, options));
+      let (sink, stream) = ws.split();
+      let sink = Arc::new(AsyncMutex::new(sink));
+      let _watcher = if state.close_on_shutdown {
+        shutdown.map(|token| {
+          AbortOnDrop(tokio::spawn(watch_shutdown(
+            token,
+            Arc::clone(&sink),
+            Arc::clone(&state),
+          )))
+        })
+      } else {
+        None
+      };
+      callback(WebSocketConn::from_parts(stream, sink, state)).await;
     };
 
     // Run the session on the connection TaskTracker when one is available
     // (graceful shutdown then waits for live WebSocket sessions).
     if let Some(tracker) = tracker {
-      tracker.spawn(ws_fut);
+      tracker.spawn(ws_fut.instrument(request_span));
     } else {
-      tokio::spawn(ws_fut);
+      tokio::spawn(ws_fut.instrument(request_span));
     }
 
     let builder = hyper::Response::builder();
@@ -450,5 +1359,17 @@ mod tests {
     assert_eq!(config.max_message_size, Some(64 * 1024));
     assert_eq!(config.max_frame_size, Some(16 * 1024));
     assert_eq!(config.max_write_buffer_size, 128 * 1024);
+  }
+
+  #[test]
+  #[should_panic(expected = "WebSocket heartbeat interval must be positive")]
+  fn heartbeat_interval_rejects_zero() {
+    let _ = WebSocketOptions::new().heartbeat_interval(Duration::ZERO);
+  }
+
+  #[test]
+  #[should_panic(expected = "WebSocket idle timeout must be positive")]
+  fn idle_timeout_rejects_zero() {
+    let _ = WebSocketOptions::new().idle_timeout(Duration::ZERO);
   }
 }

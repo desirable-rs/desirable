@@ -24,7 +24,7 @@ CI. Raising it is called out in the release notes.
    default feature stays disabled across an upgrade.
 
 ```sh
-cargo update -p desirable --precise 6.0.0
+cargo update -p desirable --precise 6.1.0
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
@@ -66,6 +66,17 @@ Follow the [6.0 migration guide](migration-6.md) before deploying. Cookie
 format and stored session data are unchanged, so mixed 5.6 and 6.0 replicas
 can share a Redis store during a rolling deployment once both versions use
 compatible fail-closed adapters.
+
+## Upgrade behavior in 6.1
+
+WebSocket connections now send `1001 Going Away` when a server listener starts
+draining. Existing callbacks keep their `WebSocketConn` signature and
+`WebSocketLimits` registration APIs. Applications that need a custom close
+can use `WebSocketOptions::close_on_shutdown(false)` and call `close_with`
+from `conn.context().shutdown()`.
+
+Heartbeat, idle timeout, connection metrics and the HTTP/1.1 or HTTP/2 test
+clients are opt-in additions.
 
 ## Major-version migrations
 

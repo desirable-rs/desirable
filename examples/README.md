@@ -12,7 +12,7 @@ cargo run -p example-<name>
 | `example-sessions` | — | Cookie sessions: login → whoami → logout, auto `Set-Cookie` |
 | `example-static-files` | — | `ServeDir` with cache headers, precompressed siblings, ranges |
 | `example-middleware-tour` | `compression` | Every built-in middleware, one line each |
-| `example-websocket` | `websocket` | WebSocket echo over `Router::websocket` |
+| `example-websocket` | `websocket` | WebSocket echo with heartbeat, idle timeout, graceful `1001` drain and connection metrics |
 | `example-tls` | `tls` | HTTPS with rustls; ALPN negotiates HTTP/2 |
 | `example-uploads` | `multipart` | Streaming multipart file uploads + raw-body streaming to disk |
 | `example-hello` | — | A full application: routing, controllers, services, state |

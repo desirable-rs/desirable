@@ -116,6 +116,12 @@ Long-lived SSE streams, WebSockets and background work started with
 longest accepted request and make handlers observe `Request::shutdown()`.
 The drain timeout stops waiting. It does not forcibly cancel every task.
 
+For WebSocket routes, configure `WebSocketOptions` heartbeat and idle
+timeouts shorter than the edge idle timeout. The default drain behavior sends
+`1001 Going Away`, so clients can reconnect during a rolling deployment.
+Expose `WebSocketMetrics` beside HTTP metrics to observe active connections,
+message volume, connection duration and close reasons after response handoff.
+
 ## Terminate TLS at a trusted edge
 
 A reverse proxy, load balancer or service mesh may terminate TLS. Enable TLS

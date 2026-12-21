@@ -9,21 +9,26 @@
 //! The handshake and HTTP upgrade are handled by the framework: a
 //! non-WebSocket request to `/ws` gets 400, an upgrade request runs the
 //! callback with the established connection. The connection task counts
-//! toward graceful shutdown, and `WebSocketLimits` caps what one client can
-//! make the server buffer: a message above the cap closes the connection
-//! with `1009 Message Too Big`.
+//! toward graceful shutdown, and `WebSocketOptions` combines size limits with
+//! heartbeat, idle expiry, metrics and automatic `1001 Going Away` closure.
+//! Visit `/metrics` to see upgraded connection counters.
 
 use desirable::websocket::Message;
-use desirable::{Router, WebSocketConn, WebSocketLimits};
+use desirable::{Router, WebSocketConn, WebSocketLimits, WebSocketMetrics, WebSocketOptions};
 
 #[tokio::main]
 async fn main() -> desirable::Result<()> {
+  let metrics = WebSocketMetrics::new();
   let mut app = Router::new();
 
   // Echo messages up to 64 KiB; anything larger is refused with a 1009 close.
-  app.websocket_with(
+  app.websocket_with_options(
     "/ws",
-    WebSocketLimits::new().max_message_size(64 * 1024),
+    WebSocketOptions::new()
+      .limits(WebSocketLimits::new().max_message_size(64 * 1024))
+      .heartbeat_interval(std::time::Duration::from_secs(15))
+      .idle_timeout(std::time::Duration::from_secs(45))
+      .metrics(metrics.clone()),
     |mut conn: WebSocketConn| async move {
       while let Some(Ok(msg)) = conn.recv().await {
         match msg {
@@ -38,6 +43,10 @@ async fn main() -> desirable::Result<()> {
       }
     },
   );
+  app.get("/metrics", move |_| {
+    let metrics = metrics.clone();
+    async move { desirable::Response::builder().text(metrics.render_prometheus()) }
+  });
 
   desirable::new("127.0.0.1:3000").run(app).await
 }

@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.1.0] - 2026-12-22
+
+> **Upgrade note** — Established WebSocket connections now send
+> `1001 Going Away` when a listener starts draining. Existing callbacks and
+> `WebSocketLimits` registration remain source compatible. Use
+> `WebSocketOptions::close_on_shutdown(false)` when the application needs to
+> send its own close code.
+
+- Add `WebSocketContext` with a per-connection ID, HTTP request ID,
+  proxy-aware client IP, listener drain token and readiness state.
+- Add `WebSocketOptions` for lifecycle configuration. Existing `websocket`,
+  `websocket_with` and origin-restricted registrations delegate to the same
+  implementation, and `WebSocketUpgrade::on_upgrade_with_options` exposes the
+  low-level entry point.
+- Add opt-in automatic heartbeat Pings and idle expiry. An idle connection is
+  closed with `1008 Policy Violation` and reason `idle timeout`. Both timers
+  run while the receive side is polled, including after `split()`.
+- Send `1001 Going Away` with reason `server shutting down` during listener
+  drain, unless `close_on_shutdown(false)` is configured.
+- Add explicit `ping`, `pong` and `close_with` methods to unsplit and split
+  connections. Terminal close reasons are observable through `close_reason()`
+  and duplicate local closes are suppressed.
+- Add `WebSocketMetrics` and `WebSocketMetricsSnapshot` for active and
+  cumulative connections, message counts, payload bytes, connection duration
+  and close reasons, with Prometheus text output.
+- Add `test::TestWebSocket` plus `TestServer::websocket`,
+  `websocket_with`, `websocket_h2` and `websocket_h2_with` for HTTP/1.1 and
+  HTTP/2 extended-CONNECT coverage.
+- Update the README, deployment and upgrade guides, and the WebSocket example
+  with lifecycle configuration and a `/metrics` endpoint. No dependency or
+  feature-flag changes.
+
 ## [6.0.0] - 2026-12-21
 
 ### Breaking change
@@ -1631,6 +1663,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.1.0]: https://github.com/desirable-rs/desirable/compare/v6.0.0...v6.1.0
 [6.0.0]: https://github.com/desirable-rs/desirable/compare/v5.6.0...v6.0.0
 [5.6.0]: https://github.com/desirable-rs/desirable/compare/v5.5.0...v5.6.0
 [5.5.0]: https://github.com/desirable-rs/desirable/compare/v5.4.0...v5.5.0

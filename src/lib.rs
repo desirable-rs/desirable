@@ -90,7 +90,8 @@ pub use task::SpawnError;
 pub use tls::server_config_from_pem;
 #[cfg(feature = "websocket")]
 pub use websocket::{
-  WebSocketConn, WebSocketLimits, WebSocketReceiver, WebSocketSender, WebSocketUpgrade,
+  WebSocketCloseReason, WebSocketConn, WebSocketContext, WebSocketLimits, WebSocketMetrics,
+  WebSocketMetricsSnapshot, WebSocketOptions, WebSocketReceiver, WebSocketSender, WebSocketUpgrade,
 };
 
 pub use types::{AnyResult, HyperRequest, HyperResponse, Result};
