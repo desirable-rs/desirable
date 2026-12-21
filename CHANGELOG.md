@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.3.0] - 2026-12-22
+
+- Preserve validated handshake metadata in `WebSocketContext`: method, URI,
+  mount-relative path, query, headers and route or enclosing-mount captures.
+- Add `WebSocketContext::state::<T>()` with the same nested-router and
+  inner-wins lookup as `Request::state::<T>()`.
+- Add `WebSocketOptions::capture_extension::<T>()` and
+  `WebSocketContext::extension::<T>()` so authentication middleware can pass a
+  typed identity or authorization snapshot into a long-lived connection.
+- Capture request extensions only when explicitly selected, avoiding retention
+  of unrelated request-scoped middleware objects and accounting guards.
+  Captured values are snapshots and do not inherit middleware cleanup or
+  persistence after upgrade.
+- Keep handshake headers, query values and extensions out of
+  `WebSocketContext`'s `Debug` output, and preserve its `UnwindSafe` and
+  `RefUnwindSafe` auto traits.
+- Update the README and deployment guide with authenticated WebSocket upgrade
+  guidance. No dependency or feature-flag changes.
+
 ## [6.2.0] - 2026-12-22
 
 - Add `WebSocketOptions::subprotocols` for RFC 6455 subprotocol negotiation.
@@ -1685,6 +1704,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.3.0]: https://github.com/desirable-rs/desirable/compare/v6.2.0...v6.3.0
 [6.2.0]: https://github.com/desirable-rs/desirable/compare/v6.1.0...v6.2.0
 [6.1.0]: https://github.com/desirable-rs/desirable/compare/v6.0.0...v6.1.0
 [6.0.0]: https://github.com/desirable-rs/desirable/compare/v5.6.0...v6.0.0

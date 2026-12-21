@@ -123,6 +123,12 @@ Set `send_timeout` below the edge write timeout so one peer that stops reading
 cannot retain the shared writer or a blocked receive task indefinitely.
 Advertise only subprotocols the application implements through
 `WebSocketOptions::subprotocols`, ordered by server preference.
+Authenticate the HTTP upgrade before it reaches the WebSocket callback. A
+middleware can insert a cloneable identity extension and the route can opt in
+with `WebSocketOptions::capture_extension::<CurrentUser>()`. The callback reads
+it through `conn.context().extension::<CurrentUser>()`, along with route
+parameters, headers and router state. Captured extensions are snapshots and do
+not inherit request-middleware cleanup or persistence after the upgrade.
 Expose `WebSocketMetrics` beside HTTP metrics to observe active connections,
 message volume, connection duration, close reasons and send timeouts after
 response handoff.

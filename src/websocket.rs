@@ -19,16 +19,19 @@
 //! });
 //! ```
 
+use std::any::{Any, TypeId};
 use std::fmt::{self, Write as _};
 use std::future::pending;
 use std::io;
 use std::net::IpAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
+use hyper::http::Extensions;
 use hyper_util::rt::TokioIo;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -43,7 +46,8 @@ use tracing::{Instrument as _, debug};
 
 use crate::body::Body;
 use crate::middleware::request_id::generate_id;
-use crate::{Request, Response, Result};
+use crate::request::StateLayer;
+use crate::{Params, Request, Response, Result};
 
 /// A WebSocket message (re-exported from `tungstenite`).
 pub use tokio_tungstenite::tungstenite::Message;
@@ -327,7 +331,79 @@ impl WebSocketMetrics {
   }
 }
 
-/// Metadata and server signals captured for one upgraded connection.
+type CapturedValue = Box<dyn Any + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct ExtensionCapture {
+  type_id: TypeId,
+  capture: fn(&Extensions) -> Option<CapturedValue>,
+}
+
+impl fmt::Debug for ExtensionCapture {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("ExtensionCapture")
+      .field(&self.type_id)
+      .finish()
+  }
+}
+
+fn capture_extension_value<T>(extensions: &Extensions) -> Option<CapturedValue>
+where
+  T: Clone + Send + Sync + 'static,
+{
+  extensions
+    .get::<T>()
+    .cloned()
+    .map(|value| Box::new(value) as CapturedValue)
+}
+
+#[derive(Default)]
+struct CapturedExtensions(Vec<(TypeId, CapturedValue)>);
+
+impl CapturedExtensions {
+  fn capture(extensions: &Extensions, captures: &[ExtensionCapture]) -> Self {
+    let mut values = Vec::with_capacity(captures.len());
+    for capture in captures {
+      if let Some(value) = (capture.capture)(extensions) {
+        values.push((capture.type_id, value));
+      }
+    }
+    Self(values)
+  }
+
+  fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    self
+      .0
+      .iter()
+      .find(|(type_id, _)| *type_id == TypeId::of::<T>())
+      .and_then(|(_, value)| value.downcast_ref())
+  }
+}
+
+struct HandshakeSnapshot {
+  method: hyper::Method,
+  uri: hyper::Uri,
+  headers: hyper::HeaderMap,
+  params: Params,
+  state: Option<StateLayer>,
+  extensions: CapturedExtensions,
+}
+
+impl HandshakeSnapshot {
+  fn capture(req: &Request, captures: &[ExtensionCapture]) -> Self {
+    Self {
+      method: req.method().clone(),
+      uri: req.uri().clone(),
+      headers: req.inner.headers().clone(),
+      params: req.params.clone(),
+      state: req.extensions().get::<StateLayer>().cloned(),
+      extensions: CapturedExtensions::capture(req.extensions(), captures),
+    }
+  }
+}
+
+/// Metadata, handshake data and server signals captured for one upgraded
+/// connection.
 #[derive(Clone)]
 pub struct WebSocketContext {
   connection_id: Arc<str>,
@@ -336,6 +412,7 @@ pub struct WebSocketContext {
   client_ip: Option<IpAddr>,
   shutdown: Option<CancellationToken>,
   ready: Option<CancellationToken>,
+  handshake: Arc<AssertUnwindSafe<HandshakeSnapshot>>,
 }
 
 impl fmt::Debug for WebSocketContext {
@@ -345,6 +422,7 @@ impl fmt::Debug for WebSocketContext {
       .field("request_id", &self.request_id)
       .field("protocol", &self.protocol)
       .field("client_ip", &self.client_ip)
+      .field("path", &self.handshake.0.uri.path())
       .field("shutdown", &self.shutdown.is_some())
       .field("ready", &self.ready.is_some())
       .finish()
@@ -358,6 +436,7 @@ impl WebSocketContext {
     client_ip: Option<IpAddr>,
     shutdown: Option<CancellationToken>,
     ready: Option<CancellationToken>,
+    handshake: HandshakeSnapshot,
   ) -> Self {
     Self {
       connection_id: Arc::from(generate_id()),
@@ -366,6 +445,7 @@ impl WebSocketContext {
       client_ip,
       shutdown,
       ready,
+      handshake: Arc::new(AssertUnwindSafe(handshake)),
     }
   }
 
@@ -391,6 +471,76 @@ impl WebSocketContext {
   #[must_use]
   pub fn client_ip(&self) -> Option<IpAddr> {
     self.client_ip
+  }
+
+  /// The HTTP method of the validated handshake request.
+  #[must_use]
+  pub fn method(&self) -> &hyper::Method {
+    &self.handshake.0.method
+  }
+
+  /// The URI of the validated handshake request.
+  #[must_use]
+  pub fn uri(&self) -> &hyper::Uri {
+    &self.handshake.0.uri
+  }
+
+  /// The path component of the handshake URI.
+  #[must_use]
+  pub fn path(&self) -> &str {
+    self.handshake.0.uri.path()
+  }
+
+  /// The query component of the handshake URI, when present.
+  #[must_use]
+  pub fn query(&self) -> Option<&str> {
+    self.handshake.0.uri.query()
+  }
+
+  /// All headers captured from the validated handshake request.
+  #[must_use]
+  pub fn headers(&self) -> &hyper::HeaderMap {
+    &self.handshake.0.headers
+  }
+
+  /// The first handshake request header with the given name.
+  #[must_use]
+  pub fn header(&self, name: &str) -> Option<&hyper::http::HeaderValue> {
+    self.handshake.0.headers.get(name)
+  }
+
+  /// The first handshake request header with the given name as text.
+  #[must_use]
+  pub fn header_str(&self, name: &str) -> Option<&str> {
+    self.header(name)?.to_str().ok()
+  }
+
+  /// Route and enclosing mount captures from the handshake request.
+  #[must_use]
+  pub fn params(&self) -> &Params {
+    &self.handshake.0.params
+  }
+
+  /// One raw route or mount capture from the handshake request.
+  #[must_use]
+  pub fn param(&self, name: &str) -> Option<&str> {
+    self.handshake.0.params.find(name)
+  }
+
+  /// Shared application state visible to the WebSocket route by type.
+  ///
+  /// Nested-router lookup and inner-wins precedence match
+  /// [`Request::state`](crate::Request::state).
+  #[must_use]
+  pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    self.handshake.0.state.as_ref()?.get::<T>()
+  }
+
+  /// A request extension explicitly selected with
+  /// [`WebSocketOptions::capture_extension`].
+  #[must_use]
+  pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    self.handshake.0.extensions.get::<T>()
   }
 
   /// The listener drain token, cancelled when connections begin draining.
@@ -502,6 +652,8 @@ impl WebSocketLimits {
 ///
 /// ```rust
 /// # use std::time::Duration;
+/// # #[derive(Clone)]
+/// # struct CurrentUser(u64);
 /// use desirable::websocket::{WebSocketLimits, WebSocketOptions};
 ///
 /// let options = WebSocketOptions::new()
@@ -509,7 +661,8 @@ impl WebSocketLimits {
 ///   .heartbeat_interval(Duration::from_secs(15))
 ///   .idle_timeout(Duration::from_secs(45))
 ///   .send_timeout(Duration::from_secs(10))
-///   .subprotocols(["chat.v2", "chat.v1"]);
+///   .subprotocols(["chat.v2", "chat.v1"])
+///   .capture_extension::<CurrentUser>();
 /// ```
 #[derive(Clone, Debug)]
 pub struct WebSocketOptions {
@@ -518,6 +671,7 @@ pub struct WebSocketOptions {
   idle_timeout: Option<Duration>,
   send_timeout: Option<Duration>,
   subprotocols: Vec<String>,
+  extension_captures: Vec<ExtensionCapture>,
   metrics: Option<WebSocketMetrics>,
   close_on_shutdown: bool,
 }
@@ -530,6 +684,7 @@ impl Default for WebSocketOptions {
       idle_timeout: None,
       send_timeout: None,
       subprotocols: Vec::new(),
+      extension_captures: Vec::new(),
       metrics: None,
       close_on_shutdown: true,
     }
@@ -620,6 +775,35 @@ impl WebSocketOptions {
       );
     }
     self.subprotocols = protocols;
+    self
+  }
+
+  /// Captures a clone of request extension `T` for
+  /// [`WebSocketContext::extension`].
+  ///
+  /// This is opt-in so request-scoped middleware objects are not retained for
+  /// the lifetime of every upgraded connection. Repeating the same type is
+  /// idempotent.
+  ///
+  /// The captured value is a snapshot made at upgrade time. Cleanup or
+  /// persistence owned by request middleware does not continue into the
+  /// WebSocket callback.
+  #[must_use]
+  pub fn capture_extension<T>(mut self) -> Self
+  where
+    T: Clone + Send + Sync + 'static,
+  {
+    let type_id = TypeId::of::<T>();
+    if !self
+      .extension_captures
+      .iter()
+      .any(|capture| capture.type_id == type_id)
+    {
+      self.extension_captures.push(ExtensionCapture {
+        type_id,
+        capture: capture_extension_value::<T>,
+      });
+    }
     self
   }
 
@@ -1522,6 +1706,7 @@ impl WebSocketUpgrade {
     let request_id = req.request_id().map(str::to_owned);
     let client_ip = req.client_ip();
     let request_span = tracing::Span::current();
+    let handshake = HandshakeSnapshot::capture(&req, &options.extension_captures);
     let mut inner = req.inner;
     let context_protocol = protocol.clone();
     let ws_fut = async move {
@@ -1542,6 +1727,7 @@ impl WebSocketUpgrade {
         client_ip,
         shutdown.clone(),
         ready,
+        handshake,
       );
       let state = Arc::new(ConnectionState::new(context, options));
       let (sink, stream) = ws.split();
@@ -1641,6 +1827,22 @@ mod tests {
       select_subprotocol(&headers, &["chat.v1".to_string()]),
       Err(())
     );
+  }
+
+  #[test]
+  fn captured_extensions_are_typed_and_idempotent() {
+    #[derive(Clone, Debug, PartialEq)]
+    struct User(u32);
+
+    let options = WebSocketOptions::new()
+      .capture_extension::<User>()
+      .capture_extension::<User>();
+    assert_eq!(options.extension_captures.len(), 1);
+
+    let mut extensions = Extensions::new();
+    extensions.insert(User(42));
+    let captured = CapturedExtensions::capture(&extensions, &options.extension_captures);
+    assert_eq!(captured.get::<User>(), Some(&User(42)));
   }
 
   #[test]

@@ -45,6 +45,19 @@ pub(crate) struct StateLayer {
   pub(crate) outer: Option<Arc<StateLayer>>,
 }
 
+impl StateLayer {
+  pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    let mut layer = Some(self);
+    while let Some(current) = layer {
+      if let Some(value) = current.states.get(&TypeId::of::<T>()) {
+        return Arc::clone(value).downcast::<T>().ok();
+      }
+      layer = current.outer.as_deref();
+    }
+    None
+  }
+}
+
 /// Extension marking whether the immediate peer is a trusted proxy (the
 /// server inserts it when the peer address matches
 /// [`Server::trusted_proxies`](crate::Server::trusted_proxies)). Requests
@@ -954,14 +967,11 @@ impl Request {
   /// # }
   /// ```
   pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-    let mut layer = self.inner.extensions().get::<StateLayer>();
-    while let Some(current) = layer {
-      if let Some(value) = current.states.get(&TypeId::of::<T>()) {
-        return Arc::clone(value).downcast::<T>().ok();
-      }
-      layer = current.outer.as_deref();
-    }
-    None
+    self
+      .inner
+      .extensions()
+      .get::<StateLayer>()
+      .and_then(StateLayer::get::<T>)
   }
 
   /// Returns shared application state of type `T`, or an internal 500 error.

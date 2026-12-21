@@ -536,7 +536,14 @@ negotiation. Heartbeats run while the receive side is polled.
 Listener drain sends `1001 Going Away` by default. Use
 `close_on_shutdown(false)` when the callback needs to send its own close code.
 `conn.context()` exposes the connection ID, request ID, client IP, readiness
-and drain tokens, and the negotiated subprotocol. Configure
+and drain tokens, and the negotiated subprotocol. It also preserves the
+mount-relative handshake path, query, headers, route parameters, nested-router
+state and explicitly captured request extensions. Use
+`WebSocketOptions::capture_extension::<T>()` to carry a cloneable value inserted
+by authentication or other middleware into the socket callback, then read it
+with `conn.context().extension::<T>()`. Captured values are snapshots. Cleanup
+or persistence owned by request middleware does not continue after the
+upgrade. Configure
 `subprotocols(["chat.v2", "chat.v1"])` in server-preference order. A
 configured list rejects handshakes that offer no supported protocol.
 `send_timeout` bounds each write, including waiting for the shared writer, and

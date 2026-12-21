@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-22, against 6.2.0.
+Last updated 2026-12-22, against 6.3.0.
 
 ## Release plan
 
@@ -29,6 +29,7 @@ exercises all three APIs with the default feature set.
 | 6.0.0 | Demand-gated | Remove APIs only when concrete breakage buys real simplicity | Released |
 | 6.1.0 | P1 | Operate long-lived WebSocket connections in production | Released |
 | 6.2.0 | P1 | Negotiate WebSocket protocols and bound slow writers | Released |
+| 6.3.0 | P1 | Carry authenticated identity and app state into WebSocket callbacks | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -186,6 +187,21 @@ start:
   connection.
 - Add send-timeout Prometheus accounting and update the README, deployment
   guide and WebSocket example.
+
+### 6.3.0 — WebSocket handshake context
+
+**Released 2026-12-22**
+[Design](docs/superpowers/specs/2026-12-22-desirable-v6.3-design.md).
+
+- Preserve validated handshake method, URI, mount-relative path, query,
+  headers and route captures in `WebSocketContext`.
+- Share `Request::state` lookup semantics through
+  `WebSocketContext::state::<T>()`, including nested-router state inheritance.
+- Add opt-in `WebSocketOptions::capture_extension::<T>()` for authentication
+  middleware identities and other cloneable application values.
+- Keep request-scoped middleware objects from being retained unless explicitly
+  captured, and keep headers, query values and extensions out of `Debug`.
+- Preserve the existing `WebSocketContext` unwind-safety auto traits.
 
 ### Later — demand-gated simplification
 
@@ -347,6 +363,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 6.0.0 | One fail-closed session contract | Unified result-returning SessionStore, removed transitional session APIs, migration guide and explicit major-version semver policy |
 | 6.1.0 | Production WebSocket lifecycle | Connection context, heartbeat and idle controls, graceful 1001 drain, close-reason metrics and WebSocket test clients |
 | 6.2.0 | WebSocket negotiation and bounded delivery | Subprotocol selection, bounded writes, cloneable senders, receiver wake-up and send-timeout metrics |
+| 6.3.0 | WebSocket handshake context | Handshake metadata, nested router state, opt-in middleware extension capture and debug-safe identity propagation |
 
 ## Historical baseline at 3.11
 
