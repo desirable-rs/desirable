@@ -305,7 +305,7 @@ impl SseReplay {
       Some(interval) => Sse::new_with_heartbeat(req, 1, interval),
       None => Sse::new(req, 1),
     };
-    tokio::spawn(async move {
+    let pump = async move {
       for frame in backlog {
         if !sse.send_raw(frame).await {
           return;
@@ -322,7 +322,20 @@ impl SseReplay {
           break;
         }
       }
-    });
+    };
+    if req
+      .extensions()
+      .get::<std::sync::Arc<crate::task::TaskScope>>()
+      .is_some()
+    {
+      // A listener owns this request. Its tracker must wait for the pump,
+      // and draining admission closes the response instead of detaching work.
+      if let Ok(handle) = req.spawn_tracked(pump) {
+        drop(handle);
+      }
+    } else {
+      tokio::spawn(pump);
+    }
     response
   }
 }

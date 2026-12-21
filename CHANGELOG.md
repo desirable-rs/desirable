@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.3.0] - 2026-12-21
+
+> **Upgrade note** — `Request::save_body_to` now commits through a temporary
+> file and preserves an existing destination on failure or cancellation.
+> `Server::bind_unix` no longer removes active sockets, regular files,
+> directories, or symlinks. Oversized streaming request bodies drain a bounded
+> suffix before returning `413`.
+
+- Make Unix socket binding ownership-safe. Replace only confirmed stale
+  sockets and remove the bound socket on exit only when the path still names
+  the socket created by that server.
+- Make `Request::save_body_to` atomic across read, limit, write, flush, rename,
+  and cancellation failures, with best-effort temporary-file cleanup.
+- Drain up to 8 MiB or five seconds of an oversized streaming body before
+  yielding `Error::BodyTooLarge`, preserving HTTP/1.1 connection reuse when the
+  client has already sent the body.
+- Cancel incomplete TLS handshakes as soon as listener draining starts.
+- Track SSE replay pumps in the listener task scope on real servers while
+  retaining local Tokio spawning for the in-memory test client.
+- Expand reliability coverage with Unix listener lifecycle tests, atomic
+  upload cancellation tests, HTTP/1.1 oversized-stream reuse, TLS shutdown,
+  seeded adversarial routing paths, and multi-threaded connection churn.
+
 ## [5.2.0] - 2026-12-20
 
 - Upgrade note for compression users. Existing Vary fields that cannot be
@@ -1525,6 +1548,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[5.3.0]: https://github.com/desirable-rs/desirable/compare/v5.2.0...v5.3.0
 [5.2.0]: https://github.com/desirable-rs/desirable/compare/v5.1.0...v5.2.0
 [5.1.0]: https://github.com/desirable-rs/desirable/compare/v5.0.0...v5.1.0
 [5.0.0]: https://github.com/desirable-rs/desirable/compare/v4.7.0...v5.0.0

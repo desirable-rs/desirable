@@ -1,12 +1,15 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
 use http_body::Body as _;
 use hyper::http::Extensions;
+use rand::Rng as _;
 use tracing::debug;
 
 use crate::error::{invalid_param, missing_param};
@@ -256,7 +259,8 @@ impl Request {
   /// write each chunk to disk, pipe it to object storage, or hash it while
   /// it arrives. The stream borrows the request, so keep `req` alive while
   /// consuming it. Consume it before other body reads — the body can only
-  /// be read once.
+  /// be read once. Exceeding the limit discards a bounded suffix so the
+  /// resulting `413` can be delivered without resetting the connection.
   ///
   /// # Example
   ///
@@ -283,6 +287,9 @@ impl Request {
       body: self.inner.body_mut(),
       limit,
       read: 0,
+      drain_bytes: 0,
+      drain_deadline: None,
+      finished: false,
     }
   }
 
@@ -291,8 +298,13 @@ impl Request {
   /// upload size.
   ///
   /// The body limit (server default or [`crate::BodyLimit`]) still applies:
-  /// exceeding it aborts with [`crate::Error::BodyTooLarge`] (413), leaving
-  /// the partial file behind for the caller to clean up.
+  /// exceeding it aborts with [`crate::Error::BodyTooLarge`] (413).
+  ///
+  /// The destination is committed atomically. Data is written to a unique
+  /// sibling temporary file, flushed, and renamed only after the complete
+  /// body succeeds. A read, limit, write, flush, or rename failure leaves an
+  /// existing destination unchanged. Cancellation removes the temporary file
+  /// on a best-effort basis.
   ///
   /// # Example
   ///
@@ -306,7 +318,7 @@ impl Request {
   pub async fn save_body_to(&mut self, path: impl AsRef<std::path::Path>) -> Result<u64> {
     use tokio::io::AsyncWriteExt as _;
 
-    let mut file = tokio::fs::File::create(path).await?;
+    let mut upload = AtomicUpload::create(path.as_ref()).await?;
     let mut stream = std::pin::pin!(self.body_stream());
     let mut written = 0u64;
     loop {
@@ -315,14 +327,14 @@ impl Request {
           .await;
       match chunk {
         Some(Ok(chunk)) => {
-          file.write_all(&chunk).await?;
+          upload.file_mut().write_all(&chunk).await?;
           written += chunk.len() as u64;
         }
         Some(Err(err)) => return Err(err),
         None => break,
       }
     }
-    file.flush().await?;
+    upload.commit().await?;
     Ok(written)
   }
 
@@ -381,6 +393,9 @@ impl Request {
       body: self.inner.body_mut(),
       limit,
       read: 0,
+      drain_bytes: 0,
+      drain_deadline: None,
+      finished: false,
     };
     let boundary = multer::parse_boundary(content_type).map_err(crate::Error::Multipart)?;
     Ok(crate::multipart::Multipart {
@@ -1006,6 +1021,9 @@ pub struct RequestBodyStream<'a> {
   body: &'a mut hyper::body::Incoming,
   limit: Option<usize>,
   read: u64,
+  drain_bytes: usize,
+  drain_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+  finished: bool,
 }
 
 impl futures_core::Stream for RequestBodyStream<'_> {
@@ -1017,6 +1035,19 @@ impl futures_core::Stream for RequestBodyStream<'_> {
   ) -> std::task::Poll<Option<Self::Item>> {
     let this = self.get_mut();
     loop {
+      if this.finished {
+        return std::task::Poll::Ready(None);
+      }
+      if let Some(deadline) = this.drain_deadline.as_mut() {
+        let done = poll_oversized_drain(this.body, &mut this.drain_bytes, deadline, cx);
+        if done.is_ready() {
+          this.finished = true;
+          this.drain_deadline = None;
+          return std::task::Poll::Ready(Some(Err(crate::Error::BodyTooLarge)));
+        }
+        return std::task::Poll::Pending;
+      }
+
       let frame = match std::task::ready!(Pin::new(&mut *this.body).poll_frame(cx)) {
         None => return std::task::Poll::Ready(None),
         Some(Err(err)) => {
@@ -1032,9 +1063,130 @@ impl futures_core::Stream for RequestBodyStream<'_> {
       if let Some(limit) = this.limit
         && this.read > limit as u64
       {
-        return std::task::Poll::Ready(Some(Err(crate::Error::BodyTooLarge)));
+        this.drain_bytes = 0;
+        this.drain_deadline = Some(Box::pin(tokio::time::sleep(
+          crate::server::OVERSIZED_DRAIN_TIMEOUT,
+        )));
+        continue;
       }
       return std::task::Poll::Ready(Some(Ok(chunk)));
+    }
+  }
+}
+
+fn poll_oversized_drain(
+  body: &mut hyper::body::Incoming,
+  discarded: &mut usize,
+  deadline: &mut Pin<Box<tokio::time::Sleep>>,
+  cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<()> {
+  loop {
+    if deadline.as_mut().poll(cx).is_ready() {
+      return std::task::Poll::Ready(());
+    }
+    match Pin::new(&mut *body).poll_frame(cx) {
+      std::task::Poll::Ready(Some(Ok(frame))) => {
+        if let Some(data) = frame.data_ref() {
+          *discarded = discarded.saturating_add(data.len());
+          if *discarded >= crate::server::OVERSIZED_DRAIN_CAP {
+            return std::task::Poll::Ready(());
+          }
+        }
+      }
+      std::task::Poll::Ready(Some(Err(_))) | std::task::Poll::Ready(None) => {
+        return std::task::Poll::Ready(());
+      }
+      std::task::Poll::Pending => return std::task::Poll::Pending,
+    }
+  }
+}
+
+struct AtomicUpload {
+  file: Option<tokio::fs::File>,
+  temporary: PathBuf,
+  destination: PathBuf,
+  committed: bool,
+}
+
+impl AtomicUpload {
+  async fn create(destination: &Path) -> Result<Self> {
+    let parent = destination
+      .parent()
+      .filter(|parent| !parent.as_os_str().is_empty())
+      .unwrap_or_else(|| Path::new("."));
+    let name = destination.file_name().ok_or_else(|| {
+      std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "upload destination must name a file",
+      )
+    })?;
+
+    for _ in 0..16 {
+      let mut nonce = [0u8; 8];
+      rand::rng().fill_bytes(&mut nonce);
+      let mut temporary_name = OsString::from(".");
+      temporary_name.push(name);
+      temporary_name.push(format!(
+        ".desirable-{}-{:016x}.tmp",
+        std::process::id(),
+        u64::from_le_bytes(nonce)
+      ));
+      let temporary = parent.join(temporary_name);
+      match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .await
+      {
+        Ok(file) => {
+          return Ok(Self {
+            file: Some(file),
+            temporary,
+            destination: destination.to_owned(),
+            committed: false,
+          });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+        Err(err) => return Err(err.into()),
+      }
+    }
+
+    Err(
+      std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate an upload temporary file",
+      )
+      .into(),
+    )
+  }
+
+  fn file_mut(&mut self) -> &mut tokio::fs::File {
+    self
+      .file
+      .as_mut()
+      .expect("atomic upload file is present before commit")
+  }
+
+  async fn commit(mut self) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut file = self
+      .file
+      .take()
+      .expect("atomic upload file is present before commit");
+    file.flush().await?;
+    drop(file);
+    tokio::fs::rename(&self.temporary, &self.destination).await?;
+    self.committed = true;
+    Ok(())
+  }
+}
+
+impl Drop for AtomicUpload {
+  fn drop(&mut self) {
+    drop(self.file.take());
+    if !self.committed {
+      let _ = std::fs::remove_file(&self.temporary);
     }
   }
 }

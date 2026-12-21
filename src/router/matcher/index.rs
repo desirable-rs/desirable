@@ -291,4 +291,20 @@ mod tests {
     assert_eq!(params.find("w"), Some("a"));
     assert_eq!(params.find("x").unwrap().matches('/').count(), 2043);
   }
+
+  #[test]
+  fn deep_capture_chains_and_long_separator_runs_are_iterative() {
+    let mut index = Index::default();
+    let mut pattern = String::new();
+    for i in 0..64 {
+      pattern.push_str(&format!("/:p{i}"));
+    }
+    index.add(&pattern, ());
+
+    let path = "/value".repeat(64);
+    let (_, params) = index.recognize(&path).unwrap();
+    assert_eq!(params.find("p0"), Some("value"));
+    assert_eq!(params.find("p63"), Some("value"));
+    assert!(!index.contains(&"/".repeat(4096)));
+  }
 }

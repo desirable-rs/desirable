@@ -504,6 +504,12 @@ let stream = req.body_stream();                             // chunk stream
 # fn main() {}
 ```
 
+`save_body_to` commits through a temporary file in the destination directory.
+An existing destination remains unchanged when the body fails, exceeds its
+limit, or the handler is cancelled. Streaming reads that exceed the body limit
+drain a bounded suffix before returning `413`, so clients that already sent the
+body can reuse the HTTP/1.1 connection.
+
 **WebSocket** (feature `websocket`) — handshake, upgrade, and connection
 wrapper handled by the framework. `Router::websocket_with(path, limits,
 handler)` caps message, frame, and write-buffer sizes through
@@ -869,6 +875,10 @@ server.run_tcp_listener(app, listener).await?;          // pre-bound listener
 # Ok(())
 # }
 ```
+
+`bind_unix` replaces a stale socket, but preserves active sockets, regular
+files, directories, and symlinks. On shutdown it removes the socket only if
+the path still refers to the socket that server created.
 
 Protocol knobs on `Server`: `http1_keep_alive(false)` closes HTTP/1
 connections after one response; `http2_keep_alive(interval, timeout)` sends

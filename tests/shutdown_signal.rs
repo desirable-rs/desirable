@@ -122,3 +122,35 @@ async fn connection_error_observer_is_called_for_bad_requests() {
     .unwrap();
   assert!(outcome.is_ok());
 }
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+#[allow(deprecated)] // rustls 0.23.48 deprecated the ring default provider
+async fn shutdown_cancels_an_incomplete_tls_handshake() {
+  let cert_pem = std::fs::read("tests/certs/server-cert.pem").unwrap();
+  let key_pem = std::fs::read("tests/certs/server-key.pem").unwrap();
+  let config = Arc::new(desirable::tls::server_config_from_pem(&cert_pem, &key_pem).unwrap());
+  let addr = reserve_addr();
+
+  let server = Server::try_bind(&addr.to_string())
+    .unwrap()
+    .tls_config(config)
+    .drain_timeout(Duration::from_secs(5));
+  let token = server.shutdown_token();
+  let task = tokio::spawn(async move {
+    server
+      .run_with_shutdown(Router::new(), std::future::pending::<()>())
+      .await
+  });
+  wait_for_port(addr).await;
+
+  let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+  tokio::time::sleep(Duration::from_millis(50)).await;
+  token.cancel();
+  let outcome = tokio::time::timeout(Duration::from_secs(1), task)
+    .await
+    .expect("shutdown must not wait for the TLS handshake timeout")
+    .unwrap();
+  assert!(outcome.is_ok(), "server run must exit cleanly: {outcome:?}");
+  drop(silent);
+}

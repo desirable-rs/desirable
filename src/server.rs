@@ -9,7 +9,7 @@ use ipnet::IpNet;
 use std::any::Any;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -32,12 +32,17 @@ pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// How much of an unread oversized request body may be drained before the
 /// connection is closed anyway.
-const OVERSIZED_DRAIN_CAP: usize = 8 * 1024 * 1024;
+pub(crate) const OVERSIZED_DRAIN_CAP: usize = 8 * 1024 * 1024;
 
 /// How long a drain of an unread oversized body may take. Past this the
 /// connection is closed (the client then sees a reset instead of the 413 —
 /// acceptable for clients still pushing that much data that fast).
-const OVERSIZED_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const OVERSIZED_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a bind attempt waits to decide whether an existing Unix socket
+/// has a live owner.
+#[cfg(unix)]
+const UNIX_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Reads and discards an unread request body, bounded by
 /// [`OVERSIZED_DRAIN_CAP`] and [`OVERSIZED_DRAIN_TIMEOUT`].
@@ -475,7 +480,9 @@ impl Server {
 
   /// Creates a new server bound to a Unix domain socket (unix only).
   ///
-  /// A stale socket file at `path` is removed before binding.
+  /// A stale socket at `path` is replaced. Active sockets, regular files,
+  /// directories, and symlinks are never removed. Graceful exit removes the
+  /// socket only if the path still names the socket this server bound.
   #[cfg(unix)]
   #[must_use]
   pub fn bind_unix(path: impl Into<PathBuf>) -> Self {
@@ -750,12 +757,13 @@ impl Server {
     match &self.target {
       BindTarget::Tcp(addr) => {
         let listener = TcpListener::bind(*addr).await?;
-        info!("Listening on http://{}", addr);
+        let bound = listener.local_addr().unwrap_or(*addr);
+        info!("Listening on http://{}", bound);
         self.serve_listener(listener, router, signal).await
       }
       #[cfg(unix)]
       BindTarget::Unix(path) => {
-        let listener = bind_unix(path).await?;
+        let (listener, _socket) = bind_unix(path).await?;
         info!("Listening on unix://{}", path.display());
         self.serve_listener(listener, router, signal).await
       }
@@ -941,10 +949,101 @@ impl Listener for tokio::net::UnixListener {
 }
 
 #[cfg(unix)]
-async fn bind_unix(path: &PathBuf) -> std::io::Result<tokio::net::UnixListener> {
-  // Remove a stale socket file from a previous run.
-  let _ = tokio::fs::remove_file(path).await;
-  tokio::net::UnixListener::bind(path)
+struct UnixSocketGuard {
+  path: PathBuf,
+  device: u64,
+  inode: u64,
+}
+
+#[cfg(unix)]
+impl UnixSocketGuard {
+  fn capture(path: &Path) -> std::io::Result<Self> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(Self {
+      path: path.to_owned(),
+      device: metadata.dev(),
+      inode: metadata.ino(),
+    })
+  }
+}
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+  fn drop(&mut self) {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let Ok(metadata) = std::fs::symlink_metadata(&self.path) else {
+      return;
+    };
+    if metadata.file_type().is_socket()
+      && metadata.dev() == self.device
+      && metadata.ino() == self.inode
+    {
+      let _ = std::fs::remove_file(&self.path);
+    }
+  }
+}
+
+#[cfg(unix)]
+fn unix_path_conflict(err: &std::io::Error) -> bool {
+  matches!(
+    err.kind(),
+    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AlreadyExists
+  )
+}
+
+#[cfg(unix)]
+async fn bind_unix(path: &Path) -> std::io::Result<(tokio::net::UnixListener, UnixSocketGuard)> {
+  use std::os::unix::fs::FileTypeExt as _;
+
+  let listener = match tokio::net::UnixListener::bind(path) {
+    Ok(listener) => listener,
+    Err(first) if unix_path_conflict(&first) => {
+      let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(_) => return Err(first),
+      };
+      if !metadata.file_type().is_socket() {
+        return Err(first);
+      }
+
+      // A successful connection proves another process owns the socket.
+      // Refused/NotFound means the file is stale; timeout and permission
+      // failures preserve it because ownership is not established.
+      match tokio::time::timeout(
+        UNIX_SOCKET_PROBE_TIMEOUT,
+        tokio::net::UnixStream::connect(path),
+      )
+      .await
+      {
+        Ok(Ok(_)) => return Err(first),
+        Ok(Err(err))
+          if matches!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+          ) => {}
+        _ => return Err(first),
+      }
+
+      match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(first),
+      }
+      tokio::net::UnixListener::bind(path)?
+    }
+    Err(err) => return Err(err),
+  };
+
+  match UnixSocketGuard::capture(path) {
+    Ok(guard) => Ok((listener, guard)),
+    Err(err) => {
+      let _ = std::fs::remove_file(path);
+      Err(err)
+    }
+  }
 }
 
 /// A freshly accepted connection (pre-TLS handshake).
@@ -1179,15 +1278,23 @@ async fn accept_loop<L: Listener>(
             );
             Ok::<_, std::io::Error>(AnyStream::TlsTcp(TokioIo::new(Box::new(tls_stream))))
           };
-          match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => {
-              debug!("TLS handshake failed: {}", err);
+          tokio::select! {
+            _ = shutdown.cancelled() => {
+              debug!("TLS handshake cancelled during shutdown");
               return;
             }
-            Err(_) => {
-              debug!("TLS handshake timed out");
-              return;
+            result = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake) => {
+              match result {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                  debug!("TLS handshake failed: {}", err);
+                  return;
+                }
+                Err(_) => {
+                  debug!("TLS handshake timed out");
+                  return;
+                }
+              }
             }
           }
         }

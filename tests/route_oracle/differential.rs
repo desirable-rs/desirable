@@ -103,6 +103,42 @@ fn generated_routes_match_legacy_dispatch() {
 }
 
 #[test]
+fn seeded_adversarial_paths_match_legacy_dispatch() {
+  use rand::{RngExt, SeedableRng, rngs::SmallRng};
+
+  let patterns = [
+    "/",
+    "/a/*tail",
+    "/a/:id/end",
+    "/a/:stem.:ext",
+    "/a/*x/*y/z",
+    "/:group/x/:id",
+    "/a/:id/:id",
+    "/a/*left/*right/end",
+    "/a//:id",
+    "/file/:stem.json",
+  ];
+  let choices = [
+    "", "x", ".", "..", ":", "*", "a%2Fb", "x.json", "東", "🙂", "x//y", "x/y",
+  ];
+
+  for seed in 0..128 {
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut paths = Vec::new();
+    for _ in 0..8 {
+      let mut path = String::new();
+      for _ in 0..rng.random_range(1..=8) {
+        let separator = if rng.random_ratio(1, 4) { '.' } else { '/' };
+        path.push(separator);
+        path.push_str(choices[rng.random_range(0..choices.len())]);
+      }
+      paths.push(path);
+    }
+    compare_seeded(&patterns, &paths, Some(seed));
+  }
+}
+
+#[test]
 fn ordered_pairs_and_triples() {
   let patterns = [
     "/a/:id",
