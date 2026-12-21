@@ -476,8 +476,14 @@ the body limit still applies, aborting oversized uploads with `413`:
 app.post("/upload", |mut req: Request| async move {
     let mut mp = req.multipart()?;
     while let Some(mut field) = mp.next_field().await? {
-        if let Some(filename) = field.file_name().map(str::to_string) {
-            let mut file = tokio::fs::File::create(filename).await?;
+        if field.file_name().is_some() {
+            // Use a server-controlled destination, never the client filename.
+            let path = std::env::temp_dir().join("desirable-upload.bin");
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .await?;
             while let Some(chunk) = field.chunk().await? {
                 file.write_all(&chunk).await?;
             }
