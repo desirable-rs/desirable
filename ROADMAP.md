@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-22, against 6.3.0.
+Last updated 2026-12-22, against 6.4.0.
 
 ## Release plan
 
@@ -30,6 +30,7 @@ exercises all three APIs with the default feature set.
 | 6.1.0 | P1 | Operate long-lived WebSocket connections in production | Released |
 | 6.2.0 | P1 | Negotiate WebSocket protocols and bound slow writers | Released |
 | 6.3.0 | P1 | Carry authenticated identity and app state into WebSocket callbacks | Released |
+| 6.4.0 | P1 | Isolate WebSocket delivery with bounded per-connection queues | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -203,6 +204,23 @@ start:
   captured, and keep headers, query values and extensions out of `Debug`.
 - Preserve the existing `WebSocketContext` unwind-safety auto traits.
 
+### 6.4.0 — WebSocket outbound queues
+
+**Released 2026-12-22**
+[Design](docs/superpowers/specs/2026-12-22-desirable-v6.4-design.md).
+
+- Move each connection's writer into a dedicated task with a bounded data
+  queue and a priority control lane for Ping, Pong and automatic flushes.
+- Add `WebSocketOptions::outbound_queue_capacity`, defaulting to 64, and keep
+  Close frames ordered after already queued application messages.
+- Add non-blocking `try_send` and `try_send_text` methods that return the
+  original message through `WebSocketTrySendError` when full or closed.
+- Extend `send_timeout` to queue admission, waiting behind earlier messages
+  and the transport write.
+- Add `WebSocketMetrics::outbound_queue_full()` and Prometheus accounting for
+  rejected non-blocking sends.
+- Update the README, deployment guide and WebSocket example.
+
 ### Later — demand-gated simplification
 
 Further breaking changes remain demand-gated. Each change must identify the
@@ -364,6 +382,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 6.1.0 | Production WebSocket lifecycle | Connection context, heartbeat and idle controls, graceful 1001 drain, close-reason metrics and WebSocket test clients |
 | 6.2.0 | WebSocket negotiation and bounded delivery | Subprotocol selection, bounded writes, cloneable senders, receiver wake-up and send-timeout metrics |
 | 6.3.0 | WebSocket handshake context | Handshake metadata, nested router state, opt-in middleware extension capture and debug-safe identity propagation |
+| 6.4.0 | WebSocket outbound queues | Dedicated writer task, bounded FIFO data lane, priority control frames, non-blocking try_send and queue-full metrics |
 
 ## Historical baseline at 3.11
 

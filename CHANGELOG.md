@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.4.0] - 2026-12-22
+
+> **Upgrade note** — Each WebSocket connection now has a bounded outbound
+> queue with a default capacity of 64 messages, and `send_timeout` includes
+> queue admission. Existing send and close methods remain source compatible.
+> Size `outbound_queue_capacity` for the application's expected burst.
+
+- Move each connection's writer into a dedicated task with a bounded FIFO data
+  queue and a separate priority control lane for Ping, Pong and automatic
+  receiver flushes.
+- Add `WebSocketOptions::outbound_queue_capacity`, defaulting to 64. Close
+  frames remain behind already queued data and reject new data after closing
+  starts.
+- Add non-blocking `WebSocketSender::try_send`, `try_send_text` and matching
+  `WebSocketConn` methods. A full or closed connection returns the original
+  message through `WebSocketTrySendError`.
+- Extend `send_timeout` to cover queue admission, waiting behind earlier
+  messages and the transport write. Timed-out writers close as abnormal and
+  wake blocked receivers.
+- Record outbound message and byte counters in the writer so blocking and
+  non-blocking sends use the same accounting.
+- Add `WebSocketMetrics::outbound_queue_full()` and the
+  `desirable_websocket_outbound_queue_full_total` Prometheus counter.
+- Update the README, deployment guide and WebSocket example. No dependency or
+  feature-flag changes.
+
 ## [6.3.0] - 2026-12-22
 
 - Preserve validated handshake metadata in `WebSocketContext`: method, URI,
@@ -1704,6 +1730,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.4.0]: https://github.com/desirable-rs/desirable/compare/v6.3.0...v6.4.0
 [6.3.0]: https://github.com/desirable-rs/desirable/compare/v6.2.0...v6.3.0
 [6.2.0]: https://github.com/desirable-rs/desirable/compare/v6.1.0...v6.2.0
 [6.1.0]: https://github.com/desirable-rs/desirable/compare/v6.0.0...v6.1.0

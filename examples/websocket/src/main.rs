@@ -32,6 +32,7 @@ async fn main() -> desirable::Result<()> {
       .heartbeat_interval(Duration::from_secs(15))
       .idle_timeout(Duration::from_secs(45))
       .send_timeout(Duration::from_secs(10))
+      .outbound_queue_capacity(64)
       .metrics(metrics.clone()),
     |mut conn: WebSocketConn| async move {
       while let Some(Ok(msg)) = conn.recv().await {

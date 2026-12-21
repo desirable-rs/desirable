@@ -546,13 +546,19 @@ or persistence owned by request middleware does not continue after the
 upgrade. Configure
 `subprotocols(["chat.v2", "chat.v1"])` in server-preference order. A
 configured list rejects handshakes that offer no supported protocol.
-`send_timeout` bounds each write, including waiting for the shared writer, and
-wakes a blocked receiver when a slow peer exhausts the timeout. It is
-disabled by default. Cloned
+`send_timeout` bounds each write, including queue admission and the dedicated
+writer, and wakes a blocked receiver when a slow peer exhausts the timeout. It
+is disabled by default. Cloned
 `WebSocketSender` values share one connection for multi-task producers.
+Each connection has a bounded outbound queue, 64 messages by default, and a
+dedicated writer task. `try_send` and `try_send_text` enqueue without waiting
+and return `WebSocketTrySendError::Full(message)` when a peer falls behind, so
+room broadcasts can drop or replace messages for one slow client without
+blocking the others. Close frames stay behind already queued data and reject
+new data after close starts.
 `WebSocketMetrics` continues after HTTP response accounting ends and renders
 Prometheus counters for active connections, messages, bytes, duration, close
-reasons and send timeouts. `TestServer::websocket` and
+reasons, send timeouts and full-queue rejections. `TestServer::websocket` and
 `TestServer::websocket_h2` provide HTTP/1.1 and extended-CONNECT test clients.
 
 ```rust
@@ -593,6 +599,7 @@ app.websocket_with_options(
         .heartbeat_interval(Duration::from_secs(15))
         .idle_timeout(Duration::from_secs(45))
         .send_timeout(Duration::from_secs(10))
+        .outbound_queue_capacity(64)
         .metrics(websocket_metrics.clone()),
     |mut conn: WebSocketConn| async move {
         while let Some(Ok(Message::Text(text))) = conn.recv().await {

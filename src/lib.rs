@@ -91,7 +91,8 @@ pub use tls::server_config_from_pem;
 #[cfg(feature = "websocket")]
 pub use websocket::{
   WebSocketCloseReason, WebSocketConn, WebSocketContext, WebSocketLimits, WebSocketMetrics,
-  WebSocketMetricsSnapshot, WebSocketOptions, WebSocketReceiver, WebSocketSender, WebSocketUpgrade,
+  WebSocketMetricsSnapshot, WebSocketOptions, WebSocketReceiver, WebSocketSender,
+  WebSocketTrySendError, WebSocketUpgrade,
 };
 
 pub use types::{AnyResult, HyperRequest, HyperResponse, Result};

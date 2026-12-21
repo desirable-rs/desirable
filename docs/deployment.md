@@ -120,7 +120,10 @@ For WebSocket routes, configure `WebSocketOptions` heartbeat and idle
 timeouts shorter than the edge idle timeout. The default drain behavior sends
 `1001 Going Away`, so clients can reconnect during a rolling deployment.
 Set `send_timeout` below the edge write timeout so one peer that stops reading
-cannot retain the shared writer or a blocked receive task indefinitely.
+cannot retain the outbound writer or a blocked receive task indefinitely.
+Size `outbound_queue_capacity` for the per-connection burst that should absorb
+normal jitter. Use `try_send` for room or presence fan-out so a full queue is
+handled for that peer instead of delaying every other recipient.
 Advertise only subprotocols the application implements through
 `WebSocketOptions::subprotocols`, ordered by server preference.
 Authenticate the HTTP upgrade before it reaches the WebSocket callback. A
@@ -130,8 +133,8 @@ it through `conn.context().extension::<CurrentUser>()`, along with route
 parameters, headers and router state. Captured extensions are snapshots and do
 not inherit request-middleware cleanup or persistence after the upgrade.
 Expose `WebSocketMetrics` beside HTTP metrics to observe active connections,
-message volume, connection duration, close reasons and send timeouts after
-response handoff.
+message volume, connection duration, close reasons, send timeouts and full
+outbound queues after response handoff.
 
 ## Terminate TLS at a trusted edge
 
