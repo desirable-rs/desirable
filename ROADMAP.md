@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-23, against 6.5.0.
+Last updated 2026-12-23, against 6.6.0.
 
 ## Release plan
 
@@ -32,6 +32,7 @@ exercises all three APIs with the default feature set.
 | 6.3.0 | P1 | Carry authenticated identity and app state into WebSocket callbacks | Released |
 | 6.4.0 | P1 | Isolate WebSocket delivery with bounded per-connection queues | Released |
 | 6.5.0 | P1 | Reduce request hot-path overhead to the first framework tier | Released |
+| 6.6.0 | P1 | Make performance and production stability reproducible | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -240,6 +241,23 @@ start:
   framework tier, about 7% above `warp` and 12% above raw Hyper, with roughly
   11% to 12% fewer instructions than 6.4.0.
 
+### 6.6.0 — Verifiable production performance and resilience
+
+**Released 2026-12-23**
+[Design](docs/superpowers/specs/2026-12-23-desirable-v6.6-design.md).
+
+- Commit the cross-framework comparison workspace with pinned framework
+  versions, identical response validation, raw RPS/p99/instruction results and
+  README table generation.
+- Add a real-socket soak harness covering HTTP/1.1, HTTP/2, SSE disconnects,
+  oversized bodies, WebSocket churn and slow consumers.
+- Gate pull requests with response equivalence, a short soak and fuzz-target
+  compilation. Run long soak and fuzz workloads on schedules.
+- Add `SECURITY.md` and a threat model covering trust boundaries, untrusted
+  inputs, existing mitigations and audit focus.
+- Keep the published crate free of harness dependencies and preserve the
+  public API.
+
 ### Later — demand-gated simplification
 
 Further breaking changes remain demand-gated. Each change must identify the
@@ -403,6 +421,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 6.3.0 | WebSocket handshake context | Handshake metadata, nested router state, opt-in middleware extension capture and debug-safe identity propagation |
 | 6.4.0 | WebSocket outbound queues | Dedicated writer task, bounded FIFO data lane, priority control frames, non-blocking try_send and queue-full metrics |
 | 6.5.0 | Request hot-path performance | Disabled-tracing fast path, consolidated server context, shared lifecycle tokens, abort-mode polling and fixed-state routing maps |
+| 6.6.0 | Verifiable production performance and resilience | Reproducible framework comparison, real-socket soak, fuzz targets, security policy and threat model |
 
 ## Historical baseline at 3.11
 

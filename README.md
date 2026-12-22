@@ -16,19 +16,21 @@ Built on [hyper](https://github.com/hyperium/hyper) and [tokio](https://github.c
 
 Local Apple M1 Pro microbenchmark, simple HTTP/1.1 keep-alive responses, median of 3 rounds. Lower retired instructions per request is better; higher RPS is better.
 
+<!-- framework-performance:start -->
 | Implementation | Retired instructions / request | `/` RPS (k) | `/users/42` RPS (k) | `/json` RPS (k) |
 |---|---:|---:|---:|---:|
-| Hyper baseline | 39.0k | 60.4 | 60.7 | 60.7 |
-| warp | 41.1k | 60.6 | 60.2 | 60.5 |
-| **desirable** | **43.8k** | **59.9** | **59.5** | **59.4** |
-| actix-web | 44.9k | 57.1 | 56.9 | 57.0 |
-| axum | 45.4k | 59.6 | 60.3 | 60.2 |
-| poem | 47.3k | 60.0 | 59.7 | 59.8 |
-| rocket | 88.9k | 57.9 | 57.8 | 57.7 |
+| Hyper baseline | 64.5k | 53.2 | 54.6 | 55.4 |
+| warp | 67.4k | 56.2 | 55.9 | 57.4 |
+| **desirable** | **70.8k** | **57.3** | **55.1** | **52.5** |
+| actix-web | 71.0k | 52.7 | 54.2 | 53.1 |
+| axum | 72.0k | 56.4 | 56.0 | 54.0 |
+| poem | 73.9k | 53.7 | 54.4 | 57.2 |
+| rocket | 115.7k | 51.7 | 51.5 | 53.4 |
+<!-- framework-performance:end -->
 
-`desirable` is within roughly 7% of `warp` and about 12% of the raw Hyper baseline in instruction count, while using fewer instructions than `axum`, `actix-web`, `poem` and `rocket`. In the same RPS run its p99 latency was 1.05–1.06 ms, within 0.03 ms of the fastest framework.
+`desirable` is within roughly 5% of `warp` and about 10% of the raw Hyper baseline in instruction count, while using fewer instructions than `axum`, `actix-web`, `poem` and `rocket`. In the same RPS run its median p99 latency was 1.23 ms, within 0.03 ms of the fastest framework.
 
-Measured on an 8-core Apple M1 Pro with Rust 1.100, `opt-level=3`, thin LTO, 4 server workers, 4 `oha` worker threads and 50 keep-alive connections. Server and load generator share one host, so absolute RPS is host-limited. These are framework hot-path microbenchmarks, not application-level guarantees. See [Benchmark details](#benchmark-details) for methodology and built-in benchmarks.
+Measured on an 8-core Apple M1 Pro with Rust 1.100, `opt-level=3`, thin LTO, 4 server workers, 4 `oha` worker threads and 50 keep-alive connections. Server and load generator share one host, so absolute RPS is host-limited. These are framework hot-path microbenchmarks, not application-level guarantees. See the [reproducible harness](benchmarks/framework-compare/README.md), [raw result](benchmarks/framework-compare/results/2026-12-23-apple-m1-pro.json) and [Benchmark details](#benchmark-details).
 
 Upgrading from 5.x? Read the [6.0 migration guide](docs/migration-6.md).
 From 4.x? Start with the [5.0 migration guide](docs/migration-5.md).
@@ -1183,6 +1185,9 @@ desirable = "6"
 - [Deployment guide](docs/deployment.md) — migrations, probes, proxy trust, limits, drain and rollout
 - [Upgrade guide](docs/upgrading.md) — semantic-version policy, preflight checks and safe rollback
 - [Redis adapters](docs/redis-stores.md) — fail-closed sessions and shared rate limits
+- [Security policy](SECURITY.md) — supported versions and private vulnerability reporting
+- [Threat model](docs/threat-model.md) — trust boundaries, untrusted inputs and audit scope
+- [Framework comparison harness](benchmarks/framework-compare/README.md) — pinned versions, identical responses and raw performance results
 - [examples/](examples/) — one focused runnable demo per feature: SSE, sessions, static files, middleware tour, composition/nesting, WebSocket, TLS, uploads
 
 ## Benchmark details
@@ -1217,6 +1222,19 @@ Use `cargo bench --bench routing_load` for mixed HTTP/1.1 traffic on 1, 8
 and 32 persistent connections. The benchmark checks client-specific captures,
 fallback routes, wildcard splits, HEAD, 404 and 405 before reporting requests
 per second and p50/p99 latency in microseconds. Run on an idle machine.
+
+The committed cross-framework comparison lives in
+`benchmarks/framework-compare/`. It pins every framework version, verifies
+identical status codes, content types and bodies, records raw RPS/p99 samples
+and renders the README performance table. Shared CI checks response
+equivalence and table consistency without gating on noisy RPS thresholds.
+
+`tools/soak/` exercises HTTP/1.1, HTTP/2, SSE disconnects, oversized bodies,
+WebSocket churn and slow consumers against a real socket. Short runs gate PRs;
+the scheduled workflow runs a 20-minute soak and checks that in-flight work and
+WebSockets return to zero, file descriptors settle and RSS remains bounded.
+`fuzz/` contains router matcher and registration targets used by the scheduled
+fuzz workflow.
 
 ## References
 

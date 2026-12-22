@@ -1,0 +1,28 @@
+[package]
+name = "desirable-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+desirable = { path = ".." }
+foldhash = "=0.2.0"
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "router_matcher"
+path = "fuzz_targets/router_matcher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "router_registration"
+path = "fuzz_targets/router_registration.rs"
+test = false
+doc = false
+bench = false

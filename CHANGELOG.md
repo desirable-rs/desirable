@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.6.0] - 2026-12-23
+
+> **Upgrade note** — No public API or default runtime dependency changes.
+> This release adds reproducible performance and production-validation
+> infrastructure outside the published crate, plus security documentation in
+> the package.
+
+- Commit the cross-framework comparison workspace with pinned framework
+  versions, identical response verification, raw RPS/p99/instruction results
+  and automatic README performance-table rendering.
+- Add a real-socket soak harness covering HTTP/1.1, HTTP/2, oversized bodies,
+  SSE disconnects, WebSocket churn, slow consumers and graceful `1001` drain.
+  Short runs gate pull requests; the scheduled workflow runs a 20-minute soak
+  and uploads its JSON report.
+- Add router matcher and router registration fuzz targets, seed corpora and a
+  scheduled fuzz workflow with failure-artifact upload.
+- Add `SECURITY.md` and a threat model covering assets, trust boundaries,
+  untrusted inputs, mitigations, residual risks and external-audit focus.
+- Add a short-soak and benchmark-response verification job to CI without
+  gating shared runners on noisy wall-clock RPS thresholds.
+- Update the README performance comparison from the committed benchmark result
+  and document the benchmark, soak and fuzz workflows.
+
 ## [6.5.0] - 2026-12-23
 
 > **Upgrade note** — No public API changes are required. This release focuses
@@ -1756,6 +1779,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.6.0]: https://github.com/desirable-rs/desirable/compare/v6.5.0...v6.6.0
 [6.5.0]: https://github.com/desirable-rs/desirable/compare/v6.4.0...v6.5.0
 [6.4.0]: https://github.com/desirable-rs/desirable/compare/v6.3.0...v6.4.0
 [6.3.0]: https://github.com/desirable-rs/desirable/compare/v6.2.0...v6.3.0

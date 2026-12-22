@@ -16,11 +16,12 @@ name = "desirable"
 publish = true # no accidents while in dev
 readme = "README.md"
 repository = "https://github.com/desirable-rs/desirable"
-version = "6.5.0"
+version = "6.6.0"
 
 include = [
   "Cargo.toml",
   "LICENSE",
+  "SECURITY.md",
   "src/**/*",
   "docs/composition.md",
   "docs/deployment.md",
@@ -28,6 +29,7 @@ include = [
   "docs/migration-5.md",
   "docs/migration-6.md",
   "docs/redis-stores.md",
+  "docs/threat-model.md",
   "docs/upgrading.md",
 ]
 

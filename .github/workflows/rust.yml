@@ -128,3 +128,28 @@ jobs:
     - uses: taiki-e/install-action@cargo-deny
     - name: Check advisories
       run: cargo deny --all-features check advisories
+
+  harness:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build framework comparison servers
+      run: cargo build --release --manifest-path benchmarks/framework-compare/Cargo.toml --bins
+    - name: Verify identical benchmark responses
+      run: python3 benchmarks/framework-compare/run_benchmarks.py --verify-only
+    - name: Check README performance table
+      run: python3 benchmarks/framework-compare/render_table.py --check
+    - name: Check fuzz targets compile
+      run: cargo check --manifest-path fuzz/Cargo.toml
+    - name: Run short production soak
+      run: cargo run --release --manifest-path tools/soak/Cargo.toml -- --duration 15 --warmup 2 --connections 8 --websockets 4 --output soak-summary.json
+    - name: Upload soak report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: soak-smoke-summary
+        path: soak-summary.json
+        if-no-files-found: error

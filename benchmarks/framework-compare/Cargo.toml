@@ -1,0 +1,29 @@
+[package]
+name = "framework-compare"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+actix-web = "=4.24.2"
+axum = "=0.8.9"
+bytes = "=1.12.2"
+desirable = { path = "../.." }
+hyper = { version = "=1.13.1", features = ["full"] }
+hyper-util = { version = "=0.1.22", features = ["full"] }
+http-body-util = "=0.1.5"
+poem = "=3.1.12"
+rocket = { version = "=0.5.4", features = ["json"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+tokio = { version = "=1.55.0", features = ["full"] }
+warp = { version = "=0.4.4", features = ["server"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+panic = "abort"
+strip = true
