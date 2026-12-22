@@ -10,5 +10,6 @@ name = "differential"
 path = "differential.rs"
 
 [dev-dependencies]
+foldhash = "0.2.0"
 rand = "0.10.2"
 route-recognizer = "=0.3.1"

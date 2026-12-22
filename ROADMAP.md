@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-22, against 6.4.0.
+Last updated 2026-12-23, against 6.5.0.
 
 ## Release plan
 
@@ -31,6 +31,7 @@ exercises all three APIs with the default feature set.
 | 6.2.0 | P1 | Negotiate WebSocket protocols and bound slow writers | Released |
 | 6.3.0 | P1 | Carry authenticated identity and app state into WebSocket callbacks | Released |
 | 6.4.0 | P1 | Isolate WebSocket delivery with bounded per-connection queues | Released |
+| 6.5.0 | P1 | Reduce request hot-path overhead to the first framework tier | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -221,6 +222,24 @@ start:
   rejected non-blocking sends.
 - Update the README, deployment guide and WebSocket example.
 
+### 6.5.0 — Request hot-path performance
+
+**Released 2026-12-23**
+
+- Elide request span creation, instrumentation and timing when no tracing
+  dispatcher has been initialized.
+- Collapse internal server lifecycle, proxy and task state into one request
+  extension while preserving public `ClientIp` and `BodyLimitValue` behavior.
+- Share shutdown and readiness tokens through one listener `Arc` instead of
+  cloning and dropping locked `CancellationToken` handles per request.
+- Skip `catch_unwind` polling wrappers in `panic = "abort"` builds while
+  retaining containment in unwind builds.
+- Use startup-owned fixed-state fast hash maps for routes, matcher literal
+  branches and typed state.
+- Local instruction-count comparisons put the request path in the first
+  framework tier, about 7% above `warp` and 12% above raw Hyper, with roughly
+  11% to 12% fewer instructions than 6.4.0.
+
 ### Later — demand-gated simplification
 
 Further breaking changes remain demand-gated. Each change must identify the
@@ -383,6 +402,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 6.2.0 | WebSocket negotiation and bounded delivery | Subprotocol selection, bounded writes, cloneable senders, receiver wake-up and send-timeout metrics |
 | 6.3.0 | WebSocket handshake context | Handshake metadata, nested router state, opt-in middleware extension capture and debug-safe identity propagation |
 | 6.4.0 | WebSocket outbound queues | Dedicated writer task, bounded FIFO data lane, priority control frames, non-blocking try_send and queue-full metrics |
+| 6.5.0 | Request hot-path performance | Disabled-tracing fast path, consolidated server context, shared lifecycle tokens, abort-mode polling and fixed-state routing maps |
 
 ## Historical baseline at 3.11
 

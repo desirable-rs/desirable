@@ -16,7 +16,7 @@ name = "desirable"
 publish = true # no accidents while in dev
 readme = "README.md"
 repository = "https://github.com/desirable-rs/desirable"
-version = "6.4.0"
+version = "6.5.0"
 
 include = [
   "Cargo.toml",
@@ -45,6 +45,7 @@ bytes = "^1.11.0"
 cookie = "^0.18.0"
 hmac = "^0.13.0"
 futures-core = "^0.3"
+foldhash = "^0.2.0"
 http-body = "^1.0.1"
 http-body-util = "^0.1.4"
 hyper = { version = "^1.8.1", features = ["full"] }

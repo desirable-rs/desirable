@@ -1168,10 +1168,12 @@ desirable = "6"
 ## Performance
 
 The release profile ships with LTO, `opt-level = "z"`, and stripped binaries.
-The default build has 23 direct runtime dependencies. Six more are optional.
-Static paths use an exact-match map. Desirable compiles dynamic paths into
-a per-method segment trie. It tracks competing matches iteratively and only
-copies parameters for the winner. Method probes skip capture collection.
+The default build has 24 direct runtime dependencies. Six more are optional.
+Static paths use an exact-match map. Startup-owned route and type-state maps
+use a fixed-state fast hasher because request data is never inserted into
+them. Desirable compiles dynamic paths into a per-method segment trie. It
+tracks competing matches iteratively and only copies parameters for the
+winner. Method probes skip capture collection.
 `Request::params()` borrows `desirable::Params`. Nested routes move captured
 strings into the request, with inner values taking precedence. Route and mount
 parameter names are shared, while a compact two-entry allocation keeps the

@@ -3,8 +3,13 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use foldhash::fast::FixedState;
+
 use super::pattern::{Part, parts, tokens};
 use crate::Params;
+
+type FastMap<K, V> = HashMap<K, V, FixedState>;
+type FastSet<T> = HashSet<T, FixedState>;
 
 #[derive(Default)]
 struct Node {
@@ -21,7 +26,7 @@ enum Literals {
   #[default]
   Empty,
   One(Box<str>, usize),
-  Many(HashMap<Box<str>, usize>),
+  Many(FastMap<Box<str>, usize>),
 }
 
 impl Literals {
@@ -40,10 +45,10 @@ impl Literals {
     match self {
       Self::Empty => *self = Self::One(token.into(), next),
       Self::One(key, id) => {
-        *self = Self::Many(HashMap::from([
-          (std::mem::take(key), *id),
-          (token.into(), next),
-        ]));
+        let mut map = FastMap::default();
+        map.insert(std::mem::take(key), *id);
+        map.insert(token.into(), next);
+        *self = Self::Many(map);
       }
       Self::Many(map) => {
         map.insert(token.into(), next);
@@ -220,7 +225,7 @@ impl<T> Index<T> {
     let mut active = InlineFirst::default();
     active.push(State::default());
     let mut next = InlineFirst::<State>::default();
-    let mut seen = HashSet::new();
+    let mut seen = FastSet::default();
     for token in tokens(body) {
       let end = start + token.len();
       let width = 1 + active.rest.len();

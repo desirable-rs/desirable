@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.5.0] - 2026-12-23
+
+> **Upgrade note** — No public API changes are required. This release focuses
+> on request hot-path overhead and adds the small `foldhash` runtime dependency
+> for startup-owned route and type-state tables.
+
+- Skip request span creation, Future instrumentation and duration measurement
+  when no `tracing` dispatcher has been initialized. Installed subscribers and
+  scoped dispatchers keep the existing request span fields and panic logging.
+- Consolidate shutdown, readiness, trusted-proxy and task-scope state into one
+  internal request extension. Public `ClientIp` and `BodyLimitValue`
+  extensions remain available as before.
+- Share listener lifecycle tokens through one `Arc`, avoiding locked
+  `CancellationToken` clone and drop operations on every request. Handlers
+  still receive a token clone when they explicitly call `Request::shutdown()`.
+- Skip the per-poll `catch_unwind` wrapper in `panic = "abort"` builds, where a
+  panic terminates the process and cannot be caught. `panic = "unwind"` builds
+  retain the existing panic containment behavior.
+- Use `foldhash::fast::FixedState` for startup-owned route tables, matcher
+  literal branches and typed state maps. These maps never accept untrusted
+  insertions.
+- Reduce measured request CPU instructions by roughly 11% to 12% against
+  6.4.0 in local hot-path comparisons. The optimized framework is within
+  roughly 7% of `warp` and about 12% of the raw Hyper baseline in the same
+  instruction-count comparison.
+
 ## [6.4.0] - 2026-12-22
 
 > **Upgrade note** — Each WebSocket connection now has a bounded outbound
@@ -1730,6 +1756,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.5.0]: https://github.com/desirable-rs/desirable/compare/v6.4.0...v6.5.0
 [6.4.0]: https://github.com/desirable-rs/desirable/compare/v6.3.0...v6.4.0
 [6.3.0]: https://github.com/desirable-rs/desirable/compare/v6.2.0...v6.3.0
 [6.2.0]: https://github.com/desirable-rs/desirable/compare/v6.1.0...v6.2.0

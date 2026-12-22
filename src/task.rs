@@ -89,8 +89,8 @@ impl Request {
     F::Output: Send + 'static,
   {
     self
-      .extensions()
-      .get::<Arc<TaskScope>>()
+      .server_context()
+      .and_then(|context| context.tasks.as_ref())
       .ok_or(SpawnError::NoServer)?
       .spawn(future)
   }

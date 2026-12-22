@@ -93,12 +93,8 @@ pub(crate) struct Svc {
   pub(crate) tasks: Option<Arc<crate::task::TaskScope>>,
   /// Server-level default request-body limit (`None` = unlimited)
   pub(crate) body_limit: Option<usize>,
-  /// Cancelled once the server starts draining; exposed to handlers through
-  /// `Request::shutdown`.
-  pub(crate) shutdown: CancellationToken,
-  /// Cancelled as soon as the server should stop receiving traffic; read by
-  /// `Request::is_ready`.
-  pub(crate) ready: CancellationToken,
+  /// Shared shutdown and readiness signals exposed to handlers.
+  pub(crate) lifecycle: Arc<crate::request::ServerLifecycle>,
 }
 
 impl Service<HyperRequest> for Svc {
@@ -112,8 +108,7 @@ impl Service<HyperRequest> for Svc {
     let trusted = self.trusted_proxies.clone();
     let tasks = self.tasks.clone();
     let body_limit = self.body_limit;
-    let shutdown = self.shutdown.clone();
-    let ready = self.ready.clone();
+    let lifecycle = Arc::clone(&self.lifecycle);
     let res = async move {
       dispatch(
         req,
@@ -121,8 +116,7 @@ impl Service<HyperRequest> for Svc {
         trusted,
         tasks,
         body_limit,
-        shutdown,
-        ready,
+        lifecycle,
         router,
       )
       .await
@@ -147,8 +141,10 @@ impl Svc {
       trusted_proxies,
       tasks: None,
       body_limit,
-      shutdown: CancellationToken::new(),
-      ready: CancellationToken::new(),
+      lifecycle: Arc::new(crate::request::ServerLifecycle::new(
+        CancellationToken::new(),
+        CancellationToken::new(),
+      )),
     }
   }
 }
@@ -195,8 +191,7 @@ fn request_span(method: &hyper::Method, path: &str, request_id: Option<&str>) ->
 /// * `trusted_proxies` - Proxy networks trusted to set `X-Forwarded-For`
 /// * `tasks` - Listener task scope
 /// * `body_limit` - Server-level default request-body limit
-/// * `shutdown` - Cancelled once draining starts (drives `Request::shutdown`)
-/// * `ready` - Cancelled once the server should stop receiving traffic
+/// * `lifecycle` - Shared shutdown and readiness signals
 /// * `router` - The application router
 ///
 /// # Returns
@@ -211,21 +206,10 @@ async fn dispatch(
   trusted_proxies: Arc<Vec<IpNet>>,
   tasks: Option<Arc<crate::task::TaskScope>>,
   body_limit: Option<usize>,
-  shutdown: CancellationToken,
-  ready: CancellationToken,
+  lifecycle: Arc<crate::request::ServerLifecycle>,
   router: Arc<Router>,
 ) -> Result<HyperResponse> {
   let mut req = req;
-  if let Some(tasks) = tasks {
-    req.extensions_mut().insert(Arc::clone(&tasks.tracker));
-    req.extensions_mut().insert(tasks);
-  }
-  req
-    .extensions_mut()
-    .insert(crate::request::ShutdownSignal(shutdown));
-  req
-    .extensions_mut()
-    .insert(crate::request::ReadinessSignal(ready));
   // Server-level default body limit. An explicit `BodyLimit` middleware,
   // installed later in the chain, replaces this value via its own insert.
   if let Some(max) = body_limit {
@@ -233,27 +217,39 @@ async fn dispatch(
       .extensions_mut()
       .insert(crate::middleware::body_limit::BodyLimitValue(max));
   }
+  let trusted_peer = remote_addr.as_ref().is_some_and(|addr| {
+    !trusted_proxies.is_empty() && trusted_proxies.iter().any(|net| net.contains(&addr.ip()))
+  });
   if let Some(addr) = &remote_addr {
     let client_ip = resolve_client_ip(addr.ip(), req.headers(), &trusted_proxies);
-    let trusted_peer = trusted_proxies.iter().any(|net| net.contains(&addr.ip()));
     req
       .extensions_mut()
       .insert(crate::request::ClientIp(client_ip));
-    // Marks the peer for `Request::scheme` / `Request::host`: forwarded
-    // proto/host headers are honored only when this peer is a trusted proxy.
-    req
-      .extensions_mut()
-      .insert(crate::request::TrustedPeer(trusted_peer));
   }
-  let span = request_span(
-    req.method(),
-    req.uri().path(),
-    req
-      .headers()
-      .get("x-request-id")
-      .and_then(|v| v.to_str().ok()),
-  );
-  let started = std::time::Instant::now();
+  req
+    .extensions_mut()
+    .insert(crate::request::ServerContext::new(
+      lifecycle,
+      trusted_peer,
+      tasks,
+    ));
+  // `tracing` has not been initialized, so no subscriber can observe a
+  // request span. Skip span creation, future instrumentation and duration
+  // measurement entirely. `has_been_set` also covers scoped dispatchers
+  // installed with `subscriber::with_default`.
+  let span = tracing::dispatcher::has_been_set()
+    .then(|| {
+      request_span(
+        req.method(),
+        req.uri().path(),
+        req
+          .headers()
+          .get("x-request-id")
+          .and_then(|v| v.to_str().ok()),
+      )
+    })
+    .filter(|span| !span.is_disabled());
+  let started = span.as_ref().map(|_| std::time::Instant::now());
   // A propagated `Err` (middleware failure, invalid status code, ...) is
   // rendered like any other error — returning it raw would close the
   // connection with no response at all. A panic is caught at this boundary
@@ -262,11 +258,17 @@ async fn dispatch(
   // router and its middleware, hence `AssertUnwindSafe`; unwinding leaves
   // nothing of the framework's own state behind in the request path.)
   let mut req = crate::Request::from(req);
-  let boundary = router
-    .may_observe()
-    .then(|| crate::middleware::completion::Boundary::install(&mut req, span.clone()));
+  let boundary = router.may_observe().then(|| {
+    crate::middleware::completion::Boundary::install(
+      &mut req,
+      span.clone().unwrap_or_else(tracing::Span::none),
+    )
+  });
   let fut = router.dispatch(req, remote_addr);
-  let outcome = catch_panic(fut.instrument(span.clone())).await;
+  let outcome = match span.clone() {
+    Some(span) => catch_panic(fut.instrument(span)).await,
+    None => catch_panic(fut).await,
+  };
   let (mut response, panic) = match outcome {
     Ok(Ok(resp)) => (resp, None),
     Ok(Err(err)) => (router.render_error(err), None),
@@ -282,13 +284,23 @@ async fn dispatch(
   // Enrich the span with the outcome, so structured subscribers see every
   // request as one complete record (method, path, request id, status, time).
   // A panic is logged here, inside the request span, exactly once.
-  {
+  if let Some(span) = span {
     let _entered = span.enter();
     if let Some(msg) = panic {
       tracing::error!(panic = %msg, "request handler panicked");
     }
     span.record("http.status", response.status().as_u16());
-    span.record("http.duration_ms", started.elapsed().as_millis() as u64);
+    span.record(
+      "http.duration_ms",
+      started
+        .expect("active request span has a start time")
+        .elapsed()
+        .as_millis() as u64,
+    );
+  } else if let Some(msg) = panic {
+    // The info-level request span may be filtered out while error events are
+    // still enabled. Preserve the panic log in that case.
+    tracing::error!(panic = %msg, "request handler panicked");
   }
   Ok(response.into_inner())
 }
@@ -302,18 +314,27 @@ async fn dispatch(
 pub(crate) async fn catch_panic<F: Future>(
   fut: F,
 ) -> std::result::Result<F::Output, Box<dyn Any + Send>> {
-  // Pinned into this async function's own state, so it stays put across polls.
-  let mut fut = std::pin::pin!(fut);
-  std::future::poll_fn(move |cx| {
-    // The chain borrows the router and its middleware, hence `AssertUnwindSafe`.
-    let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx)));
-    match polled {
-      Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
-      Ok(Poll::Pending) => Poll::Pending,
-      Err(payload) => Poll::Ready(Err(payload)),
-    }
-  })
-  .await
+  #[cfg(panic = "abort")]
+  {
+    // A panic terminates the process under panic=abort, so there is no
+    // unwind boundary to catch. Avoid wrapping every poll in catch_unwind.
+    Ok(fut.await)
+  }
+  #[cfg(panic = "unwind")]
+  {
+    // Pinned into this async function's own state, so it stays put across polls.
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(move |cx| {
+      // The chain borrows the router and its middleware, hence `AssertUnwindSafe`.
+      let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx)));
+      match polled {
+        Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+        Ok(Poll::Pending) => Poll::Pending,
+        Err(payload) => Poll::Ready(Err(payload)),
+      }
+    })
+    .await
+  }
 }
 
 /// Extracts the message carried by a panic payload: `&'static str` or
@@ -1185,6 +1206,10 @@ async fn accept_loop<L: Listener>(
     tls_acceptor,
     on_connection_error,
   } = config;
+  let lifecycle = Arc::new(crate::request::ServerLifecycle::new(
+    stop.clone(),
+    ready.clone(),
+  ));
 
   loop {
     let accept_result = tokio::select! {
@@ -1233,9 +1258,8 @@ async fn accept_loop<L: Listener>(
     #[cfg(feature = "tls")]
     let tls_acceptor = tls_acceptor.clone();
     let svc_tasks = Arc::clone(&tasks);
-    let svc_ready = ready.clone();
+    let svc_lifecycle = Arc::clone(&lifecycle);
     let error_handler = on_connection_error.clone();
-    let svc_shutdown = shutdown.clone();
     conn_tracker.spawn(async move {
       // Hold the permit for the whole connection lifetime.
       let _permit = permit;
@@ -1312,8 +1336,7 @@ async fn accept_loop<L: Listener>(
           trusted_proxies: Arc::clone(&trusted),
           tasks: Some(svc_tasks),
           body_limit,
-          shutdown: svc_shutdown,
-          ready: svc_ready,
+          lifecycle: svc_lifecycle,
         },
       );
       tokio::pin!(conn);

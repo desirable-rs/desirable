@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use foldhash::fast::FixedState;
+
 use self::matcher::Matcher;
 use crate::middleware::completion::{Boundary, Completion};
 use crate::{
@@ -14,6 +16,10 @@ use crate::{
 };
 
 pub use conflicts::RouteConflict;
+
+// Route tables are populated from trusted registrations at startup and never
+// from request data, so a fixed-state fast hasher is safe for these lookups.
+type FastMap<K, V> = HashMap<K, V, FixedState>;
 
 fn is_static(path: &str) -> bool {
   !path.contains([':', '*'])
@@ -89,11 +95,11 @@ pub struct Router {
   /// Snapshot of `route_middlewares`, shared with scoped endpoints.
   route_middlewares_arc: Arc<Vec<Arc<dyn Middleware>>>,
   /// Merged entries are replayed into one table per method.
-  routes: HashMap<hyper::Method, Matcher>,
+  routes: FastMap<hyper::Method, Matcher>,
   /// Exact-match fast path for routes without `:param`/`*wildcard`
   /// segments, consulted before the compiled pattern tables. Routes are
   /// registered here *and* in `routes`; the fast map only answers first.
-  static_routes: HashMap<hyper::Method, HashMap<String, Registered>>,
+  static_routes: FastMap<hyper::Method, FastMap<String, Registered>>,
   /// Canonical route registry used by [`Router::merge`] to re-register a
   /// child router's endpoints wrapped in its middleware scope.
   entries: Vec<RouteEntry>,
@@ -109,7 +115,7 @@ pub struct Router {
   /// Typed state entries from every [`Router::with_state`] call, keyed by
   /// type. Different types coexist; [`Request::state`](crate::Request::state)
   /// resolves them by type.
-  states: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+  states: Arc<crate::request::StateMap>,
   /// Optional router-local error renderer. Overrides the process-wide
   /// [`set_error_handler`](crate::set_error_handler) for this router.
   error_handler: Option<Arc<dyn Fn(crate::Error) -> Response + Send + Sync>>,
@@ -404,14 +410,14 @@ impl Router {
       middlewares: Vec::new(),
       route_middlewares: Vec::new(),
       route_middlewares_arc: Arc::new(Vec::new()),
-      routes: HashMap::new(),
-      static_routes: HashMap::new(),
+      routes: FastMap::default(),
+      static_routes: FastMap::default(),
       entries: Vec::new(),
       merged_layers: false,
       nested: Vec::new(),
       not_found_handler: Box::new(default_handler),
       method_not_allowed_handler: Box::new(default_method_not_allowed_handler),
-      states: Arc::new(HashMap::new()),
+      states: Arc::new(crate::request::StateMap::default()),
       error_handler: None,
     }
   }

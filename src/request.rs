@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
+use foldhash::fast::FixedState;
 use http_body::Body as _;
 use hyper::http::Extensions;
 use rand::Rng as _;
@@ -20,15 +21,48 @@ use crate::{HyperRequest, Params, Result};
 #[derive(Debug, Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
 
-/// Extension carrying the server's drain token. Inserted by the server into
-/// every request so handlers can observe graceful shutdown.
-#[derive(Debug, Clone)]
-pub(crate) struct ShutdownSignal(pub(crate) tokio_util::sync::CancellationToken);
+/// Shared listener lifecycle signals. Cloning `CancellationToken` touches its
+/// internal handle counter under a lock, so requests share one `Arc` instead.
+pub(crate) struct ServerLifecycle {
+  pub(crate) shutdown: tokio_util::sync::CancellationToken,
+  pub(crate) ready: tokio_util::sync::CancellationToken,
+}
 
-/// Extension carrying the server's readiness token: cancelled as soon as the
-/// server should stop receiving traffic (see [`Request::is_ready`]).
-#[derive(Debug, Clone)]
-pub(crate) struct ReadinessSignal(pub(crate) tokio_util::sync::CancellationToken);
+impl ServerLifecycle {
+  pub(crate) fn new(
+    shutdown: tokio_util::sync::CancellationToken,
+    ready: tokio_util::sync::CancellationToken,
+  ) -> Self {
+    Self { shutdown, ready }
+  }
+}
+
+/// Internal server state attached to every request from a running listener.
+///
+/// Keeping these values in one extension avoids four hash-map inserts on the
+/// hot path. Public extensions such as [`ClientIp`] and
+/// [`BodyLimitValue`](crate::middleware::body_limit::BodyLimitValue) remain
+/// separate for compatibility.
+#[derive(Clone)]
+pub(crate) struct ServerContext {
+  pub(crate) lifecycle: Arc<ServerLifecycle>,
+  pub(crate) trusted_peer: bool,
+  pub(crate) tasks: Option<Arc<crate::task::TaskScope>>,
+}
+
+impl ServerContext {
+  pub(crate) fn new(
+    lifecycle: Arc<ServerLifecycle>,
+    trusted_peer: bool,
+    tasks: Option<Arc<crate::task::TaskScope>>,
+  ) -> Self {
+    Self {
+      lifecycle,
+      trusted_peer,
+      tasks,
+    }
+  }
+}
 
 /// Extension carrying the matched router prefix length for fallback
 /// handlers, so root/fallback static services can resolve paths relative to
@@ -41,9 +75,11 @@ pub(crate) struct RouterPrefixLen(pub(crate) usize);
 /// [`Request::state`].
 #[derive(Clone)]
 pub(crate) struct StateLayer {
-  pub(crate) states: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+  pub(crate) states: Arc<StateMap>,
   pub(crate) outer: Option<Arc<StateLayer>>,
 }
+
+pub(crate) type StateMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>, FixedState>;
 
 impl StateLayer {
   pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
@@ -57,13 +93,6 @@ impl StateLayer {
     None
   }
 }
-
-/// Extension marking whether the immediate peer is a trusted proxy (the
-/// server inserts it when the peer address matches
-/// [`Server::trusted_proxies`](crate::Server::trusted_proxies)). Requests
-/// built by hand and Unix-socket peers are untrusted.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TrustedPeer(pub(crate) bool);
 
 /// The HTTP request type for the desirable framework.
 ///
@@ -105,6 +134,10 @@ impl Request {
       params: Params::new(),
       remote_addr,
     }
+  }
+
+  pub(crate) fn server_context(&self) -> Option<&ServerContext> {
+    self.inner.extensions().get::<ServerContext>()
   }
 
   /// Returns a reference to the HTTP method.
@@ -711,10 +744,8 @@ impl Request {
   /// the peer matches [`Server::trusted_proxies`](crate::Server::trusted_proxies)).
   fn via_trusted_proxy(&self) -> bool {
     self
-      .inner
-      .extensions()
-      .get::<TrustedPeer>()
-      .is_some_and(|peer| peer.0)
+      .server_context()
+      .is_some_and(|context| context.trusted_peer)
   }
 
   /// Returns the request's URL scheme: `"http"` or `"https"`.
@@ -911,10 +942,8 @@ impl Request {
   /// ```
   pub fn shutdown(&self) -> Option<tokio_util::sync::CancellationToken> {
     self
-      .inner
-      .extensions()
-      .get::<ShutdownSignal>()
-      .map(|signal| signal.0.clone())
+      .server_context()
+      .map(|context| context.lifecycle.shutdown.clone())
   }
 
   /// Returns `false` once the server should stop receiving traffic.
@@ -928,10 +957,8 @@ impl Request {
   /// [`Health::ready`](crate::Health::ready) wraps this check as an endpoint.
   pub fn is_ready(&self) -> bool {
     self
-      .inner
-      .extensions()
-      .get::<ReadinessSignal>()
-      .is_none_or(|signal| !signal.0.is_cancelled())
+      .server_context()
+      .is_none_or(|context| !context.lifecycle.ready.is_cancelled())
   }
 
   /// Returns the shared application state of type `T`, set via

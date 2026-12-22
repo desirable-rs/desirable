@@ -324,9 +324,8 @@ impl SseReplay {
       }
     };
     if req
-      .extensions()
-      .get::<std::sync::Arc<crate::task::TaskScope>>()
-      .is_some()
+      .server_context()
+      .is_some_and(|context| context.tasks.is_some())
     {
       // A listener owns this request. Its tracker must wait for the pump,
       // and draining admission closes the response instead of detaching work.

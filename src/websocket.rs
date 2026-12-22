@@ -41,7 +41,6 @@ use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use tracing::{Instrument as _, debug};
 
 use crate::body::Body;
@@ -1989,14 +1988,19 @@ impl WebSocketUpgrade {
         ));
       }
     };
-    // Grab the connection task tracker (if the server provided one) before
-    // moving the request into the session future.
-    let tracker = req.extensions().get::<Arc<TaskTracker>>().cloned();
-    let shutdown = req.shutdown();
-    let ready = req
-      .extensions()
-      .get::<crate::request::ReadinessSignal>()
-      .map(|signal| signal.0.clone());
+    // Grab the connection task tracker and lifecycle signals before moving
+    // the request into the session future.
+    let server = req.server_context().cloned();
+    let tracker = server
+      .as_ref()
+      .and_then(|context| context.tasks.as_ref())
+      .map(|scope| Arc::clone(&scope.tracker));
+    let shutdown = server
+      .as_ref()
+      .map(|context| context.lifecycle.shutdown.clone());
+    let ready = server
+      .as_ref()
+      .map(|context| context.lifecycle.ready.clone());
     let request_id = req.request_id().map(str::to_owned);
     let client_ip = req.client_ip();
     let request_span = tracing::Span::current();
