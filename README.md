@@ -10,6 +10,26 @@
 
 Built on [hyper](https://github.com/hyperium/hyper) and [tokio](https://github.com/tokio-rs/tokio), desirable keeps the concepts you already know — plain functions as handlers, one-line middleware, typed state — and skips the rest. No macros, no extractor generics, no tower ecosystem required.
 
+## Performance
+
+**First-tier request throughput with plain functions, no macros and no extractor generics.**
+
+Local Apple M1 Pro microbenchmark, simple HTTP/1.1 keep-alive responses, median of 3 rounds. Lower retired instructions per request is better; higher RPS is better.
+
+| Implementation | Retired instructions / request | `/` RPS (k) | `/users/42` RPS (k) | `/json` RPS (k) |
+|---|---:|---:|---:|---:|
+| Hyper baseline | 39.0k | 60.4 | 60.7 | 60.7 |
+| warp | 41.1k | 60.6 | 60.2 | 60.5 |
+| **desirable** | **43.8k** | **59.9** | **59.5** | **59.4** |
+| actix-web | 44.9k | 57.1 | 56.9 | 57.0 |
+| axum | 45.4k | 59.6 | 60.3 | 60.2 |
+| poem | 47.3k | 60.0 | 59.7 | 59.8 |
+| rocket | 88.9k | 57.9 | 57.8 | 57.7 |
+
+`desirable` is within roughly 7% of `warp` and about 12% of the raw Hyper baseline in instruction count, while using fewer instructions than `axum`, `actix-web`, `poem` and `rocket`. In the same RPS run its p99 latency was 1.05–1.06 ms, within 0.03 ms of the fastest framework.
+
+Measured on an 8-core Apple M1 Pro with Rust 1.100, `opt-level=3`, thin LTO, 4 server workers, 4 `oha` worker threads and 50 keep-alive connections. Server and load generator share one host, so absolute RPS is host-limited. These are framework hot-path microbenchmarks, not application-level guarantees. See [Benchmark details](#benchmark-details) for methodology and built-in benchmarks.
+
 Upgrading from 5.x? Read the [6.0 migration guide](docs/migration-6.md).
 From 4.x? Start with the [5.0 migration guide](docs/migration-5.md).
 For 3.x projects, start with the [4.0 migration guide](docs/migration-4.md).
@@ -1165,7 +1185,7 @@ desirable = "6"
 - [Redis adapters](docs/redis-stores.md) — fail-closed sessions and shared rate limits
 - [examples/](examples/) — one focused runnable demo per feature: SSE, sessions, static files, middleware tour, composition/nesting, WebSocket, TLS, uploads
 
-## Performance
+## Benchmark details
 
 The release profile ships with LTO, `opt-level = "z"`, and stripped binaries.
 The default build has 24 direct runtime dependencies. Six more are optional.
