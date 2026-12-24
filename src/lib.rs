@@ -69,13 +69,16 @@ pub use health::Health;
 pub use into_response::IntoResponse;
 pub use kernel::{DynEndpoint, Endpoint, Middleware, Next};
 pub use middleware::{
-  BodyLimit, ConcurrencyLimit, Csrf, Logger, MemoryRateLimitStore, Metrics, MetricsSnapshot,
-  ROUTE_BOUNDS_US, RateLimit, RateLimitDecision, RateLimitKey, RateLimitPolicy, RateLimitStore,
-  RequestId, RequestIdValue, RouteSnapshot, SecurityHeaders, SessionHandle, SessionLayer,
-  StructuredLogger, Timeout, TraceContext, TraceMetadata,
+  AccessResponse, BodyLimit, ConcurrencyLimit, Csrf, HookedStructuredLogger, Logger,
+  MemoryRateLimitStore, Metrics, MetricsSnapshot, ROUTE_BOUNDS_US, RateLimit, RateLimitDecision,
+  RateLimitKey, RateLimitPolicy, RateLimitStore, RequestId, RequestIdValue, RouteSnapshot,
+  SecurityHeaders, SessionHandle, SessionLayer, StoreErrorPolicy, StructuredLogger, Timeout,
+  TraceContext, TraceMetadata,
 };
 #[cfg(feature = "compression")]
 pub use middleware::{Compression, CompressionBuilder, ConfiguredCompression};
+#[cfg(feature = "redis")]
+pub use middleware::{DEFAULT_REDIS_RATE_LIMIT_PREFIX, RedisRateLimitStore};
 pub use params::Params;
 pub use request::{Request, RequestBodyStream};
 pub use response::Response;

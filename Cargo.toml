@@ -16,7 +16,7 @@ name = "desirable"
 publish = true # no accidents while in dev
 readme = "README.md"
 repository = "https://github.com/desirable-rs/desirable"
-version = "6.7.0"
+version = "6.8.0"
 
 include = [
   "Cargo.toml",
@@ -56,6 +56,8 @@ hyper-util = { version = "^0.1.19", features = ["full"] }
 httpdate = "^1.0.3"
 # multipart/form-data upload parsing (feature `multipart`)
 multer = { version = "^3", optional = true }
+# Redis-backed shared rate limit quota (feature `redis`)
+redis = { version = "^1.8", optional = true, default-features = false, features = ["connection-manager", "script", "tokio-comp"] }
 mime_guess = { version = "2", optional = true }
 rand = "^0.10.2"
 serde = { version = "^1.0.228", features = ["derive"] }
@@ -103,6 +105,8 @@ websocket = ["dep:tokio-tungstenite", "dep:futures-util"]
 tls = ["dep:tokio-rustls"]
 # multipart/form-data uploads with request-side streaming
 multipart = ["dep:multer"]
+# Redis-backed shared rate limit quota (optional redis client)
+redis = ["dep:redis"]
 
 [profile.release]
 codegen-units = 1

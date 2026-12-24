@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-24, against 6.7.0.
+Last updated 2026-12-25, against 6.8.0.
 
 ## Release plan
 
@@ -34,6 +34,7 @@ exercises all three APIs with the default feature set.
 | 6.5.0 | P1 | Reduce request hot-path overhead to the first framework tier | Released |
 | 6.6.0 | P1 | Make performance and production stability reproducible | Released |
 | 6.7.0 | P1 | Act on real-application API ergonomics feedback | Released |
+| 6.8.0 | P1 | Act on multi-replica limits, scoping and observability feedback | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -279,6 +280,23 @@ start:
   `post_multipart`/`request_multipart` helpers.
 - Document the `AppError` JSON envelope pattern, JSON 404/405 fallbacks,
   multipart field methods, and custom health handlers.
+
+### 6.8.0 — Multi-replica limits, scoping and observability
+
+**Released 2026-12-25**
+
+- Add path exemptions and per-path policies to `RateLimit` and
+  `ConcurrencyLimit` (`except`, `skip_paths`, `for_path`, `Router::rate_limit_for`),
+  with pattern wildcards allowed anywhere (`/api/pay/*/notify`) and namespaced
+  rate-limit buckets per override.
+- Add `StoreErrorPolicy` / `RateLimit::on_store_error` and `429` quota headers.
+- Add the optional `redis` feature with `RedisRateLimitStore` and
+  `RateLimit::with_redis`.
+- Add `Router::scope` and a debug-build `route_layer` misuse warning.
+- Add `Request::form_pairs`, `TestClient::with_peer` and form request helpers,
+  `StructuredLogger::on_response` / `AccessResponse`, and a debug-build warning
+  when `Response::json` sends an error-shaped envelope with status 200.
+- Document multi-replica Redis rate limits, router scopes and the new helpers.
 
 ### Later — demand-gated simplification
 

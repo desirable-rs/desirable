@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.8.0] - 2026-12-25
+
+> **Upgrade note** — Additive only. `Response::json` still returns `200 OK`
+> (debug builds now warn on `{"code": 4xx/5xx}` error envelopes); router-wide
+> `RateLimit` / `ConcurrencyLimit` defaults are unchanged, and new path
+> exemptions / per-path policies are opt-in. `route_layer` gains a debug-build
+> warning when called after registrations.
+
+- Add `RateLimit::except`, `RateLimit::skip_paths`, `RateLimit::for_path` and
+  `Router::rate_limit_for(pattern, capacity, refill_per_sec)`; path overrides
+  use a namespaced bucket per pattern. `Router::rate_limit_for`, `body_limit_for`
+  and `timeout_for` now accept wildcards in the middle of a pattern
+  (`/api/pay/*/notify`).
+- Add `StoreErrorPolicy` and `RateLimit::on_store_error` (`Reject` 503 default,
+  `Allow`, `MemoryFallback`). `429` responses add `X-RateLimit-Limit`,
+  `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset` alongside `Retry-After`.
+- Add `ConcurrencyLimit::except` / `ConcurrencyLimit::skip_paths`.
+- Add the optional `redis` feature with `RedisRateLimitStore` (atomic Lua
+  token bucket using Redis `TIME`, bounded key TTL, configurable prefix) and
+  `RateLimit::with_redis(connection)`.
+- Add `Router::scope(middleware, |r| { ... })` for explicit middleware scopes;
+  `Router::route_layer` logs a warning in debug builds when called after routes
+  or mounts were registered.
+- `Response::json` logs a debug-build warning when a JSON object carrying
+  `code >= 400` is sent with HTTP 200.
+- Add `Request::form_pairs()` returning ordered `(name, value)` pairs and
+  preserving duplicate keys (useful for callback signature verification).
+- Add `TestClient::with_peer(IpAddr)`, `TestServer`/`TestClient` `post_form` /
+  `request_form` helpers.
+- Add `AccessResponse` and `StructuredLogger::on_response` /
+  `Logger::structured_on_response`: a hook receives final status, route template
+  and duration per access event without requiring a tracing subscriber.
+- Document the multi-replica Redis rate-limit + `trusted_proxies` snippet,
+  router scopes, and new helpers in README, `docs/composition.md`,
+  `docs/redis-stores.md` and `docs/upgrading.md`.
+
 ## [6.7.0] - 2026-12-24
 
 > **Upgrade note** — Additive only. Existing `Response::json` still returns
@@ -1816,6 +1852,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.8.0]: https://github.com/desirable-rs/desirable/compare/v6.7.0...v6.8.0
 [6.7.0]: https://github.com/desirable-rs/desirable/compare/v6.6.0...v6.7.0
 [6.6.0]: https://github.com/desirable-rs/desirable/compare/v6.5.0...v6.6.0
 [6.5.0]: https://github.com/desirable-rs/desirable/compare/v6.4.0...v6.5.0

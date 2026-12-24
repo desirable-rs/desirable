@@ -257,6 +257,7 @@ impl Response {
   /// ```
   pub fn json<T: serde::Serialize>(payload: T) -> Self {
     let data = serde_json::to_vec(&payload).expect("JSON serialization failed");
+    warn_on_error_envelope(&data);
     hyper::http::Response::builder()
       .header(header::CONTENT_TYPE, &CONTENT_TYPE_JSON)
       .body(Body::full(data))
@@ -532,6 +533,24 @@ impl Response {
   pub fn builder() -> ResponseBuilder {
     ResponseBuilder::new()
   }
+}
+
+/// Debug-build guard for `Response::json`: an error envelope sent with status
+/// `200` is a common mistake. Only inspect the serialized bytes in debug
+/// builds so release paths keep their zero-parse behavior.
+fn warn_on_error_envelope(data: &[u8]) {
+  #[cfg(debug_assertions)]
+  if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(data)
+    && let Some(code) = map.get("code").and_then(serde_json::Value::as_i64)
+    && code >= 400
+  {
+    tracing::warn!(
+      code,
+      "Response::json returned an error-shaped payload with HTTP 200; use Response::json_with_status"
+    );
+  }
+  #[cfg(not(debug_assertions))]
+  let _ = data;
 }
 
 /// Builder for constructing HTTP responses.

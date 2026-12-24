@@ -1,36 +1,33 @@
 /// Route-shaped path patterns used for per-path middleware overrides.
 ///
 /// Syntax: literal segments match exactly, `:name` matches one non-empty
-/// segment, and a final `*` or `*name` matches the remaining path (zero or
-/// more segments). Leading and trailing slashes are ignored.
+/// segment, and `*` / `*name` matches any sequence of segments (including
+/// zero) anywhere in the pattern. Leading and trailing slashes are ignored.
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
   segments: Vec<Segment>,
-  tail: bool,
+  has_wildcard: bool,
   literal_chars: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Segment {
   Literal(String),
   Param,
+  Wildcard,
 }
 
 impl Pattern {
   pub(crate) fn parse(pattern: &str) -> Self {
     let trimmed = pattern.trim();
     assert!(!trimmed.is_empty(), "path pattern must not be empty");
-    let parts: Vec<&str> = trimmed.split('/').filter(|part| !part.is_empty()).collect();
-    let mut segments = Vec::with_capacity(parts.len());
-    let mut tail = false;
+    let mut segments = Vec::new();
     let mut literal_chars = 0;
-    for (index, part) in parts.iter().enumerate() {
+    let mut has_wildcard = false;
+    for part in trimmed.split('/').filter(|part| !part.is_empty()) {
       if part.starts_with('*') {
-        assert!(
-          index + 1 == parts.len(),
-          "wildcard segment must be last in path pattern: {pattern:?}"
-        );
-        tail = true;
+        has_wildcard = true;
+        segments.push(Segment::Wildcard);
       } else if let Some(name) = part.strip_prefix(':') {
         assert!(
           !name.is_empty(),
@@ -39,35 +36,62 @@ impl Pattern {
         segments.push(Segment::Param);
       } else {
         literal_chars += part.len();
-        segments.push(Segment::Literal((*part).to_owned()));
+        segments.push(Segment::Literal(part.to_owned()));
       }
     }
     Self {
       segments,
-      tail,
+      has_wildcard,
       literal_chars,
     }
   }
 
   pub(crate) fn matches(&self, path: &str) -> bool {
-    let mut parts = path.split('/').filter(|part| !part.is_empty());
-    for segment in &self.segments {
-      let Some(value) = parts.next() else {
-        return false;
-      };
-      if let Segment::Literal(literal) = segment
-        && literal != value
-      {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let pattern = &self.segments;
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < parts.len() {
+      if pi < pattern.len() {
+        match &pattern[pi] {
+          Segment::Wildcard => {
+            star = Some(pi);
+            star_ti = ti;
+            pi += 1;
+            continue;
+          }
+          Segment::Param => {
+            pi += 1;
+            ti += 1;
+            continue;
+          }
+          Segment::Literal(literal) if literal == parts[ti] => {
+            pi += 1;
+            ti += 1;
+            continue;
+          }
+          Segment::Literal(_) => {}
+        }
+      }
+      if let Some(star_pi) = star {
+        star_ti += 1;
+        ti = star_ti;
+        pi = star_pi + 1;
+      } else {
         return false;
       }
     }
-    self.tail || parts.next().is_none()
+    while pi < pattern.len() && pattern[pi] == Segment::Wildcard {
+      pi += 1;
+    }
+    pi == pattern.len()
   }
 
-  /// Exact patterns beat tail wildcards; more literal characters win among
-  /// patterns of the same kind.
+  /// Patterns without a wildcard beat patterns with one; more literal
+  /// characters win among patterns of the same kind.
   pub(crate) fn rank(&self) -> (bool, usize) {
-    (!self.tail, self.literal_chars)
+    (!self.has_wildcard, self.literal_chars)
   }
 }
 
@@ -128,17 +152,21 @@ impl<T: Copy> PathRules<T> {
   }
 
   pub(crate) fn select(&self, path: &str) -> Option<T> {
-    let mut best: Option<((bool, usize), T)> = None;
+    self.select_with_source(path).map(|(_, value)| value)
+  }
+
+  pub(crate) fn select_with_source(&self, path: &str) -> Option<(&str, T)> {
+    let mut best: Option<((bool, usize), &Rule<T>)> = None;
     for rule in &self.rules {
       if !rule.pattern.matches(path) {
         continue;
       }
       let rank = rule.pattern.rank();
       if best.is_none_or(|(best_rank, _)| rank >= best_rank) {
-        best = Some((rank, rule.value));
+        best = Some((rank, rule));
       }
     }
-    best.map(|(_, value)| value)
+    best.map(|(_, rule)| (rule.source.as_str(), rule.value))
   }
 }
 
@@ -162,6 +190,25 @@ mod tests {
   }
 
   #[test]
+  fn wildcard_may_appear_in_the_middle() {
+    let mut rules = PathRules::default();
+    rules.insert("/api/pay/*/notify", 1usize);
+    assert_eq!(rules.select("/api/pay/alipay/notify"), Some(1));
+    assert_eq!(rules.select("/api/pay/wechat/notify"), Some(1));
+    assert_eq!(rules.select("/api/pay/notify"), Some(1));
+    assert_eq!(rules.select("/api/pay/a/b/notify"), Some(1));
+    assert_eq!(rules.select("/api/pay/alipay/other"), None);
+    assert_eq!(rules.select("/api/other/notify"), None);
+
+    let mut rules = PathRules::default();
+    rules.insert("/a/*/b/*/c", 2usize);
+    assert_eq!(rules.select("/a/x/b/y/c"), Some(2));
+    assert_eq!(rules.select("/a/x/z/b/y/c"), Some(2));
+    assert_eq!(rules.select("/a/b/c"), Some(2));
+    assert_eq!(rules.select("/a/x/b/y/z"), None);
+  }
+
+  #[test]
   fn more_specific_and_later_rules_win() {
     let mut rules = PathRules::default();
     rules.insert("/uploads/*", 1usize);
@@ -174,12 +221,6 @@ mod tests {
     assert_eq!(rules.select("/uploads/private/a"), Some(2));
     assert_eq!(rules.select("/uploads/private/secret"), Some(3));
     assert_eq!(rules.select("/uploads/public/a"), Some(5));
-  }
-
-  #[test]
-  #[should_panic(expected = "wildcard segment must be last")]
-  fn rejects_non_final_wildcard() {
-    let mut rules = PathRules::default();
-    rules.insert("/a/*/b", 1usize);
+    assert_eq!(rules.select("/other"), None);
   }
 }

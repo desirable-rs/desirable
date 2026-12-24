@@ -8,6 +8,7 @@ use hyper::{
 use tokio::sync::Semaphore;
 
 use crate::error::{Error, RejectionRenderer};
+use crate::middleware::path_rule::PathRules;
 use crate::{Middleware, Next, Request, Response, Result};
 
 /// Limits simultaneous downstream requests without queuing them.
@@ -17,6 +18,10 @@ use crate::{Middleware, Next, Request, Response, Result};
 /// A slot is released when the downstream future returns or is dropped,
 /// including on timeout or unwind. Streaming bodies and upgraded connections
 /// do not hold slots after the response is returned.
+///
+/// Use [`ConcurrencyLimit::except`] / [`ConcurrencyLimit::skip_paths`] to keep
+/// health checks, metrics or static paths outside the limiter when the pool is
+/// installed router-wide.
 ///
 /// # Example
 ///
@@ -35,6 +40,7 @@ use crate::{Middleware, Next, Request, Response, Result};
 pub struct ConcurrencyLimit {
   slots: Arc<Semaphore>,
   retry_after: HeaderValue,
+  skip: PathRules<()>,
 }
 
 impl ConcurrencyLimit {
@@ -49,6 +55,7 @@ impl ConcurrencyLimit {
     Self {
       slots: Arc::new(Semaphore::new(max)),
       retry_after: HeaderValue::from_static("1"),
+      skip: PathRules::default(),
     }
   }
 
@@ -62,11 +69,43 @@ impl ConcurrencyLimit {
     self.retry_after = HeaderValue::from(seconds);
     self
   }
+
+  /// Skips the concurrency limit for paths matching `pattern`.
+  ///
+  /// Patterns use route syntax (`:name`, trailing `*`) and match the request
+  /// path. Skipped requests pass straight to the next handler without taking
+  /// a slot or being rejected.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `pattern` is empty or has a non-final wildcard segment.
+  #[must_use]
+  pub fn except(mut self, pattern: &str) -> Self {
+    self.skip.insert(pattern, ());
+    self
+  }
+
+  /// Skips the concurrency limit for each path pattern in `patterns`;
+  /// equivalent to chained [`ConcurrencyLimit::except`] calls.
+  #[must_use]
+  pub fn skip_paths<I, S>(mut self, patterns: I) -> Self
+  where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+  {
+    for pattern in patterns {
+      self.skip.insert(pattern.as_ref(), ());
+    }
+    self
+  }
 }
 
 #[async_trait::async_trait]
 impl Middleware for ConcurrencyLimit {
   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
+    if self.skip.select(req.path()).is_some() {
+      return next.run(req).await;
+    }
     let Ok(_permit) = self.slots.try_acquire() else {
       let renderer = RejectionRenderer::capture(&req);
       let response = renderer.render(

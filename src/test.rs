@@ -454,6 +454,35 @@ impl TestServer {
       .await
   }
 
+  /// Sends a POST with an `application/x-www-form-urlencoded` body.
+  pub async fn post_form(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+    self
+      .request_with(
+        "POST",
+        path,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(body.into()),
+      )
+      .await
+  }
+
+  /// Sends `method` with an `application/x-www-form-urlencoded` body.
+  pub async fn request_form(
+    &self,
+    method: &str,
+    path: &str,
+    body: impl Into<Bytes>,
+  ) -> TestResponse {
+    self
+      .request_with(
+        method,
+        path,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(body.into()),
+      )
+      .await
+  }
+
   /// Sends a POST with a [`MultipartBody`] form and the matching
   /// `Content-Type` header (including its boundary).
   pub async fn post_multipart(&self, path: &str, form: &MultipartBody) -> TestResponse {
@@ -628,6 +657,67 @@ impl TestClient {
       trusted_proxies: Arc::new(Vec::new()),
       body_limit: Some(crate::server::DEFAULT_BODY_LIMIT),
     }
+  }
+
+  /// Sets the peer address presented to handlers in the in-memory client
+  /// (default: `127.0.0.1:0`).
+  ///
+  /// `Request::client_ip()` and `RateLimit` keyed by IP use this peer unless a
+  /// trusted-proxy header overrides it, so tests can exercise distinct-IP
+  /// buckets by building one client per peer:
+  ///
+  /// ```rust
+  /// # use desirable::{RateLimit, Request, Router, test::TestClient};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// let mut app = Router::new();
+  /// app.with(RateLimit::per_second(1)).get("/", |_| async { "ok" });
+  /// let first = TestClient::new(app).with_peer("203.0.113.1".parse().unwrap());
+  /// # let res = first.get("/").await;
+  /// # assert_eq!(res.status(), 200u16);
+  /// # }
+  /// ```
+  ///
+  /// # Panics
+  ///
+  /// Panics if `peer` is an IPv6 link-local address without a scope id; ports
+  /// are preserved when present and default to `0`.
+  #[must_use]
+  pub fn with_peer(mut self, peer: std::net::IpAddr) -> Self {
+    self.peer = Arc::new(SocketAddr::new(peer, 0));
+    self
+  }
+
+  /// Sends a POST with an `application/x-www-form-urlencoded` body.
+  ///
+  /// The body is the exact bytes supplied; set the content type header with
+  /// [`TestClient::request_with`] if the endpoint checks it.
+  pub async fn post_form(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+    self
+      .request_with(
+        "POST",
+        path,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(body.into()),
+      )
+      .await
+  }
+
+  /// Sends `method` with an `application/x-www-form-urlencoded` body.
+  pub async fn request_form(
+    &self,
+    method: &str,
+    path: &str,
+    body: impl Into<Bytes>,
+  ) -> TestResponse {
+    self
+      .request_with(
+        method,
+        path,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(body.into()),
+      )
+      .await
   }
 
   /// Sets the request-body limit the in-memory server path enforces

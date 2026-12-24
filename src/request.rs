@@ -702,6 +702,43 @@ impl Request {
     Ok(payload)
   }
 
+  /// Reads an `application/x-www-form-urlencoded` request body into ordered
+  /// `(name, value)` pairs, preserving duplicate keys and their order.
+  ///
+  /// Unlike [`Request::form`], which deserializes into a type (structs or maps
+  /// collapse duplicate keys), this returns every field as it appeared. Use it
+  /// for signature verification (for example Alipay/WeChat callbacks) where
+  /// duplicate or repeated `sign` fields must be inspected or rejected rather
+  /// than silently overwritten.
+  ///
+  /// The body limit — server default or [`BodyLimit`](crate::BodyLimit) —
+  /// applies. Decoding is permissive in the same way as HTML form parsing:
+  /// `+` becomes a space and percent escapes are decoded as UTF-8 with
+  /// replacement for invalid sequences.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Result};
+  /// async fn callback(mut req: Request) -> Result {
+  ///   let pairs = req.form_pairs().await?;
+  ///   if pairs.iter().filter(|(k, _)| k == "sign").count() != 1 {
+  ///     return Err(desirable::Error::with_status(
+  ///       desirable::http::StatusCode::BAD_REQUEST,
+  ///       "invalid sign field",
+  ///     ));
+  ///   }
+  ///   Ok("ok".into())
+  /// }
+  /// ```
+  pub async fn form_pairs(&mut self) -> Result<Vec<(String, String)>> {
+    let inner = self.inner();
+    let bytes = Self::collect_body_limited(inner).await?;
+    let pairs: Vec<(String, String)> =
+      serde_urlencoded::from_bytes(&bytes).map_err(crate::error::Error::Urlencoded)?;
+    Ok(pairs)
+  }
+
   /// Returns the first value of the given request header.
   ///
   /// # Arguments

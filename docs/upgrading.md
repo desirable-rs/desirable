@@ -67,6 +67,17 @@ format and stored session data are unchanged, so mixed 5.6 and 6.0 replicas
 can share a Redis store during a rolling deployment once both versions use
 compatible fail-closed adapters.
 
+## Upgrade behavior in 6.7
+
+`Response::json_with_status` and `Response::status_text` are additive;
+`Response::json` still returns `200 OK` and logs a debug-build warning when a
+`{"code": 4xx/5xx}` envelope is sent through it. `Router::body_limit_for` /
+`timeout_for` allow per-path overrides on router-wide limits, and multiple
+`BodyLimit` or `Timeout` layers now combine with the smallest limit / shortest
+deadline. Middleware rejections render through the installed error renderer
+when one is present and keep plain-text defaults otherwise. See the 6.7.0
+CHANGELOG entry for the full list.
+
 ## Upgrade behavior in 6.1
 
 WebSocket connections now send `1001 Going Away` when a server listener starts

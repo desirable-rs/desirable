@@ -252,8 +252,10 @@ app.with(desirable::Logger);                    // GET /users → 200 3ms (traci
 app.with(desirable::Cors::new());               // CORS, builder-configurable
 app.with(desirable::Timeout::new(Duration::from_secs(30)));   // → 408
 app.with(desirable::BodyLimit::new(1024 * 1024));             // → 413
-app.with(desirable::ConcurrencyLimit::new(32));               // → 503 + Retry-After
-app.with(desirable::RateLimit::per_second(100));              // → 429 + Retry-After
+app.with(desirable::ConcurrencyLimit::new(32).except("/health")); // → 503 + Retry-After
+app.with(desirable::RateLimit::per_second(100)
+    .except("/health")
+    .except("/api/pay/alipay/notify"));                      // → 429 + Retry-After + X-RateLimit-*
 // feature = "compression":
 # #[cfg(feature = "compression")]
 app.with(desirable::Compression::new());          // gzip eligible responses
@@ -264,9 +266,40 @@ app.with(desirable::Compression::new());          // gzip eligible responses
 *and* after the call, plus the 404 and 405 fallbacks — registration order
 never bypasses it. Through `Router::merge`, a child router's middleware stays
 scoped to the child's routes while the parent's middleware wraps everything.
-For the rare explicit registration-order scope, use `Router::route_layer`
-(which never wraps fallbacks); the 404/405 handlers themselves have ergonomic
-setters: `app.fallback(handler)` and `app.method_not_allowed(handler)`.
+To scope middleware around a block of registrations explicitly, use
+`Router::scope(middleware, |r| { ... })`; `Router::route_layer` is the older
+registration-order form that wraps only routes added after the call (and
+warns in debug builds when called after registrations). The 404/405 handlers
+have ergonomic setters: `app.fallback(handler)` and
+`app.method_not_allowed(handler)`.
+
+```rust
+# use desirable::{Request, Router, test::TestClient};
+# struct Auth;
+# #[async_trait::async_trait]
+# impl desirable::Middleware for Auth {
+#   async fn handle(&self, req: Request, next: desirable::Next<'_>) -> desirable::Result {
+#     next.run(req).await
+#   }
+# }
+let mut app = Router::new();
+app.get("/", |_| async { "home" });
+app.scope(Auth, |api| {
+    api.get("/api/users", |_| async { "users" });
+    api.post("/api/orders", |_| async { "created" });
+});
+# let _ = TestClient::new(app);
+```
+
+`RateLimit` and `ConcurrencyLimit` support path exemptions and per-path
+policies without splitting routers. `except` / `skip_paths` match literal,
+`:param` and `*` patterns (including a wildcard in the middle such as
+`/api/pay/*/notify`); `RateLimit::for_path` and `Router::rate_limit_for`
+select a different bucket for matching paths (buckets are namespaced per
+override pattern). `RateLimit::on_store_error` picks the shared-store failure
+policy (`Reject` 503 by default, `Allow`, or `MemoryFallback`); rejected `429`
+responses carry `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`
+and `X-RateLimit-Reset`.
 
 Body limits and timeouts combine conservatively: when several `BodyLimit` or
 `Timeout` middleware wrap a route, the smallest limit / shortest deadline
@@ -293,7 +326,8 @@ app.put("/uploads/:key", |mut req: Request| async move {
 
 Patterns are relative to the router (its `prefix` is applied automatically;
 inside `nest` they match the child's route paths) and support literal
-segments, `:name`, and a trailing `*`. More specific patterns win.
+segments, `:name`, and `*` wildcards anywhere in the pattern (including the
+middle, such as `/api/pay/*/notify`). More specific patterns win.
 
 Middleware rejections (`BodyLimit` 413, `Timeout` 408, `Csrf` 403,
 `RateLimit` 429/503, `ConcurrencyLimit` 503) render through the active error
@@ -825,7 +859,9 @@ let api = Router::new().error_handler(|err| {
 });
 ```
 
-`Response::json(payload)` always returns `200 OK`. For any other status use
+`Response::json(payload)` always returns `200 OK` (in debug builds it logs a
+warning when a `{"code": 4xx/5xx}` JSON envelope is sent with status 200). For
+any other status use
 `Response::json_with_status(status, payload)` or
 `Response::builder().status(status).json(payload)`; `Response::status_text`
 builds a fixed `&'static str` text response without allocating the body.
@@ -1116,6 +1152,10 @@ present. To include `request_id`, register `RequestId` first and use
 `Logger::structured().with_request_id()`. Client-supplied IDs are untrusted.
 The separate request span, plain logger and diagnostic events can still
 contain raw data. Filter to the access target for a template-only log stream.
+`Logger::structured().on_response(|event| { ... })` (or
+`Logger::structured_on_response(...)`) calls a hook with the final status,
+route template and duration without requiring a tracing subscriber; the hook
+is shared across clones and runs at response handoff.
 
 Try `cargo run -p example-middleware-tour` from `examples/` to see live events.
 
@@ -1159,10 +1199,29 @@ Outbound propagation and child spans belong to the application.
 and `baggage` values with an 8 KiB limit per family. Treat them as untrusted.
 
 Share the same store across routers in one process. For separate processes,
-implement `RateLimitStore::acquire` with an atomic refill and debit in your
-backend. Store failures stop dispatch with 503. Use `key_by` after identity
+enable the optional `redis` feature and pass `RedisRateLimitStore::new(connection)`
+(or call `RateLimit::with_redis(connection)`); the store uses one atomic Lua
+script reading Redis `TIME` per acquisition. Custom adapters implement
+`RateLimitStore::acquire` with an atomic refill and debit in their backend.
+Store failures stop dispatch with `503` by default; `on_store_error` can
+select `Allow` or `MemoryFallback` when quota enforcement is traded for
+availability during a backend outage. Use `key_by` after identity
 verification to isolate tenants. A missing key falls back to client IP, then
 to an anonymous bucket. Keep credentials out of keys.
+
+```rust
+# #[cfg(feature = "redis")]
+# fn redis_example(connection: redis::aio::ConnectionManager) {
+# use desirable::{RateLimit, RedisRateLimitStore};
+# use std::sync::Arc;
+let limit = RateLimit::new(100, 10.0)
+    .with_store(Arc::new(RedisRateLimitStore::new(connection)))
+    .except("/health")
+    .except("/metrics")
+    .on_store_error(desirable::StoreErrorPolicy::MemoryFallback);
+# let _ = limit;
+# }
+```
 
 ```rust
 use desirable::{MemoryRateLimitStore, RateLimit, Router};
@@ -1245,7 +1304,9 @@ provide `put`, `patch`, `delete`, and `head` helpers alongside `get` and
 `post`, plus `post_multipart(path, &MultipartBody)` /
 `request_multipart(...)` with `desirable::test::MultipartBody` for building
 multipart forms (`.text(name, value)`, `.file(name, filename, content_type,
-bytes)`) without curl:
+bytes)`) without curl, and `post_form` / `request_form` for urlencoded
+callbacks. `TestClient::with_peer(ip)` changes the presented peer address so
+distinct-IP rate-limit buckets and `client_ip()` behavior can be tested:
 
 ```rust
 # use desirable::{Router, test::TestClient};

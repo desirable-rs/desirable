@@ -6,7 +6,8 @@ the ownership boundary.
 | Need | API |
 | --- | --- |
 | Middleware for every request in this router, including 404 and 405 | `Router::with` |
-| Middleware only for routes registered after the call | `Router::route_layer` |
+| Middleware around an explicit block of registrations | `Router::scope` |
+| Middleware only for routes registered after the call (legacy order-dependent form) | `Router::route_layer` |
 | A child application with its own fallbacks, middleware, state, and error renderer | `Router::nest` or `Router::nest_with` |
 | Flatten another router's routes and state into this router | `Router::merge` |
 | Shared value available to handlers by type | `Router::with_state` or `Router::set_state` |
@@ -16,6 +17,12 @@ the ownership boundary.
 style setup. `Router::set_state` and `Router::set_error_handler` mutate it in
 place and chain with route registration. Both forms configure the same router
 and apply at dispatch time.
+
+`Router::scope(middleware, |r| { ... })` applies `middleware` to routes and
+mounts registered inside the closure and restores the previous chain
+afterwards. Prefer it over `Router::route_layer` for new code: `scope` makes
+the boundary explicit, while `route_layer` depends on registration order and
+logs a warning in debug builds when called after routes were added.
 
 ## Nested application
 

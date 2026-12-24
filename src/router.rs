@@ -123,6 +123,9 @@ pub struct Router {
   body_limit_overrides: crate::middleware::path_rule::PathRules<usize>,
   /// Per-path timeout overrides installed with [`Router::timeout_for`].
   timeout_overrides: crate::middleware::path_rule::PathRules<std::time::Duration>,
+  /// Per-path rate-limit policy overrides installed with
+  /// [`Router::rate_limit_for`].
+  rate_limit_overrides: crate::middleware::path_rule::PathRules<crate::middleware::RateLimitPolicy>,
 }
 
 /// One registered route, kept so a router's middleware scope survives merge.
@@ -425,6 +428,7 @@ impl Router {
       error_handler: None,
       body_limit_overrides: Default::default(),
       timeout_overrides: Default::default(),
+      rate_limit_overrides: Default::default(),
     }
   }
 
@@ -1151,6 +1155,9 @@ impl Router {
     self
       .timeout_overrides
       .extend(&router.timeout_overrides.with_prefix(&template));
+    self
+      .rate_limit_overrides
+      .extend(&router.rate_limit_overrides.with_prefix(&template));
     let router = Arc::new(router);
     let endpoint: Arc<DynEndpoint> = Arc::new(NestedEndpoint {
       pattern: pattern.clone(),
@@ -1271,6 +1278,39 @@ impl Router {
     self
   }
 
+  /// Overrides the [`RateLimit`](crate::RateLimit) bucket policy for paths
+  /// matching `pattern`.
+  ///
+  /// The override is chosen by the router before middleware runs and applies
+  /// to every `RateLimit` in scope. A path override on the middleware itself
+  /// ([`RateLimit::for_path`](crate::RateLimit::for_path)) is used when no
+  /// router-level rule matches. Pattern specificity and panic rules follow
+  /// [`Router::body_limit_for`].
+  ///
+  /// [`RateLimit::except`](crate::RateLimit::except) still skips matching
+  /// paths entirely.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{RateLimit, Request, Router, test::TestClient};
+  /// let mut app = Router::new();
+  /// app.with(RateLimit::per_second(100));
+  /// // Payment callbacks: allow bursts from provider IPs without raising the
+  /// // global default for every route.
+  /// app.rate_limit_for("/api/pay/*/notify", 1000, 100.0);
+  /// # app.post("/api/pay/alipay/notify", |_req: Request| async { "success" });
+  /// # let _ = TestClient::new(app);
+  /// ```
+  pub fn rate_limit_for(&mut self, pattern: &str, capacity: u64, refill_per_sec: f64) -> &mut Self {
+    let pattern = self.override_pattern(pattern);
+    self.rate_limit_overrides.insert(
+      &pattern,
+      crate::middleware::RateLimitPolicy::new(capacity, refill_per_sec),
+    );
+    self
+  }
+
   /// Adds router-wide middleware.
   ///
   /// Applies to every request handled by this router — routes registered
@@ -1363,8 +1403,73 @@ impl Router {
   /// # }
   /// ```
   pub fn route_layer(&mut self, middleware: impl Middleware) -> &mut Self {
+    #[cfg(debug_assertions)]
+    if !self.entries.is_empty() || !self.nested.is_empty() {
+      tracing::warn!(
+        e.g.routes = self.entries.len(),
+        mounts = self.nested.len(),
+        "Router::route_layer was called after routes/mounts were registered; \
+         it only wraps routes added after it. Use Router::with for router-wide \
+         middleware or Router::scope to scope middleware around a block."
+      );
+    }
+    self.push_route_middleware(middleware);
+    self
+  }
+
+  fn push_route_middleware(&mut self, middleware: impl Middleware) {
     self.route_middlewares.push(Arc::new(middleware));
     self.route_middlewares_arc = Arc::new(self.route_middlewares.clone());
+  }
+
+  /// Runs `configure` with `middleware` applied only to routes and mounts
+  /// registered inside the closure.
+  ///
+  /// This is a scoped alternative to [`Router::route_layer`]: the middleware
+  /// is installed for the duration of `configure` and restored afterwards, so
+  /// the scope is explicit in the call site instead of depending on
+  /// registration order. Routes registered before or after the call are not
+  /// wrapped; fallbacks are never wrapped.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Middleware, Next, Request, Response, Result, Router, test::TestClient};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// # struct Auth;
+  /// # #[async_trait::async_trait]
+  /// # impl Middleware for Auth {
+  /// #   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
+  /// #     if req.header("x-api-key").is_some() {
+  /// #       next.run(req).await
+  /// #     } else {
+  /// #       Ok(Response::status_text(desirable::http::StatusCode::UNAUTHORIZED, "sign in"))
+  /// #     }
+  /// #   }
+  /// # }
+  /// let mut app = Router::new();
+  /// app.get("/", |_| async { "home" });
+  /// app.scope(Auth, |api| {
+  ///   api.get("/api/users", |_| async { "users" });
+  ///   api.post("/api/orders", |_| async { "created" });
+  /// });
+  /// # let client = TestClient::new(app);
+  /// # assert_eq!(client.get("/").await.status(), 200u16);
+  /// # assert_eq!(client.get("/api/users").await.status(), 401u16);
+  /// # }
+  /// ```
+  pub fn scope(
+    &mut self,
+    middleware: impl Middleware,
+    configure: impl FnOnce(&mut Router),
+  ) -> &mut Self {
+    let previous_len = self.route_middlewares.len();
+    let previous_arc = Arc::clone(&self.route_middlewares_arc);
+    self.push_route_middleware(middleware);
+    configure(self);
+    self.route_middlewares.truncate(previous_len);
+    self.route_middlewares_arc = previous_arc;
     self
   }
 
@@ -1474,6 +1579,9 @@ impl Router {
     let mut timeout_overrides = target.timeout_overrides;
     timeout_overrides.extend(&self.timeout_overrides);
     self.timeout_overrides = timeout_overrides;
+    let mut rate_limit_overrides = target.rate_limit_overrides;
+    rate_limit_overrides.extend(&self.rate_limit_overrides);
+    self.rate_limit_overrides = rate_limit_overrides;
     // The child's routes stay inside the child's middleware scope; the
     // parent's own router-wide middleware is applied at dispatch time to
     // everything, including these merged routes.
@@ -1619,6 +1727,18 @@ impl Router {
       req
         .extensions_mut()
         .insert(crate::middleware::timeout::TimeoutOverride(duration));
+    }
+    if !self.rate_limit_overrides.is_empty()
+      && let Some((pattern, policy)) = self
+        .rate_limit_overrides
+        .select_with_source(req.uri().path())
+    {
+      req
+        .extensions_mut()
+        .insert(crate::middleware::rate_limit::RateLimitPolicyOverride {
+          policy,
+          pattern: Arc::from(pattern),
+        });
     }
     // Typed state: one layer per router, chained to any outer layer already
     // on the request so a nested or merged handler sees the parent's state

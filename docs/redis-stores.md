@@ -44,6 +44,16 @@ anonymous keys distinct, matching [RateLimitKey](../src/middleware/rate_limit.rs
 Pass the adapter as an Arc to `RateLimit::with_store`. Shared adapters must
 satisfy RefUnwindSafe. Check the bounds of the chosen client and pool.
 
+With the optional `redis` feature the framework ships
+[`RedisRateLimitStore`](../src/middleware/redis_rate_limit.rs): an atomic Lua
+token bucket that reads Redis `TIME` and stores the bucket with a bounded
+TTL. Use `RateLimit::with_redis(connection)` or construct it with a custom
+key prefix. `RateLimit::except` / `skip_paths` exempt paths (health checks,
+metrics, provider callbacks), `RateLimit::for_path` and
+`Router::rate_limit_for` select a separate namespaced bucket for matching
+paths, and `RateLimit::on_store_error` chooses `Reject` (default 503),
+`Allow` or `MemoryFallback` when the backend fails.
+
 Use one [atomic Redis script](https://redis.io/docs/latest/develop/programmability/eval-intro/)
 for each acquisition. Use [Redis TIME](https://redis.io/docs/latest/commands/time/)
 for a consistent clock across application replicas.
