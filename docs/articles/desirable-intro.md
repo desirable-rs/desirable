@@ -1,5 +1,7 @@
 # desirable：一个 260 行的 Rust Web 框架，够用就好
 
+> **Historical:** This article describes an early 1.x version of desirable and is kept for background only. See [README.md](../../README.md) and [docs/upgrading.md](../upgrading.md) for the current API.
+
 > 如果你已经厌倦了 axum 的泛型迷宫和 actix-web 的 Actor 模型，也许你需要一个更"简单"的选择。
 
 ---

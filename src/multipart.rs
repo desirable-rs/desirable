@@ -9,15 +9,55 @@
 //! body limit — server default or [`BodyLimit`](crate::BodyLimit) — applies
 //! while parsing, aborting oversized uploads with 413.
 //!
-//! Field methods mirror [`multer::Field`]: `name()`, `file_name()`,
-//! `content_type()`, `headers()`, `index()`, `bytes()`, `text()`, and
-//! `chunk()`. Read errors are `multer::Error`; every error converts into
-//! [`crate::Error::Multipart`] (400, or 413 when the body limit tripped), so
-//! `field.bytes().await?` works directly in handlers returning
-//! [`crate::Result`]. Fields cannot be inspected with `field.name()` after
-//! `bytes()`/`text()` consume `self`; capture metadata first.
+//! Field methods: `name()`, `file_name()`, `content_type()`, `headers()`,
+//! `index()`, `bytes()`, `text()`, and `chunk()`. Read errors are the
+//! framework's own [`MultipartError`], and every error converts into
+//! [`crate::Error::Multipart`] (400) or [`crate::Error::BodyTooLarge`] (413
+//! when the body limit tripped), so `field.bytes().await?` works directly in
+//! handlers returning [`crate::Result`]. Fields cannot be inspected with
+//! `field.name()` after `bytes()`/`text()` consume `self`; capture metadata
+//! first.
 
 use std::error::Error as _;
+
+/// An opaque malformed-multipart error.
+///
+/// The underlying parser error is retained as the error source for server-side
+/// diagnostics, but never appears in the framework's public type signatures.
+#[derive(Debug)]
+pub struct MultipartError {
+  inner: multer::Error,
+}
+
+impl MultipartError {
+  pub(crate) fn new(inner: multer::Error) -> Self {
+    Self { inner }
+  }
+}
+
+impl std::fmt::Display for MultipartError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    self.inner.fmt(f)
+  }
+}
+
+impl std::error::Error for MultipartError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    self.inner.source()
+  }
+}
+
+fn map_field_error(err: multer::Error) -> crate::Error {
+  let too_large = err
+    .source()
+    .and_then(|src| src.downcast_ref::<crate::Error>())
+    .is_some_and(|src| matches!(src, crate::Error::BodyTooLarge));
+  if too_large {
+    crate::Error::BodyTooLarge
+  } else {
+    crate::Error::Multipart(MultipartError::new(err))
+  }
+}
 
 /// Streaming parser over a `multipart/form-data` request body.
 ///
@@ -37,34 +77,76 @@ impl<'a> Multipart<'a> {
   /// mid-parse.
   pub async fn next_field(&mut self) -> crate::Result<Option<MultipartField<'a>>> {
     match self.inner.next_field().await {
-      Ok(Some(field)) => Ok(Some(field)),
+      Ok(Some(field)) => Ok(Some(MultipartField { inner: field })),
       Ok(None) => Ok(None),
-      Err(err) => {
-        // multer wraps upstream stream errors; recover the framework's own
-        // body-limit error so oversized uploads still surface as 413.
-        let is_too_large = err
-          .source()
-          .and_then(|src| src.downcast_ref::<crate::Error>())
-          .is_some_and(|src| matches!(src, crate::Error::BodyTooLarge));
-        if is_too_large {
-          Err(crate::Error::BodyTooLarge)
-        } else {
-          Err(crate::Error::Multipart(err))
-        }
-      }
+      Err(err) => Err(map_field_error(err)),
     }
   }
 }
 
 /// One field of a multipart body: a form value or an uploaded file.
 ///
-/// Re-exported from [`multer`]; check `name()` / `file_name()` to tell form
-/// fields from file uploads, and `content_type()` / `headers()` for
-/// metadata. `chunk()` streams the data incrementally; `bytes()` and
-/// `text()` buffer it (the body limit still applies).
+/// Check `name()` / `file_name()` to tell form fields from file uploads, and
+/// `content_type()` / `headers()` for metadata. `chunk()` streams the data
+/// incrementally; `bytes()` and `text()` buffer it (the body limit still
+/// applies).
 ///
-/// Reading methods return `Result<_, multer::Error>`, which converts into
-/// [`crate::Error::Multipart`] so `?` works in handlers returning
-/// [`crate::Result`]. A body-limit failure surfaced while reading a field
-/// maps to `413`; malformed multipart data maps to `400`.
-pub type MultipartField<'r> = multer::Field<'r>;
+/// Reading methods return [`crate::Result`]; a body-limit failure surfaced
+/// while reading a field maps to `413`, malformed multipart data to `400`.
+pub struct MultipartField<'r> {
+  inner: multer::Field<'r>,
+}
+
+impl<'r> MultipartField<'r> {
+  /// The field name from the `Content-Disposition` header.
+  pub fn name(&self) -> Option<&str> {
+    self.inner.name()
+  }
+
+  /// The file name from the `Content-Disposition` header, for file uploads.
+  pub fn file_name(&self) -> Option<&str> {
+    self.inner.file_name()
+  }
+
+  /// The field's `Content-Type` value, if one was provided.
+  pub fn content_type(&self) -> Option<&str> {
+    self.inner.content_type().map(AsRef::as_ref)
+  }
+
+  /// All part headers for this field.
+  pub fn headers(&self) -> &hyper::HeaderMap {
+    self.inner.headers()
+  }
+
+  /// The field's zero-based position in the multipart stream.
+  pub fn index(&self) -> usize {
+    self.inner.index()
+  }
+
+  /// Streams the next chunk of this field's data.
+  ///
+  /// Returns `Ok(None)` at the end of the field.
+  pub async fn chunk(&mut self) -> crate::Result<Option<bytes::Bytes>> {
+    self.inner.chunk().await.map_err(map_field_error)
+  }
+
+  /// Buffers and returns the complete field data.
+  pub async fn bytes(self) -> crate::Result<bytes::Bytes> {
+    self.inner.bytes().await.map_err(map_field_error)
+  }
+
+  /// Buffers the field data as UTF-8 text (BOM and charset aware).
+  pub async fn text(self) -> crate::Result<String> {
+    self.inner.text().await.map_err(map_field_error)
+  }
+
+  /// Buffers the field data as text using `default_encoding` when the field
+  /// has no charset parameter.
+  pub async fn text_with_charset(self, default_encoding: &str) -> crate::Result<String> {
+    self
+      .inner
+      .text_with_charset(default_encoding)
+      .await
+      .map_err(map_field_error)
+  }
+}

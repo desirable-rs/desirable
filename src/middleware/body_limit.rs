@@ -5,8 +5,8 @@ use crate::{Middleware, Next, Request, Response, Result};
 /// Extension carrying the maximum allowed request-body size in bytes.
 ///
 /// Inserted by the [`BodyLimit`] middleware and enforced by
-/// [`Request::body`](crate::Request::body), [`Request::body_json`],
-/// [`Request::form`], [`Request::bytes`](crate::Request::bytes),
+/// [`Request::json`](crate::Request::json), [`Request::form`](crate::Request::form),
+/// [`Request::bytes`](crate::Request::bytes),
 /// [`Request::body_stream`](crate::Request::body_stream) and
 /// [`Request::multipart`](crate::Request::multipart) when they read the body.
 #[derive(Debug, Clone, Copy)]
@@ -37,7 +37,7 @@ pub(crate) struct BodyLimitOverride(pub usize);
 /// Instances in the middleware chain never raise an existing limit: when a
 /// route runs through more than one `BodyLimit`, the smallest limit wins. An
 /// outer `with(BodyLimit)` therefore cannot be bypassed by an inner
-/// `route_layer(BodyLimit)`. To allow a larger body for specific paths, add a
+/// `scope(BodyLimit, |r| { ... })`. To allow a larger body for specific paths, add a
 /// path override with [`Router::body_limit_for`](crate::Router::body_limit_for)
 /// (applies to every `BodyLimit` in the router) or with
 /// [`BodyLimit::for_path`] on each instance that would otherwise reject.
@@ -130,7 +130,7 @@ impl Middleware for BodyLimit {
       .and_then(|v| v.parse::<usize>().ok())
       && len > limit
     {
-      crate::server::drain_unread_body(&mut req.inner).await;
+      crate::server::drain_unread_body(req.hyper_mut()).await;
       return Ok(renderer.render(Error::BodyTooLarge, || {
         Response::status_text(hyper::StatusCode::PAYLOAD_TOO_LARGE, "payload too large")
       }));

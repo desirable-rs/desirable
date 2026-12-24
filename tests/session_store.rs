@@ -15,11 +15,11 @@ fn store_app() -> Router {
   app.with(SessionLayer::new(manager));
 
   app.post("/login", |req: Request| async move {
-    req.session().lock().unwrap().insert("user", "alice")?;
+    req.session().insert("user", "alice")?;
     Ok::<_, desirable::Error>(Response::builder().text("logged in"))
   });
   app.get("/me", |req: Request| async move {
-    let user: Option<String> = req.session().lock().unwrap().get("user")?;
+    let user: Option<String> = req.session().get("user")?;
     match user {
       Some(name) => Ok::<_, desirable::Error>(Response::builder().text(format!("hi {name}"))),
       None => Ok(
@@ -30,7 +30,7 @@ fn store_app() -> Router {
     }
   });
   app.post("/logout", |req: Request| async move {
-    req.session().lock().unwrap().destroy();
+    req.session().destroy();
     Ok::<_, desirable::Error>(Response::builder().text("logged out"))
   });
   app
@@ -93,13 +93,13 @@ async fn store_mode_supports_large_session_data() {
 
   const BLOB: usize = 64 * 1024;
   app.post("/stash", |mut req: Request| async move {
-    let payload: serde_json::Value = req.body().await?;
+    let payload: serde_json::Value = req.json().await?;
     let big = payload["big"].as_str().unwrap_or_default().to_string();
-    req.session().lock().unwrap().insert("big", big)?;
+    req.session().insert("big", big)?;
     Ok::<_, desirable::Error>(Response::builder().text("stashed"))
   });
   app.get("/size", |req: Request| async move {
-    let big: Option<String> = req.session().lock().unwrap().get("big")?;
+    let big: Option<String> = req.session().get("big")?;
     Ok::<_, desirable::Error>(
       Response::builder().text(format!("{}", big.map(|s| s.len()).unwrap_or(0))),
     )
@@ -155,16 +155,16 @@ async fn store_mode_regenerate_id_revokes_the_old_session() {
   app.with(SessionLayer::new(manager));
 
   app.post("/stage", |req: Request| async move {
-    req.session().lock().unwrap().insert("staged", "x")?;
+    req.session().insert("staged", "x")?;
     Ok::<_, desirable::Error>(Response::builder().text("staged"))
   });
   app.post("/rotate", |req: Request| async move {
     // The canonical post-login move: keep the data, mint a fresh ID.
-    req.session().lock().unwrap().regenerate_id();
+    req.session().regenerate_id();
     Ok::<_, desirable::Error>(Response::builder().text("rotated"))
   });
   app.get("/who", |req: Request| async move {
-    let staged: Option<String> = req.session().lock().unwrap().get("staged")?;
+    let staged: Option<String> = req.session().get("staged")?;
     match staged {
       Some(_) => Ok::<_, desirable::Error>(Response::builder().text("known")),
       None => Ok(

@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-25, against 6.8.0.
+Last updated 2026-12-25, against 7.0.0.
 
 ## Release plan
 
@@ -35,6 +35,7 @@ exercises all three APIs with the default feature set.
 | 6.6.0 | P1 | Make performance and production stability reproducible | Released |
 | 6.7.0 | P1 | Act on real-application API ergonomics feedback | Released |
 | 6.8.0 | P1 | Act on multi-replica limits, scoping and observability feedback | Released |
+| 7.0.0 | P0 | Correct misleading APIs and remove compatibility layers | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -298,10 +299,41 @@ start:
   when `Response::json` sends an error-shaped envelope with status 200.
 - Document multi-replica Redis rate limits, router scopes and the new helpers.
 
+### 7.0.0 — Correctness cleanup
+
+**Released 2026-12-25**
+[Design](docs/superpowers/specs/2026-12-25-desirable-v7.0-design.md) ·
+[Migration guide](docs/migration-7.md).
+
+Correct APIs where the 6.x shape makes the wrong call the easiest call, and
+remove compatibility layers that duplicate one behavior.
+
+| Area | 7.0 change |
+| --- | --- |
+| Explicit response status | `Response::json(status, payload)` + `json_ok(payload)`; remove `json_with_status`, `with_status(u16, ..)`, `status_u16`, `(u16, T)` responses; `ResponseBuilder::json` returns `Result` |
+| Router middleware | Remove registration-order `route_layer`; use `Router::scope(mw, \|r\| { ... })` |
+| Request surface | Rename JSON parsing to `Request::json()`; remove `body_json`/`body::<T>`; make `inner`/`params`/`remote_addr` private with accessors and `into_parts()` |
+| Sessions | `SessionHandle` becomes a lock-free facade; remove `get_str`/`remove_str`/`data`/`data_mut`; typed `SessionConfigError` |
+| Optional dependency errors | Wrap `multer` and `tungstenite` errors in framework types (`MultipartError`, `WebSocketError`) |
+| Error rendering | Default renderer uses `Error::public_message()`; replaceable global `set_error_handler` + `clear_error_handler()` |
+| Duplicate aliases | Remove `Server::run_graceful`, `ServeDir::spa_fallback`, `Sse::with_replay`; one `StructuredLogger` |
+| Canonical exports | Re-export `Bytes`, `Cookie`, `SameSite`, `AllowedMethods`, `BodyLimitValue`, `ClientIp` |
+
+Technical debt cleaned in this release: delete `route_layer` storage/state,
+delete the debug JSON-envelope warning, consolidate session validation and ID
+constants, move the static-file strong-ETag cache behind a bounded private
+cache, deduplicate test-client request verbs, update `docs/articles` as
+historical and fix the stale Redis deferred note.
+
+Follow-ups left out of 7.0: metrics method labels, static-file cache pattern
+grammar alignment, and an opaque `Body` representation. All breaking changes
+are detailed in `docs/migration-7.md`.
+
 ### Later — demand-gated simplification
 
-Further breaking changes remain demand-gated. Each change must identify the
-real application problem it removes or the maintenance cost it lowers.
+Further breaking changes beyond 7.0 remain demand-gated. Each change must
+identify the real application problem it removes or the maintenance cost it
+lowers.
 
 ## Previous design decisions
 
@@ -682,7 +714,7 @@ removes [chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) and
 | Tower `Layer` / `Service` interop | Deferred — optional feature at most, never a default dependency |
 | Multi-range responses | Deferred — single range covers seeking and resumable downloads; `multipart/byteranges` adds parsing for rare clients |
 | Directory listing (autoindex) | Declined by default — exposes file names; revisit only as an explicit opt-in |
-| Redis-backed sessions / rate limits | SessionStore already exists. RateLimitStore is implemented for 3.12. Backend implementations stay downstream |
+| Redis-backed sessions | `SessionStore` trait and `MemorySessionStore` are built in; Redis/DB session stores stay downstream. Redis rate limiting is built in via the `redis` feature (6.8) |
 | Framework-level fix for `?` in anonymous closures | Rust inference limitation; named-fn guidance stands |
 | Strong content-hash ETags by default | Optional since 2.2; weak validator remains default |
 

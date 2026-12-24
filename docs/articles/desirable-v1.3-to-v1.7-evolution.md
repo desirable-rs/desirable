@@ -1,5 +1,7 @@
 # desirable v1.7：一个轻量 Rust Web 框架的五步进化
 
+> **Historical:** This article covers the 1.3–1.7 releases. See [README.md](../../README.md) and [docs/upgrading.md](../upgrading.md) for the current API.
+
 > 从"能跑的 demo"到"敢上生产"——desirable 用五个版本走完了这段路，核心依赖一个没多加。
 
 ---

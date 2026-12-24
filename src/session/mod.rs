@@ -68,7 +68,7 @@ mod store;
 
 pub use config::SessionConfig;
 pub use data::SessionData;
-pub use error::SessionError;
+pub use error::{SessionConfigError, SessionError};
 pub use manager::SessionManager;
 pub use store::{MemorySessionStore, SessionStore};
 
@@ -79,8 +79,7 @@ use std::collections::HashMap;
 pub use time::OffsetDateTime;
 
 use crate::Result;
-
-const SESSION_ID_LENGTH: usize = 32;
+use data::SESSION_ID_LENGTH;
 
 /// A runtime session for storing and retrieving user data.
 ///
@@ -270,22 +269,6 @@ impl Session {
     self.inner.data.is_empty()
   }
 
-  /// Returns a reference to the underlying session data.
-  ///
-  /// This provides direct access to the `HashMap` storing the session values.
-  ///
-  /// # Returns
-  ///
-  /// A reference to the session data map
-  ///
-  /// # Note
-  ///
-  /// Modifying this map directly will not mark the session as modified.
-  /// Use [`Session::insert`] or [`Session::data_mut`] instead.
-  pub fn data(&self) -> &HashMap<String, String> {
-    &self.inner.data
-  }
-
   /// Returns `true` if the session contains the specified key.
   ///
   /// # Arguments
@@ -345,7 +328,7 @@ impl Session {
   /// ```rust
   /// # use desirable::{Request, Result};
   /// # async fn handler(req: Request) -> Result {
-  /// req.session().lock().unwrap().destroy(); // logout
+  /// req.session().destroy(); // logout
   /// # Ok("".into())
   /// # }
   /// ```
@@ -408,35 +391,6 @@ impl Session {
     } else {
       Ok(None)
     }
-  }
-
-  /// Retrieves a string value from the session.
-  ///
-  /// This is a convenience method for retrieving values that are already strings,
-  /// avoiding the overhead of JSON deserialization.
-  ///
-  /// # Arguments
-  ///
-  /// * `key` - The key to look up
-  ///
-  /// # Returns
-  ///
-  /// `Some(&str)` if the key exists, `None` if not found
-  ///
-  /// # Example
-  ///
-  /// ```rust
-  /// use desirable::{SessionManager, SessionConfig};
-  ///
-  /// let manager = SessionManager::with_random_key();
-  /// let mut session = manager.create_session();
-  /// session.insert("count", 42).unwrap();
-  ///
-  /// let count = session.get_str("count");
-  /// assert_eq!(count, Some("42"));
-  /// ```
-  pub fn get_str(&self, key: &str) -> Option<&str> {
-    self.inner.data.get(key).map(|s| s.as_str())
   }
 
   /// Inserts a value into the session.
@@ -521,39 +475,6 @@ impl Session {
     } else {
       Ok(None)
     }
-  }
-
-  /// Removes and returns a string value from the session.
-  ///
-  /// This is a convenience method for removing string values.
-  /// Marks the session as modified.
-  ///
-  /// # Arguments
-  ///
-  /// * `key` - The key to remove
-  ///
-  /// # Returns
-  ///
-  /// `Some(String)` if the key existed, `None` if not found
-  ///
-  /// # Example
-  ///
-  /// ```rust
-  /// use desirable::{SessionManager, SessionConfig};
-  ///
-  /// let manager = SessionManager::with_random_key();
-  /// let mut session = manager.create_session();
-  /// session.insert("count", 42).unwrap();
-  ///
-  /// let removed = session.remove_str("count");
-  /// assert_eq!(removed, Some("42".to_string()));
-  /// ```
-  pub fn remove_str(&mut self, key: &str) -> Option<String> {
-    let removed = self.inner.data.remove(key);
-    if removed.is_some() {
-      self.modified = true;
-    }
-    removed
   }
 
   /// Clears all data from the session.
@@ -665,34 +586,26 @@ impl Session {
     self.inner
   }
 
-  /// Returns a mutable reference to the underlying data map.
+  /// Runs `f` with a mutable view of the raw serialized data map.
   ///
-  /// This allows direct manipulation of the session data HashMap.
-  /// Marks the session as modified.
-  ///
-  /// # Returns
-  ///
-  /// A mutable reference to the session data HashMap
-  ///
-  /// # Warning
-  ///
-  /// Use this method with caution. Direct modification of the HashMap
-  /// bypasses serialization checks. Prefer [`Session::insert`] when possible.
+  /// Prefer typed [`Session::insert`] / [`Session::get`] / [`Session::remove`];
+  /// use `with` only for bulk operations or migrations of stored JSON values.
+  /// Any call marks the session as modified.
   ///
   /// # Example
   ///
   /// ```rust
-  /// use desirable::{SessionManager, SessionConfig};
-  ///
+  /// # use desirable::{Session, SessionManager};
   /// let manager = SessionManager::with_random_key();
   /// let mut session = manager.create_session();
-  ///
-  /// session.data_mut().insert("custom_key".to_string(), "custom_value".to_string());
-  /// assert_eq!(session.get_str("custom_key"), Some("custom_value"));
+  /// session.with(|data| {
+  ///   assert!(data.is_empty());
+  /// });
+  /// assert!(session.is_modified());
   /// ```
-  pub fn data_mut(&mut self) -> &mut HashMap<String, String> {
+  pub fn with<R>(&mut self, f: impl FnOnce(&mut HashMap<String, String>) -> R) -> R {
     self.modified = true;
-    &mut self.inner.data
+    f(&mut self.inner.data)
   }
 }
 

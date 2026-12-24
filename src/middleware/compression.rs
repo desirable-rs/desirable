@@ -252,7 +252,7 @@ async fn gzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
-  let accepts = crate::encoding::Encodings::parse(req.inner.headers()).gzip > 0;
+  let accepts = crate::encoding::Encodings::parse(req.hyper().headers()).gzip > 0;
   let mut response = next.run(req).await;
 
   let Ok(res) = &mut response else {

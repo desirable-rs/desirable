@@ -25,12 +25,12 @@ async fn main() -> desirable::Result<()> {
 
   app.post("/login", |req: Request| async move {
     // Any serializable value works; the signed cookie carries it all.
-    req.session().lock().unwrap().insert("user", "alice")?;
+    req.session().insert("user", "alice")?;
     Ok::<_, desirable::Error>(Response::builder().text("logged in"))
   });
 
   app.get("/me", |req: Request| async move {
-    let user: Option<String> = req.session().lock().unwrap().get("user")?;
+    let user: Option<String> = req.session().get("user")?;
     match user {
       Some(name) => Ok::<_, desirable::Error>(Response::builder().text(format!("hi {name}"))),
       None => Ok(
@@ -42,7 +42,7 @@ async fn main() -> desirable::Result<()> {
   });
 
   app.post("/logout", |req: Request| async move {
-    req.session().lock().unwrap().destroy();
+    req.session().destroy();
     // Emits a Max-Age=0 deletion cookie.
     Ok::<_, desirable::Error>(Response::builder().text("logged out"))
   });

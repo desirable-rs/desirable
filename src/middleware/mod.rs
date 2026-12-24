@@ -21,7 +21,7 @@ pub use body_limit::BodyLimit;
 pub use compression::{Compression, CompressionBuilder, ConfiguredCompression};
 pub use concurrency_limit::ConcurrencyLimit;
 pub use csrf::Csrf;
-pub use logger::{AccessResponse, HookedStructuredLogger, Logger, StructuredLogger};
+pub use logger::{AccessResponse, Logger, StructuredLogger};
 pub use metrics::{Metrics, MetricsSnapshot, ROUTE_BOUNDS_US, RouteSnapshot};
 pub use rate_limit::{
   MemoryRateLimitStore, RateLimit, RateLimitDecision, RateLimitKey, RateLimitPolicy,

@@ -242,69 +242,89 @@ fn build_app(
 
   let auth_slots = ConcurrencyLimit::new(MAX_AUTH_CHECKS);
   let mut session_login_router = Router::new();
-  session_login_router.route_layer(auth_rate_limit.clone());
-  session_login_router.route_layer(auth_slots.clone());
-  session_login_router.route_layer(SessionLayer::new(session_manager.clone()));
-  let login_state = state.clone();
-  session_login_router.post("/", move |mut req: Request| {
-    let state = login_state.clone();
-    async move { session_login(&mut req, &state).await }
+  session_login_router.scope(auth_rate_limit.clone(), |r| {
+    r.scope(auth_slots.clone(), |r| {
+      r.scope(SessionLayer::new(session_manager.clone()), |r| {
+        let login_state = state.clone();
+        r.post("/", move |mut req: Request| {
+          let state = login_state.clone();
+          async move { session_login(&mut req, &state).await }
+        });
+      });
+    });
   });
   application.nest("/session/login", session_login_router);
 
   let mut session_routes = Router::new();
-  session_routes.route_layer(SessionLayer::new(session_manager));
-  session_routes.route_layer(SessionAuthentication {
-    pool: state.pool.clone(),
-  });
-  session_routes.get("/me", |req: Request| async move {
-    Ok::<_, desirable::Error>(identity_response(&req))
-  });
-  session_routes.post("/logout", |req: Request| async move {
-    req.session().lock().unwrap().destroy();
-    Ok::<_, desirable::Error>(Response::json(serde_json::json!({"status": "logged_out"})))
-  });
-  session_routes.route_layer(RequirePermission("reports:read"));
-  session_routes.get("/reports", |req: Request| async move {
-    Ok::<_, desirable::Error>(Response::json(serde_json::json!({
-      "source": "cookie-session",
-      "report": "confidential quarterly report",
-      "user": req.extensions().get::<AuthenticatedUser>().map(|u| &u.username),
-    })))
+  session_routes.scope(SessionLayer::new(session_manager), |r| {
+    r.scope(
+      SessionAuthentication {
+        pool: state.pool.clone(),
+      },
+      |r| {
+        r.get("/me", |req: Request| async move {
+          Ok::<_, desirable::Error>(identity_response(&req))
+        });
+        r.post("/logout", |req: Request| async move {
+          req.session().destroy();
+          Ok::<_, desirable::Error>(Response::json_ok(
+            serde_json::json!({"status": "logged_out"}),
+          ))
+        });
+        r.scope(RequirePermission("reports:read"), |r| {
+          r.get("/reports", |req: Request| async move {
+            Ok::<_, desirable::Error>(Response::json_ok(serde_json::json!({
+              "source": "cookie-session",
+              "report": "confidential quarterly report",
+              "user": req.extensions().get::<AuthenticatedUser>().map(|u| &u.username),
+            })))
+          });
+        });
+      },
+    );
   });
   application.nest("/session", session_routes);
 
   let mut jwt_token = Router::new();
-  jwt_token.route_layer(auth_rate_limit);
-  jwt_token.route_layer(auth_slots);
-  let token_state = state.clone();
-  jwt_token.post("/", move |mut req: Request| {
-    let state = token_state.clone();
-    async move { mint_token(&mut req, &state).await }
+  jwt_token.scope(auth_rate_limit, |r| {
+    r.scope(auth_slots, |r| {
+      let token_state = state.clone();
+      r.post("/", move |mut req: Request| {
+        let state = token_state.clone();
+        async move { mint_token(&mut req, &state).await }
+      });
+    });
   });
   application.nest("/jwt/token", jwt_token);
 
   let mut jwt_routes = Router::new();
-  jwt_routes.route_layer(BearerAuthentication {
-    pool: state.pool.clone(),
-    jwt_secret: Arc::clone(&state.jwt_secret),
-  });
-  jwt_routes.get("/me", |req: Request| async move {
-    Ok::<_, desirable::Error>(identity_response(&req))
-  });
-  jwt_routes.route_layer(RequirePermission("reports:read"));
-  jwt_routes.get("/reports", |req: Request| async move {
-    Ok::<_, desirable::Error>(Response::json(serde_json::json!({
-      "source": "bearer-jwt",
-      "report": "confidential quarterly report",
-      "user": req.extensions().get::<AuthenticatedUser>().map(|u| &u.username),
-    })))
-  });
-  jwt_routes.route_layer(RequirePermission("users:manage"));
-  jwt_routes.post("/admin/rotate-demo-key", |_| async {
-    Ok::<_, desirable::Error>(Response::json(serde_json::json!({"status": "authorized"})))
-  });
-  application.nest("/jwt", jwt_routes);
+  jwt_routes.scope(
+    BearerAuthentication {
+      pool: state.pool.clone(),
+      jwt_secret: Arc::clone(&state.jwt_secret),
+    },
+    |r| {
+      r.get("/me", |req: Request| async move {
+        Ok::<_, desirable::Error>(identity_response(&req))
+      });
+      r.scope(RequirePermission("reports:read"), |r| {
+        r.get("/reports", |req: Request| async move {
+          Ok::<_, desirable::Error>(Response::json_ok(serde_json::json!({
+            "source": "bearer-jwt",
+            "report": "confidential quarterly report",
+            "user": req.extensions().get::<AuthenticatedUser>().map(|u| &u.username),
+          })))
+        });
+      });
+      r.scope(RequirePermission("users:manage"), |r| {
+        r.post("/admin/rotate-demo-key", |_| async {
+          Ok::<_, desirable::Error>(Response::json_ok(
+            serde_json::json!({"status": "authorized"}),
+          ))
+        });
+      });
+    },
+  );
 
   app.nest("/", application);
   app
@@ -421,11 +441,13 @@ async fn readiness_response(req: &Request, state: &AppState) -> desirable::Resul
     Response::builder()
       .header_str("cache-control", "no-store")
       .json(serde_json::json!({"status": "ready"}))
+      .expect("valid response")
   } else {
     Response::builder()
       .status(desirable::http::StatusCode::SERVICE_UNAVAILABLE)
       .header_str("cache-control", "no-store")
       .json(serde_json::json!({"status": "not_ready"}))
+      .expect("valid response")
   };
   Ok(response)
 }
@@ -455,12 +477,13 @@ async fn dependencies_ready(state: &AppState) -> bool {
 }
 
 async fn session_login(req: &mut Request, state: &AppState) -> desirable::Result<Response> {
-  let credentials: Credentials = req.body_json().await?;
+  let credentials: Credentials = req.json().await?;
   if !valid_credentials(&credentials) {
     return Ok(
       Response::builder()
         .status(desirable::http::StatusCode::BAD_REQUEST)
-        .json(serde_json::json!({"error": "invalid credentials"})),
+        .json(serde_json::json!({"error": "invalid credentials"}))
+        .unwrap(),
     );
   }
   let user = sqlx::query_as::<_, UserRecord>(
@@ -482,23 +505,22 @@ async fn session_login(req: &mut Request, state: &AppState) -> desirable::Result
     return Ok(unauthorized("invalid username or password"));
   };
 
-  let session = req.session();
-  let mut session = session.lock().unwrap();
-  session.regenerate_id();
-  session.insert("user_id", user.id)?;
-  Ok(Response::json(serde_json::json!({
+  req.session().regenerate_id();
+  req.session().insert("user_id", user.id)?;
+  Ok(Response::json_ok(serde_json::json!({
     "status": "logged_in",
     "username": user.username,
   })))
 }
 
 async fn mint_token(req: &mut Request, state: &AppState) -> desirable::Result<Response> {
-  let credentials: Credentials = req.body_json().await?;
+  let credentials: Credentials = req.json().await?;
   if !valid_credentials(&credentials) {
     return Ok(
       Response::builder()
         .status(desirable::http::StatusCode::BAD_REQUEST)
-        .json(serde_json::json!({"error": "invalid credentials"})),
+        .json(serde_json::json!({"error": "invalid credentials"}))
+        .unwrap(),
     );
   }
   let user = sqlx::query_as::<_, UserRecord>(
@@ -533,7 +555,7 @@ async fn mint_token(req: &mut Request, state: &AppState) -> desirable::Result<Re
     &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
   )
   .map_err(server_error)?;
-  Ok(Response::json(&TokenResponse {
+  Ok(Response::json_ok(&TokenResponse {
     access_token: token,
     token_type: "Bearer",
     expires_in: JWT_TTL_SECS,
@@ -600,7 +622,7 @@ async fn load_identity(pool: &PgPool, user_id: i64) -> AnyResult<Option<Authenti
 
 fn identity_response(req: &Request) -> Response {
   match req.extensions().get::<AuthenticatedUser>() {
-    Some(user) => Response::json(serde_json::json!({
+    Some(user) => Response::json_ok(serde_json::json!({
       "id": user.id,
       "username": user.username,
       "permissions": user.permissions,
@@ -613,6 +635,7 @@ fn unauthorized(message: &str) -> Response {
   Response::builder()
     .status(desirable::http::StatusCode::UNAUTHORIZED)
     .json(serde_json::json!({"error": message}))
+    .unwrap()
 }
 
 fn server_error(error: impl Into<anyhow::Error>) -> desirable::Error {
@@ -632,7 +655,7 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 #[async_trait::async_trait]
 impl Middleware for SessionAuthentication {
   async fn handle(&self, req: Request, next: Next<'_>) -> desirable::Result {
-    let user_id = req.session().lock().unwrap().get::<i64>("user_id")?;
+    let user_id = req.session().get::<i64>("user_id")?;
     let Some(user_id) = user_id else {
       return Ok(unauthorized("authentication required"));
     };
@@ -640,7 +663,7 @@ impl Middleware for SessionAuthentication {
       .await
       .map_err(server_error)?
     else {
-      req.session().lock().unwrap().destroy();
+      req.session().destroy();
       return Ok(unauthorized("authentication required"));
     };
     let mut req = req;
@@ -696,7 +719,8 @@ impl Middleware for RequirePermission {
       return Ok(
         Response::builder()
           .status(desirable::http::StatusCode::FORBIDDEN)
-          .json(serde_json::json!({"error": "permission denied"})),
+          .json(serde_json::json!({"error": "permission denied"}))
+          .unwrap(),
       );
     }
     next.run(req).await

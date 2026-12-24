@@ -1,5 +1,7 @@
 # desirable v1.2.0：来自真实使用反馈的 6 个 DX 打磨
 
+> **Historical:** This release note covers 1.2.0 and its APIs. See [README.md](../../README.md) and [docs/upgrading.md](../upgrading.md) for the current API.
+
 > 一个好框架的升级，不该是新功能堆砌，而是消除那些让你日常皱眉的小摩擦。
 
 ---

@@ -89,10 +89,24 @@ from `conn.context().shutdown()`.
 Heartbeat, idle timeout, connection metrics and the HTTP/1.1 or HTTP/2 test
 clients are opt-in additions.
 
+## Upgrade behavior in 7.0
+
+7.0 is a breaking cleanup release. It makes response status explicit
+(`Response::json(status, payload)` / `json_ok`), replaces registration-order
+`Router::route_layer` with `Router::scope`, renames JSON request parsing to
+`Request::json`, turns `SessionHandle` into a direct facade, wraps optional
+dependency errors behind framework types, and makes the default error renderer
+use `Error::public_message()`. Follow the [7.0 migration guide](migration-7.md)
+for the complete old-to-new mapping before upgrading from 6.x. Session cookie
+format, router precedence and default server behavior other than documented
+4xx bodies and replaceable global error rendering are unchanged.
+
 ## Major-version migrations
 
 The repository keeps detailed guides for breaking releases:
 
+- [Desirable 6.x to 7.0](migration-7.md) corrects misleading APIs and removes
+  compatibility layers.
 - [Desirable 5.x to 6.0](migration-6.md) unifies fail-closed session storage.
 - [Desirable 4.x to 5.0](migration-5.md) replaces the public route parameter
   type with `desirable::Params`.

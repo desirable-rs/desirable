@@ -1,3 +1,4 @@
+use desirable::http::StatusCode;
 use desirable::{Cors, Request, Response, Router, header, test::TestServer};
 
 const JSON: &str = "application/json";
@@ -5,9 +6,9 @@ const HTML: &str = "text/html; charset=utf-8";
 
 async fn page(req: Request) -> desirable::Result {
   let response = match req.preferred_media_type(&[JSON, HTML]) {
-    Some(JSON) => Response::json(serde_json::json!({"title":"hello"})),
+    Some(JSON) => Response::json_ok(serde_json::json!({"title":"hello"})),
     Some(HTML) => Response::html("<h1>hello</h1>"),
-    _ => Response::with_status(406, "no representation".into())?,
+    _ => Response::status_text(StatusCode::NOT_ACCEPTABLE, "no representation"),
   };
   Ok(response.vary(header::ACCEPT))
 }
@@ -63,7 +64,7 @@ async fn cors_preserves_vary_on_not_modified_and_wildcard() {
   app.with(Cors::new().allow_origins(["https://site.test"]));
   app.get("/cached", |_| async {
     Response::builder()
-      .status_u16(304)
+      .status(StatusCode::NOT_MODIFIED)
       .body("")
       .unwrap()
       .vary(header::ACCEPT)

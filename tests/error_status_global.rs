@@ -15,6 +15,7 @@ async fn global_error_renderer_reads_with_status() {
         "error": err.to_string(),
         "status": err.status().as_u16(),
       }))
+      .unwrap()
   });
 
   let mut app = Router::new();
@@ -28,4 +29,16 @@ async fn global_error_renderer_reads_with_status() {
     res.json::<serde_json::Value>(),
     serde_json::json!({ "error": "email taken", "status": 409 })
   );
+
+  // A later setter replaces the process-wide renderer; clearing restores
+  // the default client-safe policy.
+  desirable::set_error_handler(|err| Response::status_text(err.status(), "replaced"));
+  let res = client.get("/conflict").await;
+  assert_eq!(res.status(), StatusCode::CONFLICT);
+  assert_eq!(res.text(), "replaced");
+
+  desirable::clear_error_handler();
+  let res = client.get("/conflict").await;
+  assert_eq!(res.status(), StatusCode::CONFLICT);
+  assert_eq!(res.text(), "email taken");
 }

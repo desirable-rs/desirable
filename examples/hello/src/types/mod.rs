@@ -38,7 +38,7 @@ where
   T: Serialize,
 {
   fn into_response(self) -> Result {
-    Ok(Response::json::<Resp<T>>(self))
+    Ok(Response::json_ok::<Resp<T>>(self))
   }
 }
 

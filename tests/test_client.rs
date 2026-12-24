@@ -82,8 +82,8 @@ async fn test_client_serves_requests_without_a_socket() {
   let mut app = Router::new();
   app.get("/hello", |_| async { "hi" });
   app.post("/echo", |mut req: Request| async move {
-    let body: serde_json::Value = req.body().await?;
-    Ok::<_, Error>(Response::json(body))
+    let body: serde_json::Value = req.json().await?;
+    Ok::<_, Error>(Response::json_ok(body))
   });
   app.get("/hdr", |req: Request| async move {
     req
@@ -303,8 +303,8 @@ async fn test_client_clones_share_the_cookie_jar() {
 async fn test_client_enforces_the_server_body_limit() {
   let mut app = Router::new();
   app.post("/echo", |mut req: Request| async move {
-    let body: serde_json::Value = req.body().await?;
-    Ok::<_, Error>(Response::json(body))
+    let body: serde_json::Value = req.json().await?;
+    Ok::<_, Error>(Response::json_ok(body))
   });
   let client = TestClient::new(app);
 

@@ -145,15 +145,15 @@ impl TestWebSocket {
   pub async fn send(
     &mut self,
     message: crate::websocket::Message,
-  ) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
-    self.inner.send(message).await
+  ) -> std::result::Result<(), crate::WebSocketError> {
+    self.inner.send(message).await.map_err(Into::into)
   }
 
   /// Sends a UTF-8 text message.
   pub async fn send_text(
     &mut self,
     text: impl Into<String>,
-  ) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+  ) -> std::result::Result<(), crate::WebSocketError> {
     self
       .send(crate::websocket::Message::text(text.into()))
       .await
@@ -162,14 +162,17 @@ impl TestWebSocket {
   /// Receives the next message. `None` means the stream ended.
   pub async fn recv(
     &mut self,
-  ) -> Option<std::result::Result<crate::websocket::Message, tokio_tungstenite::tungstenite::Error>>
-  {
-    self.inner.next().await
+  ) -> Option<std::result::Result<crate::websocket::Message, crate::WebSocketError>> {
+    self
+      .inner
+      .next()
+      .await
+      .map(|result| result.map_err(Into::into))
   }
 
   /// Initiates a normal client close handshake.
-  pub async fn close(&mut self) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
-    self.inner.close(None).await
+  pub async fn close(&mut self) -> std::result::Result<(), crate::WebSocketError> {
+    self.inner.close(None).await.map_err(Into::into)
   }
 
   /// Sends a Close frame with an explicit code and reason.
@@ -177,7 +180,7 @@ impl TestWebSocket {
     &mut self,
     code: crate::websocket::CloseCode,
     reason: impl Into<String>,
-  ) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+  ) -> std::result::Result<(), crate::WebSocketError> {
     self
       .send(crate::websocket::Message::Close(Some(
         crate::websocket::CloseFrame {
@@ -198,6 +201,131 @@ pub struct TestServer {
   shutdown: CancellationToken,
   task: tokio::task::JoinHandle<crate::Result<()>>,
   cookies: Mutex<Jar>,
+}
+
+macro_rules! test_request_verbs {
+  () => {
+    /// Sends a GET and returns the response.
+    pub async fn get(&self, path: &str) -> TestResponse {
+      self.request("GET", path, None).await
+    }
+
+    /// Sends a POST with a body and returns the response.
+    pub async fn post(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+      self.request("POST", path, Some(body.into())).await
+    }
+
+    /// Sends a PUT with a body and returns the response.
+    pub async fn put(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+      self.request("PUT", path, Some(body.into())).await
+    }
+
+    /// Sends a PATCH with a body and returns the response.
+    pub async fn patch(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+      self.request("PATCH", path, Some(body.into())).await
+    }
+
+    /// Sends a bodyless DELETE and returns the response.
+    ///
+    /// Use [`Self::request`] when the endpoint needs a DELETE body.
+    pub async fn delete(&self, path: &str) -> TestResponse {
+      self.request("DELETE", path, None).await
+    }
+
+    /// Sends a bodyless HEAD and returns the response.
+    pub async fn head(&self, path: &str) -> TestResponse {
+      self.request("HEAD", path, None).await
+    }
+
+    /// Sends `method` to `path` with an optional body and returns the
+    /// response.
+    pub async fn request(&self, method: &str, path: &str, body: Option<Bytes>) -> TestResponse {
+      self.request_with(method, path, &[], body).await
+    }
+
+    /// Like [`Self::request`], but sends extra headers — cookies,
+    /// authorization, content types, and so on. When the cookie jar is enabled
+    /// and `headers` carries no `Cookie` header, the stored cookies are sent.
+    pub async fn request_with(
+      &self,
+      method: &str,
+      path: &str,
+      headers: &[(&str, &str)],
+      body: Option<Bytes>,
+    ) -> TestResponse {
+      let has_body = body.is_some();
+      self
+        .exchange(
+          method,
+          path,
+          headers,
+          crate::Body::full(body.unwrap_or_default()),
+          has_body,
+        )
+        .await
+    }
+
+    /// Sends a POST with an `application/x-www-form-urlencoded` body.
+    pub async fn post_form(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
+      self
+        .request_with(
+          "POST",
+          path,
+          &[("content-type", "application/x-www-form-urlencoded")],
+          Some(body.into()),
+        )
+        .await
+    }
+
+    /// Sends `method` with an `application/x-www-form-urlencoded` body.
+    pub async fn request_form(
+      &self,
+      method: &str,
+      path: &str,
+      body: impl Into<Bytes>,
+    ) -> TestResponse {
+      self
+        .request_with(
+          method,
+          path,
+          &[("content-type", "application/x-www-form-urlencoded")],
+          Some(body.into()),
+        )
+        .await
+    }
+
+    /// Sends a POST with a [`MultipartBody`] form and the matching
+    /// `Content-Type` header (including its boundary).
+    pub async fn post_multipart(&self, path: &str, form: &MultipartBody) -> TestResponse {
+      let content_type = form.content_type();
+      self
+        .request_with(
+          "POST",
+          path,
+          &[("content-type", content_type.as_str())],
+          Some(form.body()),
+        )
+        .await
+    }
+
+    /// Sends `method` with a [`MultipartBody`] form.
+    pub async fn request_multipart(
+      &self,
+      method: &str,
+      path: &str,
+      form: &MultipartBody,
+    ) -> TestResponse {
+      let content_type = form.content_type();
+      self
+        .request_with(
+          method,
+          path,
+          &[("content-type", content_type.as_str())],
+          Some(form.body()),
+        )
+        .await
+    }
+  };
 }
 
 impl TestServer {
@@ -393,127 +521,7 @@ impl TestServer {
     format!("http://{}{}", self.addr, path)
   }
 
-  /// Sends a GET and returns the response.
-  pub async fn get(&self, path: &str) -> TestResponse {
-    self.request("GET", path, None).await
-  }
-
-  /// Sends a POST with a body and returns the response.
-  pub async fn post(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
-    self.request("POST", path, Some(body.into())).await
-  }
-
-  /// Sends a PUT with a body and returns the response.
-  pub async fn put(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
-    self.request("PUT", path, Some(body.into())).await
-  }
-
-  /// Sends a PATCH with a body and returns the response.
-  pub async fn patch(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
-    self.request("PATCH", path, Some(body.into())).await
-  }
-
-  /// Sends a bodyless DELETE and returns the response.
-  ///
-  /// Use [`TestServer::request`] when the endpoint needs a DELETE body.
-  pub async fn delete(&self, path: &str) -> TestResponse {
-    self.request("DELETE", path, None).await
-  }
-
-  /// Sends a bodyless HEAD and returns the response.
-  pub async fn head(&self, path: &str) -> TestResponse {
-    self.request("HEAD", path, None).await
-  }
-
-  /// Sends `method` to `path` with an optional body and returns the
-  /// response. Each call opens its own connection (no keep-alive bookkeeping
-  /// in tests).
-  pub async fn request(&self, method: &str, path: &str, body: Option<Bytes>) -> TestResponse {
-    self.request_with(method, path, &[], body).await
-  }
-
-  /// Like [`TestServer::request`], but sends extra headers — cookies,
-  /// authorization, content types, and so on. When the cookie jar is enabled
-  /// and `headers` carries no `Cookie` header, the stored cookies are sent.
-  pub async fn request_with(
-    &self,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<Bytes>,
-  ) -> TestResponse {
-    let has_body = body.is_some();
-    self
-      .exchange(
-        method,
-        path,
-        headers,
-        crate::Body::full(body.unwrap_or_default()),
-        has_body,
-      )
-      .await
-  }
-
-  /// Sends a POST with an `application/x-www-form-urlencoded` body.
-  pub async fn post_form(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
-    self
-      .request_with(
-        "POST",
-        path,
-        &[("content-type", "application/x-www-form-urlencoded")],
-        Some(body.into()),
-      )
-      .await
-  }
-
-  /// Sends `method` with an `application/x-www-form-urlencoded` body.
-  pub async fn request_form(
-    &self,
-    method: &str,
-    path: &str,
-    body: impl Into<Bytes>,
-  ) -> TestResponse {
-    self
-      .request_with(
-        method,
-        path,
-        &[("content-type", "application/x-www-form-urlencoded")],
-        Some(body.into()),
-      )
-      .await
-  }
-
-  /// Sends a POST with a [`MultipartBody`] form and the matching
-  /// `Content-Type` header (including its boundary).
-  pub async fn post_multipart(&self, path: &str, form: &MultipartBody) -> TestResponse {
-    let content_type = form.content_type();
-    self
-      .request_with(
-        "POST",
-        path,
-        &[("content-type", content_type.as_str())],
-        Some(form.body()),
-      )
-      .await
-  }
-
-  /// Sends `method` with a [`MultipartBody`] form.
-  pub async fn request_multipart(
-    &self,
-    method: &str,
-    path: &str,
-    form: &MultipartBody,
-  ) -> TestResponse {
-    let content_type = form.content_type();
-    self
-      .request_with(
-        method,
-        path,
-        &[("content-type", content_type.as_str())],
-        Some(form.body()),
-      )
-      .await
-  }
+  test_request_verbs!();
 
   /// Like [`TestServer::request_with`], but with a streamed request body.
   ///
@@ -688,38 +696,6 @@ impl TestClient {
     self
   }
 
-  /// Sends a POST with an `application/x-www-form-urlencoded` body.
-  ///
-  /// The body is the exact bytes supplied; set the content type header with
-  /// [`TestClient::request_with`] if the endpoint checks it.
-  pub async fn post_form(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
-    self
-      .request_with(
-        "POST",
-        path,
-        &[("content-type", "application/x-www-form-urlencoded")],
-        Some(body.into()),
-      )
-      .await
-  }
-
-  /// Sends `method` with an `application/x-www-form-urlencoded` body.
-  pub async fn request_form(
-    &self,
-    method: &str,
-    path: &str,
-    body: impl Into<Bytes>,
-  ) -> TestResponse {
-    self
-      .request_with(
-        method,
-        path,
-        &[("content-type", "application/x-www-form-urlencoded")],
-        Some(body.into()),
-      )
-      .await
-  }
-
   /// Sets the request-body limit the in-memory server path enforces
   /// (default: 2 MiB, the server default).
   #[must_use]
@@ -788,97 +764,7 @@ impl TestClient {
       .clear();
   }
 
-  /// Sends a GET and returns the response.
-  pub async fn get(&self, path: &str) -> TestResponse {
-    self.request("GET", path, None).await
-  }
-
-  /// Sends a POST with a body and returns the response.
-  pub async fn post(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
-    self.request("POST", path, Some(body.into())).await
-  }
-
-  /// Sends a PUT with a body and returns the response.
-  pub async fn put(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
-    self.request("PUT", path, Some(body.into())).await
-  }
-
-  /// Sends a PATCH with a body and returns the response.
-  pub async fn patch(&self, path: &str, body: impl Into<Bytes>) -> TestResponse {
-    self.request("PATCH", path, Some(body.into())).await
-  }
-
-  /// Sends a bodyless DELETE and returns the response.
-  ///
-  /// Use [`TestClient::request`] when the endpoint needs a DELETE body.
-  pub async fn delete(&self, path: &str) -> TestResponse {
-    self.request("DELETE", path, None).await
-  }
-
-  /// Sends a bodyless HEAD and returns the response.
-  pub async fn head(&self, path: &str) -> TestResponse {
-    self.request("HEAD", path, None).await
-  }
-
-  /// Sends `method` to `path` with an optional body and returns the
-  /// response. Each call opens its own in-memory connection.
-  pub async fn request(&self, method: &str, path: &str, body: Option<Bytes>) -> TestResponse {
-    self.request_with(method, path, &[], body).await
-  }
-
-  /// Like [`TestClient::request`], but sends extra headers. When the cookie
-  /// jar is enabled and `headers` carries no `Cookie` header, the stored
-  /// cookies are sent.
-  pub async fn request_with(
-    &self,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<Bytes>,
-  ) -> TestResponse {
-    let has_body = body.is_some();
-    self
-      .exchange(
-        method,
-        path,
-        headers,
-        crate::Body::full(body.unwrap_or_default()),
-        has_body,
-      )
-      .await
-  }
-
-  /// Sends a POST with a [`MultipartBody`] form and the matching
-  /// `Content-Type` header (including its boundary).
-  pub async fn post_multipart(&self, path: &str, form: &MultipartBody) -> TestResponse {
-    let content_type = form.content_type();
-    self
-      .request_with(
-        "POST",
-        path,
-        &[("content-type", content_type.as_str())],
-        Some(form.body()),
-      )
-      .await
-  }
-
-  /// Sends `method` with a [`MultipartBody`] form.
-  pub async fn request_multipart(
-    &self,
-    method: &str,
-    path: &str,
-    form: &MultipartBody,
-  ) -> TestResponse {
-    let content_type = form.content_type();
-    self
-      .request_with(
-        method,
-        path,
-        &[("content-type", content_type.as_str())],
-        Some(form.body()),
-      )
-      .await
-  }
+  test_request_verbs!();
 
   /// Like [`TestClient::request_with`], but with a streamed request body;
   /// see [`TestServer::request_stream`].
@@ -1388,8 +1274,8 @@ mod tests {
 
     let mut app = Router::new();
     app.post("/echo", |mut req: crate::Request| async move {
-      let value: serde_json::Value = req.body().await?;
-      Ok::<_, crate::Error>(crate::Response::json(value))
+      let value: serde_json::Value = req.json().await?;
+      Ok::<_, crate::Error>(crate::Response::json_ok(value))
     });
 
     let server = TestServer::spawn(app).await;

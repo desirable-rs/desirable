@@ -1,5 +1,4 @@
-use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tracing::debug;
 
@@ -9,14 +8,14 @@ use crate::{Middleware, Next, Request, Result};
 /// A cloneable handle to the request's session, shared between the
 /// [`SessionLayer`] middleware and handlers.
 ///
-/// `SessionHandle` dereferences to [`Mutex<Session>`], so all [`Session`]
-/// methods are available after `lock()`:
+/// The handle exposes [`Session`] methods directly and locks internally. A
+/// poisoned lock is recovered rather than panicking the request.
 ///
 /// ```rust
 /// # use desirable::{Request, Result};
 /// # async fn handler(req: Request) -> Result {
-/// req.session().lock().unwrap().insert("user_id", 42)?;
-/// let uid: Option<i32> = req.session().lock().unwrap().get("user_id")?;
+/// req.session().insert("user_id", 42)?;
+/// let uid: Option<i32> = req.session().get("user_id")?;
 /// # let _ = uid;
 /// # Ok("".into())
 /// # }
@@ -30,18 +29,95 @@ impl SessionHandle {
     Self(Arc::new(Mutex::new(session)))
   }
 
+  fn lock(&self) -> MutexGuard<'_, Session> {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
+
+  /// Runs `f` with a mutable view of the session.
+  pub fn with<R>(&self, f: impl FnOnce(&mut Session) -> R) -> R {
+    f(&mut self.lock())
+  }
+
+  /// Returns the session ID.
+  pub fn id(&self) -> String {
+    self.lock().id().to_owned()
+  }
+
+  /// Returns the number of keys stored in the session.
+  pub fn len(&self) -> usize {
+    self.lock().len()
+  }
+
+  /// Returns `true` when the session has no keys.
+  pub fn is_empty(&self) -> bool {
+    self.lock().is_empty()
+  }
+
+  /// Returns `true` when `key` is present in the session.
+  pub fn contains_key(&self, key: &str) -> bool {
+    self.lock().contains_key(key)
+  }
+
   /// Returns `true` when the session has pending changes that the
   /// [`SessionLayer`] will persist via `Set-Cookie`.
   pub fn is_modified(&self) -> bool {
-    self.0.lock().expect("session mutex poisoned").is_modified()
+    self.lock().is_modified()
   }
-}
 
-impl Deref for SessionHandle {
-  type Target = Mutex<Session>;
+  /// Returns `true` after [`Self::destroy`] was called.
+  pub fn is_destroyed(&self) -> bool {
+    self.lock().is_destroyed()
+  }
 
-  fn deref(&self) -> &Self::Target {
-    &self.0
+  /// Retrieves and deserializes a value from the session.
+  pub fn get<T>(&self, key: &str) -> Result<Option<T>>
+  where
+    T: for<'de> serde::de::Deserialize<'de>,
+  {
+    self.lock().get(key)
+  }
+
+  /// Serializes and inserts a value into the session.
+  pub fn insert<T>(&self, key: &str, value: T) -> Result<()>
+  where
+    T: serde::Serialize,
+  {
+    self.lock().insert(key, value)
+  }
+
+  /// Removes and deserializes a value from the session.
+  pub fn remove<T>(&self, key: &str) -> Result<Option<T>>
+  where
+    T: for<'de> serde::de::Deserialize<'de>,
+  {
+    self.lock().remove(key)
+  }
+
+  /// Clears all data from the session.
+  pub fn clear(&self) {
+    self.lock().clear();
+  }
+
+  /// Marks the session as destroyed so the layer sends a deletion cookie.
+  pub fn destroy(&self) {
+    self.lock().destroy();
+  }
+
+  /// Replaces the session ID (for example after login).
+  pub fn regenerate_id(&self) {
+    self.lock().regenerate_id();
+  }
+
+  /// Updates the session's access timestamp.
+  pub fn touch(&self) {
+    self.lock().touch();
+  }
+
+  pub(crate) fn shared(&self) -> Arc<Mutex<Session>> {
+    Arc::clone(&self.0)
   }
 }
 
@@ -74,7 +150,7 @@ impl Deref for SessionHandle {
 /// let mut app = Router::new();
 /// app.with(SessionLayer::new(manager));
 /// app.post("/login", |req: Request| async move {
-///   req.session().lock().unwrap().insert("user_id", 42)?;
+///   req.session().insert("user_id", 42)?;
 ///   Ok::<_, desirable::Error>(desirable::Response::builder().text("logged in")?)
 /// });
 /// # }
@@ -99,7 +175,7 @@ impl Middleware for SessionLayer {
     // borrowing, so no per-request allocation happens here. The ID the
     // request arrived with is remembered so a handler-side
     // `Session::regenerate_id()` (session-fixation defense) can revoke it.
-    let loaded = match self.manager.get_cookie_value_str(req.inner.headers()) {
+    let loaded = match self.manager.get_cookie_value_str(req.hyper().headers()) {
       Some(cookie) => match self.manager.read_session(cookie).await {
         Ok(session) => session,
         Err(err) if matches!(err, crate::Error::Session(SessionError::Backend(_))) => {
@@ -118,7 +194,7 @@ impl Middleware for SessionLayer {
 
     // Share the session with handlers; keep our own clone to persist after.
     let handle = SessionHandle::new(session);
-    let persist = Arc::clone(&handle.0);
+    let persist = handle.shared();
     req.extensions_mut().insert(handle);
 
     let mut response = next.run(req).await;
@@ -133,7 +209,9 @@ impl Middleware for SessionLayer {
       return response;
     };
     let snapshot = {
-      let session = persist.lock().expect("session mutex poisoned");
+      let session = persist
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
       if !session.is_modified() && !session.is_destroyed() && !renew {
         return response;
       }
@@ -166,9 +244,23 @@ mod tests {
   fn test_session_handle_shares_state() {
     let handle = SessionHandle::new(Session::new(crate::session::SessionData::new()));
     let clone = handle.clone();
-    handle.lock().unwrap().insert("k", 1).unwrap();
-    let v: Option<i32> = clone.lock().unwrap().get("k").unwrap();
+    handle.insert("k", 1).unwrap();
+    let v: Option<i32> = clone.get("k").unwrap();
     assert_eq!(v, Some(1));
     assert!(clone.is_modified());
+  }
+
+  #[test]
+  fn test_session_handle_recovers_poisoned_lock() {
+    let handle = SessionHandle::new(Session::new(crate::session::SessionData::new()));
+    let poison = handle.clone();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _guard = poison.0.lock().unwrap();
+      panic!("poison the session lock");
+    }));
+    assert!(handle.0.is_poisoned());
+    handle.insert("k", 7).unwrap();
+    let v: Option<i32> = handle.get("k").unwrap();
+    assert_eq!(v, Some(7));
   }
 }

@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default maximum request-body size, enforced when a handler buffers the
-/// body (`Request::body`/`body_json`/`form`). Without a default, one request
+/// body (`Request::json`/`bytes`/`form`). Without a default, one request
 /// with a huge body could buffer the process out of memory.
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -642,7 +642,7 @@ impl Server {
 
   /// Overrides the default request-body limit (2 MiB, see
   /// [`DEFAULT_BODY_LIMIT`]) enforced when a handler buffers the body via
-  /// [`Request::body`](crate::Request::body) / `body_json` / `form`.
+  /// [`Request::json`](crate::Request::json) / [`Request::bytes`](crate::Request::bytes) / [`Request::form`](crate::Request::form).
   /// Exceeding it yields `413 Payload Too Large`.
   ///
   /// An explicit [`BodyLimit`](crate::BodyLimit) middleware takes precedence
@@ -720,8 +720,8 @@ impl Server {
 
   /// Starts the server and serves requests until shutdown signal.
   ///
-  /// Delegates to [`Server::run_graceful`]. Listens for Ctrl+C (SIGINT) —
-  /// and SIGTERM on unix — then drains connections gracefully.
+  /// Listens for Ctrl+C (SIGINT) — and SIGTERM on unix — then drains
+  /// connections gracefully.
   ///
   /// # Arguments
   ///
@@ -731,24 +731,14 @@ impl Server {
   ///
   /// `Ok(())` on normal shutdown, or an error on failure
   pub async fn run(&self, router: Router) -> Result<()> {
-    self.run_graceful(router).await
-  }
-
-  /// Starts the server with graceful shutdown on Ctrl+C (SIGINT) / SIGTERM.
-  ///
-  /// On shutdown the server stops accepting new connections, signals existing
-  /// connections to finish their in-flight requests, and waits (up to the
-  /// configured [`Server::drain_timeout`]) for them to complete.
-  pub async fn run_graceful(&self, router: Router) -> Result<()> {
     self.run_with_shutdown(router, shutdown_signal()).await
   }
 
   /// Starts the server and serves requests until the given `signal` future
   /// resolves, then drains connections gracefully.
   ///
-  /// This is the programmable form of [`Server::run_graceful`]: use it when
-  /// you need to trigger shutdown yourself (tests, orchestration, custom
-  /// signals).
+  /// Use this when you need to trigger shutdown yourself (tests,
+  /// orchestration, custom signals).
   ///
   /// # Arguments
   ///

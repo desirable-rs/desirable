@@ -244,8 +244,8 @@ async fn body_limit_returns_413_for_oversized_bodies() {
   app.with(desirable::BodyLimit::new(16));
   app.with(desirable::Timeout::new(Duration::from_secs(5)));
   app.post("/upload", |mut req: desirable::Request| async move {
-    let data: serde_json::Value = req.body_json().await?;
-    let response: desirable::Response = desirable::Response::json(&data);
+    let data: serde_json::Value = req.json().await?;
+    let response: desirable::Response = desirable::Response::json_ok(&data);
     Ok::<desirable::Response, desirable::Error>(response)
   });
 
@@ -408,6 +408,7 @@ async fn error_handler_renders_custom_responses() {
         "error": err.to_string(),
         "status": err.status().as_u16(),
       }))
+      .unwrap()
   });
 
   let mut app = Router::new();
@@ -449,13 +450,13 @@ async fn session_layer_roundtrip_and_tamper_handling() {
   use desirable::{Request, Result, SessionConfig, SessionLayer, SessionManager};
 
   async fn login(mut req: Request) -> Result {
-    let user: String = req.body_json().await?;
-    req.session().lock().unwrap().insert("user", user)?;
+    let user: String = req.json().await?;
+    req.session().insert("user", user)?;
     Ok::<_, desirable::Error>("ok".into())
   }
 
   async fn whoami(req: Request) -> &'static str {
-    let name: Option<String> = req.session().lock().unwrap().get("user").unwrap();
+    let name: Option<String> = req.session().get("user").unwrap();
     if name.is_some() { "known" } else { "anonymous" }
   }
 
@@ -702,18 +703,18 @@ async fn session_destroy_sends_deletion_cookie() {
   use desirable::{Request, Result, SessionConfig, SessionLayer, SessionManager};
 
   async fn login(mut req: Request) -> Result {
-    let user: String = req.body_json().await?;
-    req.session().lock().unwrap().insert("user", user)?;
+    let user: String = req.json().await?;
+    req.session().insert("user", user)?;
     Ok::<_, desirable::Error>("ok".into())
   }
 
   async fn logout(req: Request) -> Result {
-    req.session().lock().unwrap().destroy();
+    req.session().destroy();
     Ok::<_, desirable::Error>("bye".into())
   }
 
   async fn whoami(req: Request) -> &'static str {
-    let name: Option<String> = req.session().lock().unwrap().get("user").unwrap();
+    let name: Option<String> = req.session().get("user").unwrap();
     if name.is_some() { "known" } else { "anonymous" }
   }
 
@@ -1296,8 +1297,8 @@ async fn symlinked_static_files_are_not_served() {
 async fn malformed_json_body_returns_400_not_500() {
   let mut app = Router::new();
   app.post("/json", |mut req: desirable::Request| async move {
-    let data: serde_json::Value = req.body_json().await?;
-    Ok::<_, desirable::Error>(desirable::Response::json(&data))
+    let data: serde_json::Value = req.json().await?;
+    Ok::<_, desirable::Error>(desirable::Response::json_ok(&data))
   });
 
   let (addr, _server) = spawn_server(app).await;
@@ -1332,8 +1333,8 @@ async fn chunked_oversized_body_returns_413_not_500() {
   app.with(desirable::BodyLimit::new(8));
   app.with(desirable::Timeout::new(Duration::from_secs(5)));
   app.post("/upload", |mut req: desirable::Request| async move {
-    let data: serde_json::Value = req.body_json().await?;
-    Ok::<_, desirable::Error>(desirable::Response::json(&data))
+    let data: serde_json::Value = req.json().await?;
+    Ok::<_, desirable::Error>(desirable::Response::json_ok(&data))
   });
 
   let (addr, _server) = spawn_server(app).await;

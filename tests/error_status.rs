@@ -52,6 +52,7 @@ async fn router_error_handler_reads_status_and_message() {
         "error": err.to_string(),
         "status": err.status().as_u16(),
       }))
+      .unwrap()
   });
   app.get("/conflict", |_| async {
     Err::<&'static str, Error>(Error::with_status(StatusCode::CONFLICT, "email taken"))
@@ -118,6 +119,7 @@ async fn nested_public_json_messages_preserve_status_and_hide_diagnostics() {
     Response::builder()
       .status(err.status())
       .json(serde_json::json!({"error": err.public_message()}))
+      .unwrap()
   });
   child.get("/items/:id", |req: Request| async move {
     let id = req.param::<u32>("id")?;

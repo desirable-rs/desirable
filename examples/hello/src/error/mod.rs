@@ -4,7 +4,10 @@ use desirable::Result;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-#[expect(clippy::enum_variant_names, reason = "variant names read naturally at call sites")]
+#[expect(
+  clippy::enum_variant_names,
+  reason = "variant names read naturally at call sites"
+)]
 pub enum Error {
   #[error("hyper error")]
   DesirableError(#[from] desirable::Error),
@@ -17,6 +20,9 @@ pub enum Error {
 impl IntoResponse for Error {
   fn into_response(self) -> Result {
     let val = self.to_string();
-    Response::with_status(500, val)
+    Ok(Response::text(
+      desirable::http::StatusCode::INTERNAL_SERVER_ERROR,
+      val,
+    ))
   }
 }

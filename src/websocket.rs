@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::error::Error as WsError;
+use tokio_tungstenite::tungstenite::error::Error as TungsteniteError;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_util::sync::CancellationToken;
@@ -86,6 +86,67 @@ impl WebSocketTrySendError {
   pub fn into_message(self) -> Message {
     match self {
       Self::Full(message) | Self::Closed(message) => message,
+    }
+  }
+}
+
+/// An error from a WebSocket connection operation.
+///
+/// Framework-owned so applications do not need to depend on the underlying
+/// WebSocket implementation. Errors are mapped from the transport layer;
+/// `is_closed`, `is_timeout`, and `is_capacity` cover the common cases.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WebSocketError {
+  /// The connection is closed or closing.
+  #[error("websocket connection closed")]
+  Closed,
+  /// A send, receive, or close operation timed out.
+  #[error("websocket operation timed out")]
+  Timeout,
+  /// A message or frame exceeded the configured size/capacity limit.
+  #[error("websocket capacity limit exceeded")]
+  Capacity,
+  /// A protocol violation or invalid frame.
+  #[error("websocket protocol error: {0}")]
+  Protocol(String),
+  /// An underlying transport I/O error.
+  #[error("websocket I/O error: {0}")]
+  Io(#[from] io::Error),
+  /// Any other WebSocket error.
+  #[error("websocket error: {0}")]
+  Other(String),
+}
+
+impl WebSocketError {
+  /// Returns `true` when the connection is closed or closing.
+  #[must_use]
+  pub fn is_closed(&self) -> bool {
+    matches!(self, Self::Closed)
+  }
+
+  /// Returns `true` when the operation timed out.
+  #[must_use]
+  pub fn is_timeout(&self) -> bool {
+    matches!(self, Self::Timeout)
+  }
+
+  /// Returns `true` when a size or capacity limit was exceeded.
+  #[must_use]
+  pub fn is_capacity(&self) -> bool {
+    matches!(self, Self::Capacity)
+  }
+}
+
+impl From<TungsteniteError> for WebSocketError {
+  fn from(err: TungsteniteError) -> Self {
+    match err {
+      TungsteniteError::ConnectionClosed | TungsteniteError::AlreadyClosed => Self::Closed,
+      TungsteniteError::Io(error) if error.kind() == io::ErrorKind::TimedOut => Self::Timeout,
+      TungsteniteError::Io(error) => Self::Io(error),
+      TungsteniteError::Capacity(_) => Self::Capacity,
+      TungsteniteError::Protocol(error) => Self::Protocol(error.to_string()),
+      other => Self::Other(other.to_string()),
     }
   }
 }
@@ -450,8 +511,8 @@ impl HandshakeSnapshot {
     Self {
       method: req.method().clone(),
       uri: req.uri().clone(),
-      headers: req.inner.headers().clone(),
-      params: req.params.clone(),
+      headers: req.hyper().headers().clone(),
+      params: req.params().clone(),
       state: req.extensions().get::<StateLayer>().cloned(),
       extensions: CapturedExtensions::capture(req.extensions(), captures),
     }
@@ -984,21 +1045,15 @@ fn data_len(message: &Message) -> Option<usize> {
   (message.is_text() || message.is_binary()).then(|| message.len())
 }
 
-fn closed_error() -> WsError {
-  WsError::Io(io::Error::new(
-    io::ErrorKind::BrokenPipe,
-    "websocket connection is closing",
-  ))
+fn closed_error() -> WebSocketError {
+  WebSocketError::Closed
 }
 
-fn send_timeout_error() -> WsError {
-  WsError::Io(io::Error::new(
-    io::ErrorKind::TimedOut,
-    "websocket send timed out",
-  ))
+fn send_timeout_error() -> WebSocketError {
+  WebSocketError::Timeout
 }
 
-type OutboundResult = std::result::Result<(), WsError>;
+type OutboundResult = std::result::Result<(), WebSocketError>;
 
 enum OutboundCommand {
   Send {
@@ -1311,7 +1366,7 @@ impl ConnectionState {
     code: CloseCode,
     reason: impl Into<String>,
     close_reason: WebSocketCloseReason,
-  ) -> std::result::Result<(), WsError> {
+  ) -> std::result::Result<(), WebSocketError> {
     if !self.claim_close() {
       return Ok(());
     }
@@ -1407,7 +1462,13 @@ async fn process_outbound_command(
       response,
     } => {
       let bytes = data_len(&message);
-      let result = run_outbound_write(sink.send(message), deadline, fallback, state).await;
+      let result = run_outbound_write(
+        async { sink.send(message).await.map_err(WebSocketError::from) },
+        deadline,
+        fallback,
+        state,
+      )
+      .await;
       let failed = result.is_err();
       if result.is_ok()
         && let Some(bytes) = bytes
@@ -1427,7 +1488,13 @@ async fn process_outbound_command(
       true
     }
     OutboundCommand::Flush { response } => {
-      let result = run_outbound_write(sink.flush(), None, fallback, state).await;
+      let result = run_outbound_write(
+        async { sink.flush().await.map_err(WebSocketError::from) },
+        None,
+        fallback,
+        state,
+      )
+      .await;
       let failed = result.is_err();
       let _ = response.send(result);
       if failed {
@@ -1439,7 +1506,13 @@ async fn process_outbound_command(
       true
     }
     OutboundCommand::Close { response } => {
-      let result = run_outbound_write(sink.close(), None, fallback, state).await;
+      let result = run_outbound_write(
+        async { sink.close().await.map_err(WebSocketError::from) },
+        None,
+        fallback,
+        state,
+      )
+      .await;
       let failed = result.is_err();
       let _ = response.send(result);
       if failed {
@@ -1517,12 +1590,15 @@ impl WebSocketSender {
   }
 
   /// Send and flush a frame, returning any transport or protocol error.
-  pub async fn send(&mut self, message: Message) -> std::result::Result<(), WsError> {
+  pub async fn send(&mut self, message: Message) -> std::result::Result<(), WebSocketError> {
     send_message(&self.state, message).await
   }
 
   /// Send a UTF-8 text frame.
-  pub async fn send_text(&mut self, text: impl Into<String>) -> std::result::Result<(), WsError> {
+  pub async fn send_text(
+    &mut self,
+    text: impl Into<String>,
+  ) -> std::result::Result<(), WebSocketError> {
     self.send(Message::from(text.into())).await
   }
 
@@ -1544,17 +1620,23 @@ impl WebSocketSender {
   }
 
   /// Send a Ping control frame.
-  pub async fn ping(&mut self, payload: impl Into<Vec<u8>>) -> std::result::Result<(), WsError> {
+  pub async fn ping(
+    &mut self,
+    payload: impl Into<Vec<u8>>,
+  ) -> std::result::Result<(), WebSocketError> {
     self.send(Message::Ping(payload.into().into())).await
   }
 
   /// Send an unsolicited Pong control frame.
-  pub async fn pong(&mut self, payload: impl Into<Vec<u8>>) -> std::result::Result<(), WsError> {
+  pub async fn pong(
+    &mut self,
+    payload: impl Into<Vec<u8>>,
+  ) -> std::result::Result<(), WebSocketError> {
     self.send(Message::Pong(payload.into().into())).await
   }
 
   /// Initiate a close handshake.
-  pub async fn close(&mut self) -> std::result::Result<(), WsError> {
+  pub async fn close(&mut self) -> std::result::Result<(), WebSocketError> {
     self.state.close_transport().await
   }
 
@@ -1565,7 +1647,7 @@ impl WebSocketSender {
     &mut self,
     code: CloseCode,
     reason: impl Into<String>,
-  ) -> std::result::Result<(), WsError> {
+  ) -> std::result::Result<(), WebSocketError> {
     self
       .state
       .send_close_message(close_message(code, reason))
@@ -1597,7 +1679,7 @@ impl WebSocketReceiver {
   /// On overflow this sends close code `1009`. Configured heartbeat, idle
   /// timeout and drain handling run while this future is polled. Locally
   /// initiated idle and drain closures return `None`.
-  pub async fn recv(&mut self) -> Option<std::result::Result<Message, WsError>> {
+  pub async fn recv(&mut self) -> Option<std::result::Result<Message, WebSocketError>> {
     recv_next(&mut self.stream, &self.state).await
   }
 }
@@ -1648,20 +1730,23 @@ impl WebSocketConn {
   /// connection.
   ///
   /// An incoming message above the connection's [`WebSocketLimits`] is
-  /// reported as `Err(WsError::Capacity(..))`. Before returning that error,
+  /// reported as `Err(WebSocketError::Capacity)`. Before returning that error,
   /// the connection is closed with `1009 Message Too Big`, so the peer learns
   /// why instead of seeing the socket drop.
-  pub async fn recv(&mut self) -> Option<std::result::Result<Message, WsError>> {
+  pub async fn recv(&mut self) -> Option<std::result::Result<Message, WebSocketError>> {
     recv_next(&mut self.stream, &self.state).await
   }
 
   /// Sends a message.
-  pub async fn send(&mut self, message: Message) -> std::result::Result<(), WsError> {
+  pub async fn send(&mut self, message: Message) -> std::result::Result<(), WebSocketError> {
     send_message(&self.state, message).await
   }
 
   /// Sends a text message.
-  pub async fn send_text(&mut self, text: impl Into<String>) -> std::result::Result<(), WsError> {
+  pub async fn send_text(
+    &mut self,
+    text: impl Into<String>,
+  ) -> std::result::Result<(), WebSocketError> {
     self.send(Message::from(text.into())).await
   }
 
@@ -1683,12 +1768,18 @@ impl WebSocketConn {
   }
 
   /// Send a Ping control frame.
-  pub async fn ping(&mut self, payload: impl Into<Vec<u8>>) -> std::result::Result<(), WsError> {
+  pub async fn ping(
+    &mut self,
+    payload: impl Into<Vec<u8>>,
+  ) -> std::result::Result<(), WebSocketError> {
     self.send(Message::Ping(payload.into().into())).await
   }
 
   /// Send an unsolicited Pong control frame.
-  pub async fn pong(&mut self, payload: impl Into<Vec<u8>>) -> std::result::Result<(), WsError> {
+  pub async fn pong(
+    &mut self,
+    payload: impl Into<Vec<u8>>,
+  ) -> std::result::Result<(), WebSocketError> {
     self.send(Message::Pong(payload.into().into())).await
   }
 
@@ -1696,7 +1787,7 @@ impl WebSocketConn {
   ///
   /// Call this after receiving a `Close` message: `tungstenite` has already
   /// queued the reply, and this flushes it before the stream is dropped.
-  pub async fn close(&mut self) -> std::result::Result<(), WsError> {
+  pub async fn close(&mut self) -> std::result::Result<(), WebSocketError> {
     self.state.flush_control().await
   }
 
@@ -1707,7 +1798,7 @@ impl WebSocketConn {
     &mut self,
     code: CloseCode,
     reason: impl Into<String>,
-  ) -> std::result::Result<(), WsError> {
+  ) -> std::result::Result<(), WebSocketError> {
     self
       .state
       .send_close_message(close_message(code, reason))
@@ -1718,7 +1809,7 @@ impl WebSocketConn {
 async fn send_message(
   state: &ConnectionState,
   message: Message,
-) -> std::result::Result<(), WsError> {
+) -> std::result::Result<(), WebSocketError> {
   if message.is_close() {
     return state.send_close_message(message).await;
   }
@@ -1753,7 +1844,7 @@ async fn wait_for_shutdown(token: Option<CancellationToken>, enabled: bool) {
 async fn recv_next(
   stream: &mut SplitStream<Socket>,
   state: &ConnectionState,
-) -> Option<std::result::Result<Message, WsError>> {
+) -> Option<std::result::Result<Message, WebSocketError>> {
   loop {
     if state.is_closing() {
       return None;
@@ -1775,13 +1866,13 @@ async fn recv_next(
             }
             return Some(Ok(message));
           }
-          Some(Err(WsError::Capacity(error))) => {
+          Some(Err(TungsteniteError::Capacity(_))) => {
             let _ = state.send_close_message(too_large()).await;
-            return Some(Err(WsError::Capacity(error)));
+            return Some(Err(WebSocketError::Capacity));
           }
           Some(Err(error)) => {
             state.record_abnormal();
-            return Some(Err(error));
+            return Some(Err(error.into()));
           }
           None => {
             state.record_abnormal();
@@ -1889,12 +1980,12 @@ impl WebSocketUpgrade {
     allowed_origin: Option<&str>,
   ) -> std::result::Result<Self, Box<Response>> {
     let bad_request = || {
-      Box::new(Response::with_status_code(
+      Box::new(Response::text(
         hyper::StatusCode::BAD_REQUEST,
         "expected a websocket upgrade".to_string(),
       ))
     };
-    if !origin_allowed(req.inner.headers(), allowed_origin) {
+    if !origin_allowed(req.hyper().headers(), allowed_origin) {
       return Err(bad_request());
     }
     let is_websocket = req
@@ -1905,7 +1996,7 @@ impl WebSocketUpgrade {
       .header("sec-websocket-version")
       .and_then(|v| v.to_str().ok())
       .is_some_and(|v| v.trim() == "13");
-    if req.inner.version() == hyper::Version::HTTP_2 {
+    if req.hyper().version() == hyper::Version::HTTP_2 {
       if req.method() == hyper::Method::CONNECT
         && version_ok
         && req
@@ -1917,7 +2008,7 @@ impl WebSocketUpgrade {
       }
       return Err(bad_request());
     }
-    if req.method() != hyper::Method::GET || req.inner.version() != hyper::Version::HTTP_11 {
+    if req.method() != hyper::Method::GET || req.hyper().version() != hyper::Version::HTTP_11 {
       return Err(bad_request());
     }
     let Some(key) = req
@@ -1979,10 +2070,10 @@ impl WebSocketUpgrade {
     F: FnOnce(WebSocketConn) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
   {
-    let protocol = match select_subprotocol(req.inner.headers(), &options.subprotocols) {
+    let protocol = match select_subprotocol(req.hyper().headers(), &options.subprotocols) {
       Ok(protocol) => protocol.map(str::to_owned),
       Err(()) => {
-        return Ok(Response::with_status_code(
+        return Ok(Response::text(
           hyper::StatusCode::BAD_REQUEST,
           "websocket subprotocol negotiation failed".to_string(),
         ));
@@ -2005,7 +2096,8 @@ impl WebSocketUpgrade {
     let client_ip = req.client_ip();
     let request_span = tracing::Span::current();
     let handshake = HandshakeSnapshot::capture(&req, &options.extension_captures);
-    let mut inner = req.inner;
+    let (mut inner, params, remote_addr) = req.into_parts();
+    let _ = (params, remote_addr);
     let context_protocol = protocol.clone();
     let ws_fut = async move {
       let Ok(upgraded) = hyper::upgrade::on(&mut inner).await else {

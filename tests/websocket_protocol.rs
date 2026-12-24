@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use desirable::test::TestServer;
 use desirable::websocket::{Message, WebSocketOptions};
-use desirable::{Router, WebSocketConn, WebSocketMetrics};
+use desirable::{Router, WebSocketConn, WebSocketError, WebSocketMetrics};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
@@ -178,12 +178,16 @@ async fn send_timeout_wakes_receiver_and_records_abnormal_close() {
           loop {
             match sender.send_text(payload.clone()).await {
               Ok(()) => {}
-              Err(WsError::Io(error)) => {
+              Err(WebSocketError::Io(error)) => {
                 *observed.lock().unwrap() = Some(Ok(error.kind()));
                 break;
               }
               Err(error) => {
-                *observed.lock().unwrap() = Some(Err(error.to_string()));
+                *observed.lock().unwrap() = Some(if error.is_timeout() {
+                  Ok(io::ErrorKind::TimedOut)
+                } else {
+                  Err(error.to_string())
+                });
                 break;
               }
             }

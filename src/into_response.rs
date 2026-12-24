@@ -23,7 +23,6 @@ use std::borrow::Cow;
 /// - `anyhow::Error` - propagated as [`Error::Any`], so handlers may return `anyhow::Result`
 /// - `Bytes` / `BytesMut` - Raw bytes with octet-stream content type
 /// - `(StatusCode, &str)` / `(StatusCode, String)` - Status with body
-/// - `(u16, &str)` / `(u16, String)` - Status code with body
 /// - `Result<T, E>` where T, E: IntoResponse - Flattens the result
 ///
 /// # Example
@@ -147,20 +146,6 @@ impl IntoResponse for (hyper::StatusCode, &'static str) {
   }
 }
 
-impl IntoResponse for (u16, String) {
-  fn into_response(self) -> Result {
-    let status = hyper::StatusCode::from_u16(self.0)?;
-    build_response(status, Some(&CONTENT_TYPE_TEXT), self.1)
-  }
-}
-
-impl IntoResponse for (u16, &'static str) {
-  fn into_response(self) -> Result {
-    let status = hyper::StatusCode::from_u16(self.0)?;
-    build_response(status, Some(&CONTENT_TYPE_TEXT), self.1)
-  }
-}
-
 impl IntoResponse for Bytes {
   fn into_response(self) -> Result {
     build_response(hyper::StatusCode::OK, Some(&CONTENT_TYPE_OCTET), self)
@@ -181,7 +166,7 @@ impl IntoResponse for crate::Response {
 
 impl IntoResponse for serde_json::Value {
   fn into_response(self) -> Result {
-    Ok(crate::Response::json(self))
+    Ok(crate::Response::json_ok(self))
   }
 }
 
@@ -211,13 +196,6 @@ mod tests {
   #[test]
   fn test_into_response_status_code_and_str() {
     let response: Result = (hyper::StatusCode::NOT_FOUND, "Not Found").into_response();
-    assert!(response.is_ok());
-    assert_eq!(response.unwrap().status(), hyper::StatusCode::NOT_FOUND);
-  }
-
-  #[test]
-  fn test_into_response_u16_and_str() {
-    let response: Result = (404, "Not Found").into_response();
     assert!(response.is_ok());
     assert_eq!(response.unwrap().status(), hyper::StatusCode::NOT_FOUND);
   }

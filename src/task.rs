@@ -80,7 +80,10 @@ impl Request {
   ///         }
   ///     })?;
   ///     drop(job); // The listener still waits for the task.
-  ///     Response::with_status(202, "accepted".into())
+  ///     Ok(Response::status_text(
+  ///         desirable::http::StatusCode::ACCEPTED,
+  ///         "accepted",
+  ///     ))
   /// }
   /// ```
   pub fn spawn_tracked<F>(&self, future: F) -> Result<JoinHandle<F::Output>, SpawnError>

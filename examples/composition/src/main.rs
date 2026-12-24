@@ -31,8 +31,8 @@
 //! - `Error::with_status` raises domain errors with the status they deserve
 //!   through `?`; `error_handler` reads `err.status()` and `err.public_message()`.
 
-use desirable::{header, http::StatusCode};
 use desirable::{Error, Request, Response, Router, ServeDir};
+use desirable::{header, http::StatusCode};
 use std::path::Path;
 
 const JSON: &str = "application/json";
@@ -72,8 +72,7 @@ fn spa(name: &str, root: &Path) -> Router {
   let mut router = Router::new();
   router.get(
     "/assets/*file",
-    ServeDir::new(dir.join("assets"))
-      .cache_control("public, max-age=31536000, immutable"),
+    ServeDir::new(dir.join("assets")).cache_control("public, max-age=31536000, immutable"),
   );
   router.fallback(ServeDir::new(dir).fallback("index.html"));
   router
@@ -86,11 +85,14 @@ fn build_app(root: &Path, pings: u32) -> Router {
   let mut merged = Router::new();
   merged.set_state(MergedState { pings });
   merged.get("/ping", |req: Request| async move {
-    let pings = req.state::<MergedState>().map(|state| state.pings).unwrap_or(0);
+    let pings = req
+      .state::<MergedState>()
+      .map(|state| state.pings)
+      .unwrap_or(0);
     let response = match req.preferred_media_type(&[JSON, TEXT]) {
-      Some(JSON) => Response::json(serde_json::json!({ "pings": pings })),
+      Some(JSON) => Response::json_ok(serde_json::json!({ "pings": pings })),
       Some(TEXT) => Response::from(format!("pings={pings}")),
-      _ => Response::with_status(406, "Expected JSON or text".into())?,
+      _ => Response::status_text(StatusCode::NOT_ACCEPTABLE, "Expected JSON or text"),
     };
     Ok::<Response, Error>(response.vary(header::ACCEPT))
   });
@@ -102,7 +104,7 @@ fn build_app(root: &Path, pings: u32) -> Router {
   });
   app.get("/", |req: Request| async move {
     let info = req.require_state::<AppInfo>()?;
-    Ok::<Response, Error>(Response::json(serde_json::json!({
+    Ok::<Response, Error>(Response::json_ok(serde_json::json!({
       "name": info.name,
       "version": info.version,
       "nested": ["/app-a", "/app-b", "/api", "/tenants/:id"],
@@ -121,6 +123,7 @@ fn build_app(root: &Path, pings: u32) -> Router {
         .status(err.status())
         .header_str("x-api-error", "json")
         .json(serde_json::json!({ "error": err.public_message() }))
+        .unwrap()
     });
     api.get("/items/:id", |req: Request| async move {
       let state = req.require_state::<ApiState>()?;
@@ -130,10 +133,10 @@ fn build_app(root: &Path, pings: u32) -> Router {
         .get(id)
         .ok_or_else(|| Error::with_status(StatusCode::NOT_FOUND, format!("no item {id}")))?;
       let response = match req.preferred_media_type(&[JSON, HTML]) {
-        Some(JSON) => Response::json(serde_json::json!({ "id": id, "name": item })),
+        Some(JSON) => Response::json_ok(serde_json::json!({ "id": id, "name": item })),
         // The demo names are fixed literals. Escape any untrusted HTML content.
         Some(HTML) => Response::html(format!("<h1>{item}</h1>")),
-        _ => Response::with_status(406, "Expected JSON or HTML".into())?,
+        _ => Response::status_text(StatusCode::NOT_ACCEPTABLE, "Expected JSON or HTML"),
       };
       Ok::<Response, Error>(response.vary(header::ACCEPT))
     });
@@ -151,7 +154,7 @@ fn build_app(root: &Path, pings: u32) -> Router {
   // A router mounted under a parameterized prefix: `:id` reaches the handler.
   app.nest_with("/tenants/:id", |tenants| {
     tenants.get("/", |req: Request| async move {
-      Ok::<Response, Error>(Response::json(serde_json::json!({
+      Ok::<Response, Error>(Response::json_ok(serde_json::json!({
         "tenant": req.param::<String>("id")?,
       })))
     });
@@ -159,7 +162,10 @@ fn build_app(root: &Path, pings: u32) -> Router {
 
   app.merge(merged);
   let conflicts = app.route_conflicts();
-  assert!(conflicts.is_empty(), "unexpected route conflicts: {conflicts:?}");
+  assert!(
+    conflicts.is_empty(),
+    "unexpected route conflicts: {conflicts:?}"
+  );
   app
 }
 

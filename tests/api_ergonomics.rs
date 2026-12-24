@@ -26,6 +26,7 @@ async fn mutable_state_and_error_renderer_apply_after_route_registration() {
       .status(err.status())
       .header_str("x-error-renderer", "local")
       .json(serde_json::json!({ "error": err.public_message() }))
+      .unwrap()
   });
 
   let client = TestClient::new(app);
@@ -86,6 +87,7 @@ async fn nest_with_keeps_child_fallbacks_state_errors_and_mount_params() {
         .status(err.status())
         .header_str("x-child", "yes")
         .json(serde_json::json!({ "error": err.public_message() }))
+        .unwrap()
     });
     api.get("/state", |req: Request| async move {
       let version = req.param::<String>("version")?;
@@ -118,7 +120,7 @@ async fn nest_with_keeps_child_fallbacks_state_errors_and_mount_params() {
 
 async fn echo_method_and_body(mut req: Request) -> desirable::Result {
   let method = req.method().as_str().to_owned();
-  let body: String = req.body().await?;
+  let body: String = req.json().await?;
   Ok(format!("{method}:{body}").into())
 }
 

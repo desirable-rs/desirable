@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [7.0.0] - 2026-12-25
+
+> **Upgrade note** — Breaking major release. See the [7.0 migration guide](docs/migration-7.md)
+> for the complete old-to-new mapping. Response status is now explicit
+> (`Response::json(status, payload)` / `json_ok`), `Router::route_layer` is
+> replaced by `Router::scope`, JSON request parsing is `Request::json()` and
+> request fields are private, `SessionHandle` is a direct facade, optional
+> dependency errors are wrapped as `MultipartError` / `WebSocketError`, the
+> default error renderer uses `Error::public_message()`, `set_error_handler`
+> is replaceable with `clear_error_handler()`, and duplicate aliases are
+> removed. Session cookie format, routing precedence, `Router::with` scoping
+> and server defaults otherwise stay the same.
+
+- Make response status explicit: add `Response::json(status, payload)`,
+  `Response::json_ok(payload)`, `Response::text(status, body)`,
+  `Response::status_text(status, &'static str)` and
+  `Response::redirect(StatusCode, url)`; remove `Response::json_with_status`,
+  `Response::with_status(u16, ..)`, `ResponseBuilder::status_u16`,
+  `(u16, T)` responses and the debug-only JSON envelope warning.
+  `ResponseBuilder::json` now returns `Result<Response>`.
+- Remove registration-order `Router::route_layer` and its internal scope
+  machinery; `Router::scope(middleware, |r| { ... })` is the only scoped form.
+- Rename JSON parsing to `Request::json()` and remove `Request::body` /
+  `body_json`; make `Request` fields private and add `hyper()`, `hyper_mut()`,
+  `remote_addr()` and `into_parts()`.
+- Turn `SessionHandle` into a direct session facade with poison recovery;
+  remove `get_str`, `remove_str`, `data` and `data_mut`; add `Session::with`;
+  add `SessionConfig::try_new` and typed `SessionConfigError`; remove unused
+  session error variants.
+- Wrap multipart fields in framework `MultipartField` / opaque
+  `MultipartError` and WebSocket errors in `WebSocketError`, removing
+  `multer`/`tungstenite` error types from public signatures.
+- Make the default error renderer use `Error::public_message()` (safe 4xx
+  text, masked 5xx); make `set_error_handler` replaceable and add
+  `clear_error_handler()`.
+- Remove duplicate aliases (`Server::run_graceful`, `ServeDir::spa_fallback`,
+  `Sse::with_replay`, `HookedStructuredLogger`, `Logger::structured_on_response`);
+  use `Server::run`, `ServeDir::fallback`, `SseReplay::new`,
+  `Logger::structured().on_response(...)`.
+- Re-export `Bytes`, `Cookie`, `SameSite`, `AllowedMethods`, `BodyLimitValue`
+  and `ClientIp` from the crate root.
+- Internal cleanup: bound the static strong-ETag cache, deduplicate test
+  client request verbs, mark historical articles, update the Redis roadmap
+  note, and compile `docs/migration-7.md` as a doctest.
+
 ## [6.8.0] - 2026-12-25
 
 > **Upgrade note** — Additive only. `Response::json` still returns `200 OK`
@@ -1852,6 +1897,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[7.0.0]: https://github.com/desirable-rs/desirable/compare/v6.8.0...v7.0.0
 [6.8.0]: https://github.com/desirable-rs/desirable/compare/v6.7.0...v6.8.0
 [6.7.0]: https://github.com/desirable-rs/desirable/compare/v6.6.0...v6.7.0
 [6.6.0]: https://github.com/desirable-rs/desirable/compare/v6.5.0...v6.6.0

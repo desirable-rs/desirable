@@ -44,7 +44,7 @@ pub(crate) static CONTENT_TYPE_OCTET: header::HeaderValue =
 /// use desirable::{Response, Result};
 ///
 /// async fn handler() -> Result {
-///   Ok(Response::json(&User { name: "Alice" }))
+///   Ok(Response::json_ok(&User { name: "Alice" }))
 /// }
 /// ```
 pub struct Response {
@@ -117,40 +117,21 @@ impl Response {
   /// Creates a `text/plain; charset=utf-8` response with a specific status code.
   ///
   /// Prefer [`Response::status_text`] for fixed `&'static str` bodies (it
-  /// avoids allocating the body) and [`Response::json_with_status`] for JSON
-  /// payloads.
-  ///
-  /// # Arguments
-  ///
-  /// * `status` - The HTTP status code (e.g., 200, 404, 500)
-  /// * `val` - The response body as a string
-  ///
-  /// # Returns
-  ///
-  /// A `Result` containing the response or an error
+  /// avoids allocating the body) and [`Response::json`] for JSON payloads.
   ///
   /// # Example
   ///
   /// ```rust
-  /// # use desirable::{header, Response};
-  /// # fn main() {
-  /// let response = Response::with_status(404, "Not Found".to_string()).unwrap();
-  /// assert_eq!(response.status(), desirable::http::StatusCode::NOT_FOUND);
+  /// # use desirable::{header, Response, http::StatusCode};
+  /// let response = Response::text(StatusCode::NOT_FOUND, "Not Found".to_string());
+  /// assert_eq!(response.status(), StatusCode::NOT_FOUND);
   /// assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8");
-  /// # }
   /// ```
-  pub fn with_status(status: u16, val: String) -> Result<Self> {
-    let status = StatusCode::from_u16(status)?;
-    Ok(Self::with_status_code(status, val))
-  }
-
-  /// Creates a text response with a specific status code — without the
-  /// per-call `u16` validation of [`Response::with_status`].
-  pub(crate) fn with_status_code(status: StatusCode, val: String) -> Self {
+  pub fn text(status: StatusCode, body: impl Into<String>) -> Self {
     hyper::http::Response::builder()
       .header(header::CONTENT_TYPE, &CONTENT_TYPE_TEXT)
       .status(status)
-      .body(Body::full(val))
+      .body(Body::full(body.into()))
       .expect("static status and content-type cannot fail to build")
       .into()
   }
@@ -161,7 +142,7 @@ impl Response {
   ///
   /// Useful for fixed middleware rejections and fallback responses that
   /// should not allocate per request. For JSON payloads use
-  /// [`Response::json_with_status`].
+  /// [`Response::json`].
   ///
   /// # Example
   ///
@@ -183,30 +164,26 @@ impl Response {
   /// Creates a JSON response with the given serializable payload and HTTP
   /// status code.
   ///
-  /// Sets `Content-Type: application/json`. Like [`Response::json`], this is
-  /// infallible for valid status values and serializable payloads.
-  ///
-  /// # Arguments
-  ///
-  /// * `status` - The HTTP status code (e.g. `StatusCode::CREATED`)
-  /// * `payload` - The data to serialize as JSON
-  ///
-  /// # Panics
-  ///
-  /// Panics if serialization fails. This should never happen for well-formed types.
+  /// Sets `Content-Type: application/json`. The status is always explicit so
+  /// an error envelope cannot be sent with `200 OK` by accident. Use
+  /// [`Response::json_ok`] for the common `200 OK` case.
   ///
   /// # Example
   ///
   /// ```rust
   /// # use desirable::{Response, http::StatusCode};
-  /// let response = Response::json_with_status(
+  /// let response = Response::json(
   ///   StatusCode::UNAUTHORIZED,
   ///   serde_json::json!({ "code": 401, "message": "unauthorized" }),
   /// );
   /// assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
   /// assert_eq!(response.headers()[desirable::header::CONTENT_TYPE], "application/json");
   /// ```
-  pub fn json_with_status<T: serde::Serialize>(status: StatusCode, payload: T) -> Self {
+  ///
+  /// # Panics
+  ///
+  /// Panics if serialization fails. This should never happen for well-formed types.
+  pub fn json<T: serde::Serialize>(status: StatusCode, payload: T) -> Self {
     let data = serde_json::to_vec(&payload).expect("JSON serialization failed");
     hyper::http::Response::builder()
       .status(status)
@@ -219,25 +196,7 @@ impl Response {
   /// Creates a JSON response with the given serializable payload and status
   /// `200 OK`.
   ///
-  /// This constructor always returns status `200 OK`. For any other status
-  /// code use [`Response::json_with_status`] or
-  /// `Response::builder().status(...).json(payload)`.
-  ///
-  /// # Type Parameters
-  ///
-  /// * `T` - A type that implements `serde::Serialize`
-  ///
-  /// # Arguments
-  ///
-  /// * `payload` - The data to serialize as JSON
-  ///
-  /// # Returns
-  ///
-  /// A JSON response with `Content-Type: application/json`
-  ///
-  /// # Panics
-  ///
-  /// Panics if serialization fails. This should never happen for well-formed types.
+  /// Use [`Response::json`] when the status is anything other than success.
   ///
   /// # Example
   ///
@@ -252,17 +211,15 @@ impl Response {
   /// // Now supports references without 'static bound:
   /// let user = User { id: 1, name: "Alice".into() };
   /// # let _ =
-  /// Response::json(&user)
+  /// Response::json_ok(&user)
   /// # ;
   /// ```
-  pub fn json<T: serde::Serialize>(payload: T) -> Self {
-    let data = serde_json::to_vec(&payload).expect("JSON serialization failed");
-    warn_on_error_envelope(&data);
-    hyper::http::Response::builder()
-      .header(header::CONTENT_TYPE, &CONTENT_TYPE_JSON)
-      .body(Body::full(data))
-      .unwrap()
-      .into()
+  ///
+  /// # Panics
+  ///
+  /// Panics if serialization fails. This should never happen for well-formed types.
+  pub fn json_ok<T: serde::Serialize>(payload: T) -> Self {
+    Self::json(StatusCode::OK, payload)
   }
 
   /// Creates an HTML response with the given body.
@@ -303,16 +260,16 @@ impl Response {
   /// # Example
   ///
   /// ```rust
-  /// # use desirable::Response;
+  /// # use desirable::{Response, http::StatusCode};
   /// # fn main() {
   /// # let _ =
-  /// Response::redirect(302, "/new-location")
+  /// Response::redirect(StatusCode::FOUND, "/new-location")
   /// # ;
   /// # }
   /// ```
-  pub fn redirect(status: u16, url: &str) -> Result<Self> {
+  pub fn redirect(status: StatusCode, url: &str) -> Result<Self> {
     let response = hyper::http::Response::builder()
-      .status(hyper::StatusCode::from_u16(status)?)
+      .status(status)
       .header(header::LOCATION, url)
       .body(Body::empty())?
       .into();
@@ -526,6 +483,7 @@ impl Response {
   ///     .status(StatusCode::CREATED)
   ///     .header("X-Custom".parse().unwrap(), "value".parse().unwrap())
   ///     .json(&my_data)
+  ///     .unwrap()
   /// # ;
   /// # }
   /// ```
@@ -533,24 +491,6 @@ impl Response {
   pub fn builder() -> ResponseBuilder {
     ResponseBuilder::new()
   }
-}
-
-/// Debug-build guard for `Response::json`: an error envelope sent with status
-/// `200` is a common mistake. Only inspect the serialized bytes in debug
-/// builds so release paths keep their zero-parse behavior.
-fn warn_on_error_envelope(data: &[u8]) {
-  #[cfg(debug_assertions)]
-  if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(data)
-    && let Some(code) = map.get("code").and_then(serde_json::Value::as_i64)
-    && code >= 400
-  {
-    tracing::warn!(
-      code,
-      "Response::json returned an error-shaped payload with HTTP 200; use Response::json_with_status"
-    );
-  }
-  #[cfg(not(debug_assertions))]
-  let _ = data;
 }
 
 /// Builder for constructing HTTP responses.
@@ -575,16 +515,6 @@ impl ResponseBuilder {
     self
   }
 
-  /// Sets the HTTP status code from a `u16`.
-  ///
-  /// # Panics
-  ///
-  /// Panics if the status code is invalid (not in the range 100-999).
-  #[must_use]
-  pub fn status_u16(self, status: u16) -> Self {
-    self.status(hyper::StatusCode::from_u16(status).expect("invalid HTTP status code"))
-  }
-
   /// Sets a header on the response.
   #[must_use]
   pub fn header(
@@ -599,10 +529,8 @@ impl ResponseBuilder {
   /// Sets a header from string-like values.
   ///
   /// Invalid names or values are recorded by the underlying HTTP builder and
-  /// returned by the terminal [`ResponseBuilder::body`] or
-  /// [`ResponseBuilder::text`] call. [`ResponseBuilder::json`] returns
-  /// `Response` directly and panics on builder errors like its other
-  /// infallible terminal path.
+  /// returned by the terminal [`ResponseBuilder::body`],
+  /// [`ResponseBuilder::text`] or [`ResponseBuilder::json`] call.
   ///
   /// ```rust
   /// # use desirable::Response;
@@ -637,21 +565,24 @@ impl ResponseBuilder {
 
   /// Sets the response body as JSON with `Content-Type: application/json`.
   ///
+  /// The status is whatever [`ResponseBuilder::status`] set (200 by default).
+  ///
+  /// # Returns
+  ///
+  /// A `Result` containing the response or an HTTP builder error (for example
+  /// an invalid header recorded by [`ResponseBuilder::header_str`]).
+  ///
   /// # Panics
   ///
   /// Panics if serialization fails.
-  pub fn json<T: serde::Serialize>(self, payload: T) -> Response {
-    // The status is whatever `.status(...)` set on the builder (200 by
-    // default), so `builder().status(...).json(...)` is the explicit form for
-    // error/status-bearing responses.
-
+  pub fn json<T: serde::Serialize>(self, payload: T) -> Result<Response> {
     let data = serde_json::to_vec(&payload).expect("JSON serialization failed");
-    self
+    let response = self
       .inner
       .header(header::CONTENT_TYPE, &CONTENT_TYPE_JSON)
-      .body(Body::full(data))
-      .unwrap()
-      .into()
+      .body(Body::full(data))?
+      .into();
+    Ok(response)
   }
 
   /// Sets the response body without modifying headers.
@@ -740,13 +671,13 @@ mod tests {
 
   #[test]
   fn test_response_status() {
-    let response = Response::with_status(200, "OK".to_string()).unwrap();
+    let response = Response::text(StatusCode::OK, "OK".to_string());
     assert_eq!(response.status(), StatusCode::OK);
   }
 
   #[test]
   fn test_response_with_status() {
-    let response = Response::with_status(404, "Not Found".to_string()).unwrap();
+    let response = Response::text(StatusCode::NOT_FOUND, "Not Found".to_string());
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
   }
 
@@ -767,7 +698,7 @@ mod tests {
       name: "test".to_string(),
       value: 42,
     };
-    let response = Response::json(data);
+    let response = Response::json_ok(data);
     assert_eq!(response.status(), StatusCode::OK);
   }
 
@@ -781,13 +712,13 @@ mod tests {
       name: "ref".to_string(),
     };
     // Can now pass references without 'static bound
-    let response = Response::json(&data);
+    let response = Response::json_ok(&data);
     assert_eq!(response.status(), StatusCode::OK);
   }
 
   #[test]
   fn test_response_redirect() {
-    let response = Response::redirect(302, "/redirected").unwrap();
+    let response = Response::redirect(StatusCode::FOUND, "/redirected").unwrap();
     assert_eq!(response.status(), StatusCode::FOUND);
   }
 
@@ -838,7 +769,8 @@ mod tests {
       .status(hyper::StatusCode::CREATED)
       .json(Msg {
         msg: "created".into(),
-      });
+      })
+      .unwrap();
     assert_eq!(response.status(), hyper::StatusCode::CREATED);
   }
 
@@ -854,7 +786,7 @@ mod tests {
   #[test]
   fn test_response_builder_body() {
     let response = Response::builder()
-      .status_u16(200)
+      .status(StatusCode::OK)
       .body("raw body")
       .unwrap();
     assert_eq!(response.status(), hyper::StatusCode::OK);

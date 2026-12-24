@@ -89,11 +89,12 @@ pub struct Router {
   /// as a scope: a parent router's middleware runs around everything, while a
   /// child router's middleware runs only for the child's routes.
   middlewares: Vec<Arc<dyn Middleware>>,
-  /// Explicit registration-order middleware installed via
-  /// [`Router::route_layer`]. Applies only to routes registered after it.
-  route_middlewares: Vec<Arc<dyn Middleware>>,
-  /// Snapshot of `route_middlewares`, shared with scoped endpoints.
-  route_middlewares_arc: Arc<Vec<Arc<dyn Middleware>>>,
+  /// Explicit scoped middleware installed for the duration of a
+  /// [`Router::scope`] closure. Applies only to routes registered inside that
+  /// closure.
+  scope_middlewares: Vec<Arc<dyn Middleware>>,
+  /// Snapshot of `scope_middlewares`, shared with scoped endpoints.
+  scope_middlewares_arc: Arc<Vec<Arc<dyn Middleware>>>,
   /// Merged entries are replayed into one table per method.
   routes: FastMap<hyper::Method, Matcher>,
   /// Exact-match fast path for routes without `:param`/`*wildcard`
@@ -244,7 +245,7 @@ struct NestedEndpoint {
 impl Endpoint for NestedEndpoint {
   async fn call(&self, mut req: Request) -> Result {
     strip_mount_prefix(&mut req, &self.pattern)?;
-    let remote_addr = req.remote_addr.clone();
+    let remote_addr = req.remote_addr().map(|addr| Arc::new(*addr));
     let outcome = crate::server::catch_panic(self.router.dispatch(req, remote_addr)).await;
     match outcome {
       Ok(Ok(response)) => Ok(response),
@@ -263,7 +264,7 @@ impl Endpoint for NestedEndpoint {
 fn strip_mount_prefix(req: &mut Request, pattern: &MountPattern) -> Result<()> {
   use hyper::http::uri::{PathAndQuery, Uri};
 
-  let uri = req.inner.uri();
+  let uri = req.hyper().uri();
   let path = uri.path();
   // Middleware can rewrite the URI between route selection and dispatch.
   let Some(rest) = pattern.remainder(path) else {
@@ -282,7 +283,7 @@ fn strip_mount_prefix(req: &mut Request, pattern: &MountPattern) -> Result<()> {
     .map_err(|e| crate::Error::Any(anyhow::anyhow!("invalid nested request path: {e}")))?;
   let mut parts = uri.clone().into_parts();
   parts.path_and_query = Some(path_and_query);
-  *req.inner.uri_mut() = Uri::from_parts(parts)
+  *req.hyper_mut().uri_mut() = Uri::from_parts(parts)
     .map_err(|e| crate::Error::Any(anyhow::anyhow!("invalid nested request URI: {e}")))?;
   Ok(())
 }
@@ -304,7 +305,7 @@ fn normalize_prefix(prefix: &str) -> Option<String> {
 pub struct AllowedMethods(pub Vec<hyper::Method>);
 
 /// An endpoint bundled with an explicit middleware chain (a router scope
-/// materialized during [`Router::merge`], or [`Router::route_layer`]).
+/// materialized during [`Router::merge`], or [`Router::scope`]).
 struct ScopedEndpoint {
   endpoint: Arc<DynEndpoint>,
   middlewares: Arc<Vec<Arc<dyn Middleware>>>,
@@ -415,8 +416,8 @@ impl Router {
     Router {
       prefix: None,
       middlewares: Vec::new(),
-      route_middlewares: Vec::new(),
-      route_middlewares_arc: Arc::new(Vec::new()),
+      scope_middlewares: Vec::new(),
+      scope_middlewares_arc: Arc::new(Vec::new()),
       routes: FastMap::default(),
       static_routes: FastMap::default(),
       entries: Vec::new(),
@@ -466,7 +467,7 @@ impl Router {
   /// app.get("/users", |req: Request| async move {
   ///   let db = req.state::<DbPool>().ok_or_else(|| error_msg("no state"))?;
   ///   // ...
-  /// #   Ok::<_, desirable::Error>(Response::json(db.users()))
+  /// #   Ok::<_, desirable::Error>(Response::json_ok(db.users()))
   /// });
   /// # let server = desirable::test::TestServer::spawn(app).await;
   /// # assert_eq!(server.get("/users").await.text(), r#"["Alice","Bob"]"#);
@@ -511,9 +512,8 @@ impl Router {
   /// [`set_error_handler`](crate::set_error_handler) default for errors
   /// returned by this router's handlers and middleware.
   ///
-  /// Unlike the global setter (one `OnceLock` per process), each router can
-  /// carry its own renderer — useful for multiple routers, tests, or
-  /// embedded library use.
+  /// Unlike the process-wide setter, each router can carry its own
+  /// renderer — useful for multiple routers, tests, or embedded library use.
   ///
   /// # Example
   ///
@@ -525,6 +525,7 @@ impl Router {
   ///   Response::builder()
   ///     .status(err.status())
   ///     .json(serde_json::json!({ "error": err.public_message() }))
+  ///     .unwrap()
   /// });
   /// # let mut app = app;
   /// # app.get("/boom", |_req: desirable::Request| async {
@@ -664,7 +665,7 @@ impl Router {
   pub fn at(&mut self, method: hyper::Method, route: &str, dest: impl Endpoint) -> &mut Self {
     let path = self.route_path(route);
     let endpoint: Arc<DynEndpoint> = Arc::from(Box::new(dest) as Box<DynEndpoint>);
-    let endpoint = self.wrap_route_layer(endpoint);
+    let endpoint = self.wrap_scope_layer(endpoint);
     self.add_entry(RouteEntry {
       method,
       path,
@@ -730,7 +731,7 @@ impl Router {
   pub fn any(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
     let path = self.route_path(route);
     let endpoint: Arc<DynEndpoint> = Arc::from(Box::new(dest) as Box<DynEndpoint>);
-    let endpoint = self.wrap_route_layer(endpoint);
+    let endpoint = self.wrap_scope_layer(endpoint);
     for method in [
       hyper::Method::GET,
       hyper::Method::POST,
@@ -752,14 +753,14 @@ impl Router {
   }
 
   /// Wraps an endpoint in the explicit registration-order middleware chain
-  /// installed by [`Router::route_layer`], if any.
-  fn wrap_route_layer(&self, endpoint: Arc<DynEndpoint>) -> Arc<DynEndpoint> {
-    if self.route_middlewares_arc.is_empty() {
+  /// installed by [`Router::scope`], if any.
+  fn wrap_scope_layer(&self, endpoint: Arc<DynEndpoint>) -> Arc<DynEndpoint> {
+    if self.scope_middlewares_arc.is_empty() {
       endpoint
     } else {
       Arc::new(ScopedEndpoint {
         endpoint,
-        middlewares: Arc::clone(&self.route_middlewares_arc),
+        middlewares: Arc::clone(&self.scope_middlewares_arc),
       })
     }
   }
@@ -1102,8 +1103,8 @@ impl Router {
   ///   keep the first registered.
   /// - This router's router-wide middleware wraps nested requests too (it
   ///   runs before the mount and sees the original path); the child's
-  ///   middleware runs inside. A mount registered after
-  ///   [`Router::route_layer`] is wrapped by it, like a route.
+  ///   middleware runs inside. A mount registered inside
+  ///   [`Router::scope`] is wrapped by it, like a route.
   /// - Errors and panics raised inside the child are rendered by the
   ///   child's error renderer at the child boundary. This router's state
   ///   types stay visible inside the child; the child's value wins for the
@@ -1163,7 +1164,7 @@ impl Router {
       pattern: pattern.clone(),
       router: Arc::clone(&router),
     });
-    let endpoint = self.wrap_route_layer(endpoint);
+    let endpoint = self.wrap_scope_layer(endpoint);
     let template = Arc::from(if template.is_empty() { "/" } else { &template });
     self.nested.push(Mount {
       pattern,
@@ -1206,8 +1207,8 @@ impl Router {
   /// Overrides the request-body limit for paths matching `pattern`.
   ///
   /// The override is applied by the router before any middleware runs, so it
-  /// works with a router-wide [`BodyLimit`](crate::BodyLimit), a
-  /// `route_layer(BodyLimit)`, or the server default. More specific patterns
+  /// works with a router-wide [`BodyLimit`](crate::BodyLimit), a scoped
+  /// `BodyLimit`, or the server default. More specific patterns
   /// win: literal segments beat `:name` parameters, which beat a trailing `*`
   /// wildcard; ties keep the later call.
   ///
@@ -1319,9 +1320,8 @@ impl Router {
   ///
   /// Middleware scopes travel through [`Router::merge`]: a child router's
   /// middleware applies only to the child's routes when merged, while the
-  /// parent's middleware wraps everything (including merged routes). When
-  /// you need registration-order middleware explicitly, use
-  /// [`Router::route_layer`].
+  /// parent's middleware wraps everything (including merged routes). For a
+  /// subset of routes built inline, use [`Router::scope`].
   ///
   /// # Arguments
   ///
@@ -1356,80 +1356,12 @@ impl Router {
     self
   }
 
-  /// Adds middleware to routes registered **after** this call (explicit,
-  /// order-dependent scope).
-  ///
-  /// Prefer [`Router::with`] for normal application middleware. `route_layer`
-  /// exists for the rare case where a subset of routes added later should
-  /// carry a distinct chain — typically when building a sub-router before
-  /// [`Router::merge`]. Fallbacks (404/405) never run `route_layer`
-  /// middleware.
-  ///
-  /// # Example
-  ///
-  /// ```rust
-  /// # use desirable::http::StatusCode;
-  /// # use desirable::{Middleware, Next, Request, Response, Result, Router, test::TestServer};
-  /// # struct Auth;
-  /// # #[async_trait::async_trait]
-  /// # impl Middleware for Auth {
-  /// #   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
-  /// #     if req.header("x-api-key").is_some() {
-  /// #       next.run(req).await
-  /// #     } else {
-  /// #       Ok(Response::builder().status(StatusCode::UNAUTHORIZED).text("sign in")?)
-  /// #     }
-  /// #   }
-  /// # }
-  /// # async fn list_users() -> &'static str {
-  /// #   "users"
-  /// # }
-  /// # #[tokio::main]
-  /// # async fn main() {
-  /// let mut api = Router::new().prefix("/api");
-  /// api.route_layer(Auth);        // explicit: only routes below are protected
-  /// api.get("/users", |_| list_users());
-  ///
-  /// let mut app = Router::new();
-  /// app.get("/", |_| async { "home" });
-  /// app.merge(api);               // Auth protects /api/users only
-  /// # let server = TestServer::spawn(app).await;
-  /// # // The parent's route is public; the merged one runs Auth.
-  /// # assert_eq!(server.get("/").await.status(), StatusCode::OK);
-  /// # assert_eq!(server.get("/api/users").await.status(), StatusCode::UNAUTHORIZED);
-  /// # let res = server.request_with("GET", "/api/users", &[("x-api-key", "k")], None).await;
-  /// # assert_eq!(res.text(), "users");
-  /// # server.shutdown().await.unwrap();
-  /// # }
-  /// ```
-  pub fn route_layer(&mut self, middleware: impl Middleware) -> &mut Self {
-    #[cfg(debug_assertions)]
-    if !self.entries.is_empty() || !self.nested.is_empty() {
-      tracing::warn!(
-        e.g.routes = self.entries.len(),
-        mounts = self.nested.len(),
-        "Router::route_layer was called after routes/mounts were registered; \
-         it only wraps routes added after it. Use Router::with for router-wide \
-         middleware or Router::scope to scope middleware around a block."
-      );
-    }
-    self.push_route_middleware(middleware);
-    self
-  }
-
-  fn push_route_middleware(&mut self, middleware: impl Middleware) {
-    self.route_middlewares.push(Arc::new(middleware));
-    self.route_middlewares_arc = Arc::new(self.route_middlewares.clone());
-  }
-
   /// Runs `configure` with `middleware` applied only to routes and mounts
   /// registered inside the closure.
   ///
-  /// This is a scoped alternative to [`Router::route_layer`]: the middleware
-  /// is installed for the duration of `configure` and restored afterwards, so
-  /// the scope is explicit in the call site instead of depending on
-  /// registration order. Routes registered before or after the call are not
-  /// wrapped; fallbacks are never wrapped.
+  /// The middleware is installed for the duration of `configure` and restored
+  /// afterwards, so the scope is explicit in the call site. Routes registered
+  /// before or after the call are not wrapped; fallbacks are never wrapped.
   ///
   /// # Example
   ///
@@ -1464,12 +1396,13 @@ impl Router {
     middleware: impl Middleware,
     configure: impl FnOnce(&mut Router),
   ) -> &mut Self {
-    let previous_len = self.route_middlewares.len();
-    let previous_arc = Arc::clone(&self.route_middlewares_arc);
-    self.push_route_middleware(middleware);
+    let previous_len = self.scope_middlewares.len();
+    let previous_arc = Arc::clone(&self.scope_middlewares_arc);
+    self.scope_middlewares.push(Arc::new(middleware));
+    self.scope_middlewares_arc = Arc::new(self.scope_middlewares.clone());
     configure(self);
-    self.route_middlewares.truncate(previous_len);
-    self.route_middlewares_arc = previous_arc;
+    self.scope_middlewares.truncate(previous_len);
+    self.scope_middlewares_arc = previous_arc;
     self
   }
 
@@ -1595,9 +1528,7 @@ impl Router {
           middlewares: Arc::clone(&target_middlewares),
         }) as Arc<DynEndpoint>
       };
-      // If this router has an explicit `route_layer` active, merged routes
-      // count as registered after it.
-      let endpoint = self.wrap_route_layer(endpoint);
+      let endpoint = self.wrap_scope_layer(endpoint);
       self.add_entry(RouteEntry {
         method: entry.method,
         path: entry.path,
@@ -1606,8 +1537,7 @@ impl Router {
     }
     // The target's nested mounts keep their subtree, still wrapped in the
     // target's middleware scope; this router's own middleware wraps them at
-    // dispatch time, and its `route_layer` (if active) applies as for routes
-    // registered after it.
+    // dispatch time, and its active `scope` layer applies like any route.
     for mount in target.nested {
       let endpoint = if target_middlewares.is_empty() {
         mount.endpoint
@@ -1617,7 +1547,7 @@ impl Router {
           middlewares: Arc::clone(&target_middlewares),
         }) as Arc<DynEndpoint>
       };
-      let endpoint = self.wrap_route_layer(endpoint);
+      let endpoint = self.wrap_scope_layer(endpoint);
       self.nested.push(Mount { endpoint, ..mount });
     }
     self
@@ -1638,7 +1568,7 @@ impl Router {
   pub async fn dispatch(&self, mut req: Request, remote_addr: Option<Arc<SocketAddr>>) -> Result {
     // Parameters already on the request (an outer mount's `:param` captures)
     // stay; this router's route or mount parameters are added on top.
-    let mut params = std::mem::take(&mut req.params);
+    let mut params = std::mem::take(req.params_mut());
 
     // Explicit HEAD routes are consulted before falling back to GET.
     let is_head = *req.method() == hyper::Method::HEAD;
@@ -1710,8 +1640,8 @@ impl Router {
       }
     }
 
-    req.params = params;
-    req.remote_addr = remote_addr;
+    *req.params_mut() = params;
+    *req.remote_addr_mut() = remote_addr;
     // Per-path limit overrides are chosen once the route is known and before
     // any middleware runs, so outer middleware observes the same value.
     if !self.body_limit_overrides.is_empty()
@@ -1779,7 +1709,7 @@ impl Router {
     }
 
     // Router-wide middleware wraps every outcome (matched route, 404, 405);
-    // explicit `route_layer` chains are already baked into route endpoints.
+    // explicit `scope` chains are already baked into route endpoints.
     let mut response = Next {
       endpoint,
       middlewares: &self.middlewares,
@@ -1802,7 +1732,7 @@ impl Router {
   pub(crate) fn may_observe(&self) -> bool {
     self.merged_layers
       || !self.middlewares.is_empty()
-      || !self.route_middlewares.is_empty()
+      || !self.scope_middlewares.is_empty()
       || !self.nested.is_empty()
   }
 

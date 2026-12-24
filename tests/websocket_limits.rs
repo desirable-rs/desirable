@@ -5,12 +5,11 @@
 
 use desirable::test::TestServer;
 use desirable::websocket::{CloseCode, CloseFrame, Message};
-use desirable::{Router, WebSocketConn, WebSocketLimits};
+use desirable::{Router, WebSocketConn, WebSocketError, WebSocketLimits};
 use futures_util::{SinkExt as _, StreamExt as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::error::Error as WsError;
 
 /// A payload comfortably above the 1 KiB limit used in this suite.
 const BIG: usize = 4096;
@@ -35,7 +34,7 @@ async fn oversized_message_closes_the_connection_with_1009() {
               let _ = conn.send(msg).await;
             }
             Err(err) => {
-              flag.store(matches!(err, WsError::Capacity(_)), Ordering::SeqCst);
+              flag.store(matches!(err, WebSocketError::Capacity), Ordering::SeqCst);
               break;
             }
           }

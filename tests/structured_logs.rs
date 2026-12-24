@@ -8,6 +8,7 @@ use tokio::sync::{Notify, mpsc};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::SubscriberExt;
 
+use desirable::http::StatusCode;
 use desirable::test::TestServer;
 use desirable::{
   Body, ConcurrencyLimit, Logger, Metrics, Request, RequestId, Response, Router, Timeout,
@@ -57,8 +58,12 @@ async fn response(events: &mut Events, route: &str, status: u16) -> BTreeMap<Str
 
 async fn rendered_responses(events: &mut Events) {
   let metrics = Metrics::new().with_route_metrics();
-  let mut child =
-    Router::new().error_handler(|_| Response::builder().status_u16(422).text("invalid").unwrap());
+  let mut child = Router::new().error_handler(|_| {
+    Response::builder()
+      .status(StatusCode::UNPROCESSABLE_ENTITY)
+      .text("invalid")
+      .unwrap()
+  });
   child.get("/users/:id", |_| async {
     Err::<(), _>(error_msg("PRIVATE-error"))
   });

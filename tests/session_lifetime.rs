@@ -30,14 +30,12 @@ fn app(manager: SessionManager) -> Router {
   app.get("/", |req: Request| async move {
     req
       .session()
-      .lock()
-      .unwrap()
       .get::<String>("user")
       .unwrap()
       .unwrap_or_else(|| "guest".to_owned())
   });
   app.post("/logout", |req: Request| async move {
-    req.session().lock().unwrap().destroy();
+    req.session().destroy();
     "ok"
   });
   app
@@ -85,6 +83,10 @@ fn validates_final_prefix_configuration() {
   }
   assert!(
     SessionManager::try_new(config().cookie_name("__Secure-id").domain("example.org")).is_ok()
+  );
+  assert_eq!(
+    SessionConfig::try_new(b"short").unwrap_err(),
+    desirable::SessionConfigError::KeyTooShort
   );
 }
 
@@ -220,8 +222,8 @@ async fn concurrent_logout_prevents_read_only_cookie_renewal() {
   router.get("/revoke", move |req: Request| {
     let manager = manager.clone();
     async move {
-      let id = req.session().lock().unwrap().id().to_owned();
-      assert!(req.session().lock().unwrap().contains_key("user"));
+      let id = req.session().id().to_owned();
+      assert!(req.session().contains_key("user"));
       manager.revoke_session(&id).await.unwrap();
       "ok"
     }

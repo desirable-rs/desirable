@@ -21,7 +21,7 @@
 //! wait
 //! ```
 //!
-//! `with` covers the entire router. `route_layer` covers subsequent routes only.
+//! `with` covers the entire router. `scope` covers the block passed to it.
 
 use std::time::Duration;
 
@@ -49,15 +49,16 @@ async fn main() -> desirable::Result<()> {
   app.get("/items/:id", |_| async { "item" });
 
   app.post("/upload", |mut req: Request| async move {
-    let _bytes = req.body::<serde_json::Value>().await?;
+    let _value: serde_json::Value = req.json().await?;
     Ok::<_, desirable::Error>(Response::builder().text("uploaded"))
   });
 
   // Only this route uses the single worker. The homepage stays responsive.
-  app.route_layer(ConcurrencyLimit::new(1));
-  app.get("/slow", |_| async {
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    "finished"
+  app.scope(ConcurrencyLimit::new(1), |app| {
+    app.get("/slow", |_| async {
+      tokio::time::sleep(Duration::from_secs(1)).await;
+      "finished"
+    });
   });
 
   desirable::new("127.0.0.1:3000").run(app).await

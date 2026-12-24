@@ -107,7 +107,7 @@ fn app(manager: SessionManager, control: Arc<Control>) -> Router {
     let calls = Arc::clone(&login_calls);
     async move {
       calls.handler_calls.fetch_add(1, Ordering::SeqCst);
-      req.session().lock().unwrap().insert("user", "alice")?;
+      req.session().insert("user", "alice")?;
       Ok::<_, desirable::Error>(Response::builder().text("logged in"))
     }
   });
@@ -117,18 +117,18 @@ fn app(manager: SessionManager, control: Arc<Control>) -> Router {
     let calls = Arc::clone(&me_calls);
     async move {
       calls.handler_calls.fetch_add(1, Ordering::SeqCst);
-      let user: Option<String> = req.session().lock().unwrap().get("user")?;
+      let user: Option<String> = req.session().get("user")?;
       Ok::<_, desirable::Error>(Response::builder().text(user.unwrap_or_else(|| "guest".into())))
     }
   });
 
   app.post("/logout", |req: Request| async move {
-    req.session().lock().unwrap().destroy();
+    req.session().destroy();
     Ok::<_, desirable::Error>(Response::builder().text("logged out"))
   });
 
   app.post("/rotate", |req: Request| async move {
-    req.session().lock().unwrap().regenerate_id();
+    req.session().regenerate_id();
     Ok::<_, desirable::Error>(Response::builder().text("rotated"))
   });
   app

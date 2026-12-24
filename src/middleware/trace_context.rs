@@ -99,7 +99,7 @@ impl Request {
 #[async_trait::async_trait]
 impl Middleware for TraceContext {
   async fn handle(&self, mut req: Request, next: Next<'_>) -> Result {
-    let metadata = TraceMetadata::parse(req.inner.headers());
+    let metadata = TraceMetadata::parse(req.hyper().headers());
     if let Some(scope) = req.extensions().get::<Completion>()
       && let Some(parent) = &metadata.parent
     {

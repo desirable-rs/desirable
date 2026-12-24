@@ -64,7 +64,9 @@ async fn precedence_and_allow_are_stable_across_registration_orders() {
       };
     }
     app.post("/items/:id", |_| async { "posted" });
-    app.head("/items/me", |_| async { (204u16, "") });
+    app.head("/items/me", |_| async {
+      (desirable::http::StatusCode::NO_CONTENT, "")
+    });
     let server = TestServer::spawn(app).await;
     for (path, body) in [
       ("/items/me", "literal"),
@@ -148,7 +150,7 @@ async fn mount_stripping_uses_the_uri_after_outer_middleware() {
   impl Middleware for Rewrite {
     async fn handle(&self, mut req: Request, next: Next<'_>) -> Result {
       assert_eq!(req.param_str("org")?, "a");
-      *req.inner.uri_mut() = "/org/longer/inside?new=1".parse().unwrap();
+      *req.hyper_mut().uri_mut() = "/org/longer/inside?new=1".parse().unwrap();
       next.run(req).await
     }
   }

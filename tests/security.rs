@@ -136,7 +136,7 @@ async fn session_handlers_and_csrf_coexist() {
   app.with(Csrf::new());
   app.with(SessionLayer::new(manager));
   app.get("/", |req: Request| async move {
-    req.session().lock().unwrap().insert("k", "v")?;
+    req.session().insert("k", "v")?;
     Ok::<_, desirable::Error>(Response::builder().text("ok"))
   });
 

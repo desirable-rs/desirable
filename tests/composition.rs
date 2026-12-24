@@ -293,14 +293,15 @@ async fn nested_error_renderer_renders_child_errors_and_panics() {
 }
 
 #[tokio::test]
-async fn route_layer_wraps_a_mount_registered_after_it() {
+async fn scope_wraps_a_mount_registered_inside_it() {
   let mut child = Router::new();
   child.get("/thing", |_| async { "thing" });
 
   let mut app = Router::new();
   app.get("/open", |_| async { "open" });
-  app.route_layer(Auth);
-  app.nest("/api", child);
+  app.scope(Auth, |app| {
+    app.nest("/api", child);
+  });
 
   let server = TestServer::spawn(app).await;
   assert_eq!(server.get("/open").await.status(), StatusCode::OK);

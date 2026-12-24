@@ -1,6 +1,6 @@
 //! Router-wide middleware semantics: `with` covers routes registered before
 //! and after it plus 404/405 fallbacks; `merge` preserves child scopes; and
-//! `route_layer` remains available for explicit registration-order scoping.
+//! `scope` provides explicit registration-order scoping.
 
 use desirable::{Middleware, Next, Request, Response, Result, Router, test::TestServer};
 use std::sync::{Arc, Mutex};
@@ -122,16 +122,20 @@ async fn merge_keeps_child_scope_and_parent_middleware_wraps_all() {
 }
 
 #[tokio::test]
-async fn route_layer_applies_only_to_routes_registered_after_it() {
+async fn scope_applies_only_to_routes_registered_inside_it() {
   let log = Arc::new(Mutex::new(Vec::new()));
 
   let mut app = Router::new();
   app.get("/public", |_| async { "public" });
-  app.route_layer(Record {
-    label: "scoped",
-    log: Arc::clone(&log),
-  });
-  app.get("/scoped", |_| async { "scoped" });
+  app.scope(
+    Record {
+      label: "scoped",
+      log: Arc::clone(&log),
+    },
+    |app| {
+      app.get("/scoped", |_| async { "scoped" });
+    },
+  );
 
   let server = TestServer::spawn(app).await;
 
@@ -147,7 +151,7 @@ async fn route_layer_applies_only_to_routes_registered_after_it() {
   assert_eq!(&*log.lock().unwrap(), &["scoped"]);
   log.lock().unwrap().clear();
 
-  // Fallbacks are wrapped by router-wide `with`, never by `route_layer`.
+  // Fallbacks are wrapped by router-wide `with`, never by `scope`.
   let res = server.get("/missing").await;
   assert_eq!(res.status(), hyper::StatusCode::NOT_FOUND);
   assert!(log.lock().unwrap().is_empty());

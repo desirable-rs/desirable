@@ -6,14 +6,14 @@
 use std::time::Duration;
 
 use desirable::http::StatusCode;
-use desirable::test::{MultipartBody, TestClient, TestServer};
+use desirable::test::{TestClient, TestServer};
 use desirable::{
   BodyLimit, ConcurrencyLimit, Csrf, Error, RateLimit, Request, Response, Router, Timeout,
 };
 
 #[tokio::test]
 async fn response_status_helpers_keep_status_and_content_type() {
-  let json = Response::json_with_status(
+  let json = Response::json(
     StatusCode::UNAUTHORIZED,
     serde_json::json!({ "code": 401, "message": "unauthorized" }),
   );
@@ -30,8 +30,8 @@ async fn response_status_helpers_keep_status_and_content_type() {
     "text/plain; charset=utf-8"
   );
 
-  // json() remains 200-only; the docs point to json_with_status.
-  let ok = Response::json(serde_json::json!({ "ok": true }));
+  // json_ok() is the explicit 200-only constructor.
+  let ok = Response::json_ok(serde_json::json!({ "ok": true }));
   assert_eq!(ok.status(), StatusCode::OK);
 }
 
@@ -136,9 +136,10 @@ async fn body_limit_for_path_on_the_middleware_raises_specific_paths() {
 async fn multiple_body_limits_never_raise_the_smallest_limit() {
   let mut app = Router::new();
   app.with(BodyLimit::new(512));
-  app.route_layer(BodyLimit::new(4096));
-  app.post("/upload", |mut req: Request| async move {
-    Ok::<_, Error>(format!("{}", req.bytes().await?.len()))
+  app.scope(BodyLimit::new(4096), |app| {
+    app.post("/upload", |mut req: Request| async move {
+      Ok::<_, Error>(format!("{}", req.bytes().await?.len()))
+    });
   });
 
   let client = TestClient::new(app);
@@ -233,7 +234,7 @@ async fn prefixed_router_override_patterns_apply_the_prefix() {
 #[tokio::test]
 async fn router_error_handler_renders_middleware_rejections_as_json() {
   let mut app = Router::new().error_handler(|err| {
-    Response::json_with_status(
+    Response::json(
       err.status(),
       serde_json::json!({ "code": err.status().as_u16(), "message": err.public_message() }),
     )
@@ -287,7 +288,7 @@ async fn router_error_handler_renders_middleware_rejections_as_json() {
 #[tokio::test]
 async fn timeout_rejection_uses_the_router_error_handler() {
   let mut app = Router::new().error_handler(|err| {
-    Response::json_with_status(
+    Response::json(
       err.status(),
       serde_json::json!({ "code": err.status().as_u16(), "message": err.public_message() }),
     )
@@ -306,7 +307,7 @@ async fn timeout_rejection_uses_the_router_error_handler() {
 #[tokio::test]
 async fn csrf_rejection_uses_the_router_error_handler_and_keeps_the_cookie() {
   let mut app = Router::new().error_handler(|err| {
-    Response::json_with_status(
+    Response::json(
       err.status(),
       serde_json::json!({ "error": err.public_message() }),
     )
@@ -333,7 +334,7 @@ async fn concurrency_rejection_uses_the_router_error_handler_and_keeps_headers()
   let entered = std::sync::Arc::new(tokio::sync::Notify::new());
   let release = std::sync::Arc::new(tokio::sync::Notify::new());
   let mut app = Router::new().error_handler(|err| {
-    Response::json_with_status(
+    Response::json(
       err.status(),
       serde_json::json!({ "error": err.public_message() }),
     )
@@ -429,7 +430,7 @@ async fn test_clients_build_multipart_forms_and_field_errors_use_question_mark()
           _ => {}
         }
       }
-      Ok::<_, Error>(Response::json(Summary {
+      Ok::<_, Error>(Response::json_ok(Summary {
         note,
         file_name,
         size,
@@ -438,10 +439,9 @@ async fn test_clients_build_multipart_forms_and_field_errors_use_question_mark()
     app
   };
 
-  let form =
-    MultipartBody::new()
-      .text("note", "hello")
-      .file("file", "data.txt", "text/plain", b"content");
+  let form = desirable::test::MultipartBody::new()
+    .text("note", "hello")
+    .file("file", "data.txt", "text/plain", b"content");
   let expected = serde_json::json!({
     "note": "hello",
     "file_name": "data.txt",

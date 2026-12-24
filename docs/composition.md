@@ -7,7 +7,6 @@ the ownership boundary.
 | --- | --- |
 | Middleware for every request in this router, including 404 and 405 | `Router::with` |
 | Middleware around an explicit block of registrations | `Router::scope` |
-| Middleware only for routes registered after the call (legacy order-dependent form) | `Router::route_layer` |
 | A child application with its own fallbacks, middleware, state, and error renderer | `Router::nest` or `Router::nest_with` |
 | Flatten another router's routes and state into this router | `Router::merge` |
 | Shared value available to handlers by type | `Router::with_state` or `Router::set_state` |
@@ -20,9 +19,7 @@ and apply at dispatch time.
 
 `Router::scope(middleware, |r| { ... })` applies `middleware` to routes and
 mounts registered inside the closure and restores the previous chain
-afterwards. Prefer it over `Router::route_layer` for new code: `scope` makes
-the boundary explicit, while `route_layer` depends on registration order and
-logs a warning in debug builds when called after routes were added.
+afterwards. Routes registered before or after the closure are not wrapped.
 
 ## Nested application
 
@@ -52,13 +49,14 @@ fn app() -> Router {
         .status(err.status())
         .header_str("x-api", "1")
         .json(serde_json::json!({ "error": err.public_message() }))
+        .unwrap()
     });
     api.get("/items/:id", |req: Request| async move {
       let tenant = req.param::<String>("tenant")?;
       let id = req.param::<String>("id")?;
       let api = req.require_state::<ApiState>()?;
       let root = req.require_state::<AppState>()?;
-      Ok::<_, Error>(Response::json(serde_json::json!({
+      Ok::<_, Error>(Response::json_ok(serde_json::json!({
         "tenant": tenant,
         "id": id,
         "api": api.name,

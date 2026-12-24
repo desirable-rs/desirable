@@ -65,15 +65,15 @@ fn response_creation_benchmark(c: &mut Criterion) {
   });
 
   c.bench_function("response_with_status_200", |b| {
-    b.iter(|| Response::with_status(200, "OK".to_string()))
+    b.iter(|| Response::text(desirable::http::StatusCode::OK, "OK"))
   });
 
   c.bench_function("response_with_status_404", |b| {
-    b.iter(|| Response::with_status(404, "Not Found".to_string()))
+    b.iter(|| Response::text(desirable::http::StatusCode::NOT_FOUND, "Not Found"))
   });
 
   c.bench_function("response_redirect_302", |b| {
-    b.iter(|| Response::redirect(302, "/new-location"))
+    b.iter(|| Response::redirect(desirable::http::StatusCode::FOUND, "/new-location"))
   });
 
   c.bench_function("response_json_small", |b| {
@@ -82,7 +82,7 @@ fn response_creation_benchmark(c: &mut Criterion) {
       status: String,
     }
     b.iter(|| {
-      Response::json(SmallJson {
+      Response::json_ok(SmallJson {
         status: "ok".to_string(),
       })
     })
@@ -102,7 +102,7 @@ fn response_creation_benchmark(c: &mut Criterion) {
       price: f64,
     }
     b.iter(|| {
-      Response::json(LargeJson {
+      Response::json_ok(LargeJson {
         id: 1,
         name: "Test User".to_string(),
         email: "test@example.com".to_string(),
@@ -138,11 +138,11 @@ fn into_response_benchmark(c: &mut Criterion) {
   c.bench_function("into_response_unit", |b| b.iter(|| ().into_response()));
 
   c.bench_function("into_response_tuple_status_str", |b| {
-    b.iter(|| (200, "OK").into_response())
+    b.iter(|| (desirable::http::StatusCode::OK, "OK").into_response())
   });
 
-  c.bench_function("into_response_tuple_u16_str", |b| {
-    b.iter(|| (404, "Not Found").into_response())
+  c.bench_function("into_response_tuple_status_not_found", |b| {
+    b.iter(|| (desirable::http::StatusCode::NOT_FOUND, "Not Found").into_response())
   });
 
   c.bench_function("into_response_result_ok", |b| {

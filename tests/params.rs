@@ -16,8 +16,8 @@ async fn public_params_preserve_nested_captures_and_typed_access() {
     assert_eq!(entries, [("id", "42"), ("tenant", "a%2Fb")]);
     assert_eq!(req.params().len(), 2);
     assert_eq!(req.params().find("missing"), None);
-    assert_eq!(&req.params["id"], "42");
-    let owned: Params = req.params;
+    assert_eq!(req.params().find("id"), Some("42"));
+    let owned: Params = req.params().clone();
     assert_eq!((&owned).into_iter().len(), 2);
     format!("{tenant}/{id}")
   });

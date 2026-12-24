@@ -43,7 +43,7 @@ pub(crate) fn valid_origin(value: &str) -> bool {
 }
 
 pub(crate) fn single_header<'a>(req: &'a Request, name: &str) -> Option<&'a header::HeaderValue> {
-  let mut values = req.inner.headers().get_all(name).iter();
+  let mut values = req.hyper().headers().get_all(name).iter();
   let first = values.next()?;
   values.next().is_none().then_some(first)
 }

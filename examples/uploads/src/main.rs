@@ -57,12 +57,15 @@ async fn main() -> Result<()> {
               written += chunk.len() as u64;
             }
             file.flush().await?;
-            saved.push(format!("{filename} -> {} ({written} bytes)", path.display()));
+            saved.push(format!(
+              "{filename} -> {} ({written} bytes)",
+              path.display()
+            ));
           }
           _ => {}
         }
       }
-      Ok::<_, desirable::Error>(Response::json(serde_json::json!({ "saved": saved })))
+      Ok::<_, desirable::Error>(Response::json_ok(serde_json::json!({ "saved": saved })))
     }
   });
 

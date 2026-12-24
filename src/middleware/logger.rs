@@ -101,28 +101,24 @@ impl<'a> AccessResponse<'a> {
 ///
 /// Construct with [`Logger::structured`]. Install before middleware that may
 /// reject requests to include their responses. Each registration emits once.
-#[derive(Clone, Copy, Debug)]
+/// An optional response hook can be installed with
+/// [`StructuredLogger::on_response`].
+#[derive(Clone)]
 pub struct StructuredLogger {
   request_id: bool,
+  hook: Option<ResponseHook>,
+}
+
+impl std::fmt::Debug for StructuredLogger {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("StructuredLogger")
+      .field("request_id", &self.request_id)
+      .field("hooked", &self.hook.is_some())
+      .finish()
+  }
 }
 
 type ResponseHook = std::sync::Arc<dyn Fn(AccessResponse<'_>) + Send + Sync>;
-
-/// [`StructuredLogger`] with a response hook installed through
-/// [`StructuredLogger::on_response`].
-#[derive(Clone)]
-pub struct HookedStructuredLogger {
-  request_id: bool,
-  hook: ResponseHook,
-}
-
-impl std::fmt::Debug for HookedStructuredLogger {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("HookedStructuredLogger")
-      .field("request_id", &self.request_id)
-      .finish_non_exhaustive()
-  }
-}
 
 impl Logger {
   /// Emits an INFO event on `desirable::access` with `method`, `route`,
@@ -143,19 +139,9 @@ impl Logger {
   /// ```
   #[must_use]
   pub fn structured() -> StructuredLogger {
-    StructuredLogger { request_id: false }
-  }
-
-  /// Emits structured access events and calls `hook` once per event with the
-  /// final status, route template and response time. Equivalent to
-  /// `Logger::structured().on_response(hook)`.
-  #[must_use]
-  pub fn structured_on_response(
-    hook: impl Fn(AccessResponse<'_>) + Send + Sync + 'static,
-  ) -> HookedStructuredLogger {
-    HookedStructuredLogger {
+    StructuredLogger {
       request_id: false,
-      hook: std::sync::Arc::new(hook),
+      hook: None,
     }
   }
 }
@@ -190,22 +176,8 @@ impl StructuredLogger {
   /// # let _ = app;
   /// ```
   #[must_use]
-  pub fn on_response(
-    self,
-    hook: impl Fn(AccessResponse<'_>) + Send + Sync + 'static,
-  ) -> HookedStructuredLogger {
-    HookedStructuredLogger {
-      request_id: self.request_id,
-      hook: std::sync::Arc::new(hook),
-    }
-  }
-}
-
-impl HookedStructuredLogger {
-  /// Includes `request_id` from a preceding [`RequestId`](crate::RequestId).
-  #[must_use]
-  pub fn with_request_id(mut self) -> Self {
-    self.request_id = true;
+  pub fn on_response(mut self, hook: impl Fn(AccessResponse<'_>) + Send + Sync + 'static) -> Self {
+    self.hook = Some(std::sync::Arc::new(hook));
     self
   }
 }
@@ -272,15 +244,7 @@ fn register_access_log(req: &Request, request_id: bool, hook: Option<ResponseHoo
 #[async_trait::async_trait]
 impl Middleware for StructuredLogger {
   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
-    register_access_log(&req, self.request_id, None);
-    next.run(req).await
-  }
-}
-
-#[async_trait::async_trait]
-impl Middleware for HookedStructuredLogger {
-  async fn handle(&self, req: Request, next: Next<'_>) -> Result {
-    register_access_log(&req, self.request_id, Some(self.hook.clone()));
+    register_access_log(&req, self.request_id, self.hook.clone());
     next.run(req).await
   }
 }

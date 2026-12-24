@@ -14,7 +14,7 @@ async fn default_body_limit_rejects_oversized_bodies_with_413() {
   // trips while buffering, before parsing matters).
   let mut app = Router::new();
   app.post("/echo", |mut req: Request| async move {
-    let value: serde_json::Value = req.body().await?;
+    let value: serde_json::Value = req.json().await?;
     Ok::<_, desirable::Error>(Response::builder().text(format!("{}", value.is_object())))
   });
 
@@ -32,7 +32,7 @@ async fn body_limit_setter_lowers_and_raises_the_cap() {
   fn app() -> Router {
     let mut app = Router::new();
     app.post("/echo", |mut req: Request| async move {
-      let _: serde_json::Value = req.body().await?;
+      let _: serde_json::Value = req.json().await?;
       Ok::<_, desirable::Error>(Response::builder().text("ok"))
     });
     app
@@ -61,7 +61,7 @@ async fn body_limit_middleware_overrides_the_server_default() {
   let mut app = Router::new();
   app.with(BodyLimit::new(1024 * 1024));
   app.post("/echo", |mut req: Request| async move {
-    let _: serde_json::Value = req.body().await?;
+    let _: serde_json::Value = req.json().await?;
     Ok::<_, desirable::Error>(Response::builder().text("ok"))
   });
 
@@ -146,7 +146,7 @@ async fn max_connections_rejects_overflow_and_recovers() {
 async fn no_body_limit_restores_unbounded_buffering() {
   let mut app = Router::new();
   app.post("/echo", |mut req: Request| async move {
-    let _: serde_json::Value = req.body().await?;
+    let _: serde_json::Value = req.json().await?;
     Ok::<_, desirable::Error>(Response::builder().text("ok"))
   });
 

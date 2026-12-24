@@ -114,6 +114,7 @@ fn json_error_renderer(err: desirable::Error) -> Response {
   Response::builder()
     .status(err.status())
     .json(serde_json::json!({ "status": err.status().as_u16() }))
+    .unwrap()
 }
 
 #[tokio::test]

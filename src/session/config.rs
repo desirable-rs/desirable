@@ -1,5 +1,6 @@
 //! Configuration builder for session cookies.
 
+use super::SessionConfigError;
 use super::data::{DEFAULT_COOKIE_NAME, DEFAULT_MAX_AGE_SECS};
 use rand::Rng as _;
 
@@ -118,11 +119,29 @@ impl SessionConfig {
   /// let config = SessionConfig::new(key);
   /// ```
   pub fn new(signing_key: &[u8]) -> Self {
-    assert!(
-      signing_key.len() >= 32,
-      "signing key must be at least 32 bytes"
-    );
-    Self {
+    Self::try_new(signing_key).expect("invalid session configuration")
+  }
+
+  /// Creates a new `SessionConfig`, returning an error when the signing key is
+  /// shorter than 32 bytes.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// use desirable::{SessionConfig, SessionConfigError};
+  ///
+  /// assert_eq!(
+  ///     SessionConfig::try_new(b"short").unwrap_err(),
+  ///     SessionConfigError::KeyTooShort
+  /// );
+  /// let config = SessionConfig::try_new(&[7; 32]).unwrap();
+  /// # let _ = config;
+  /// ```
+  pub fn try_new(signing_key: &[u8]) -> std::result::Result<Self, SessionConfigError> {
+    if signing_key.len() < 32 {
+      return Err(SessionConfigError::KeyTooShort);
+    }
+    Ok(Self {
       cookie_name: DEFAULT_COOKIE_NAME.to_string(),
       path: "/".to_string(),
       domain: None,
@@ -131,7 +150,27 @@ impl SessionConfig {
       same_site: cookie::SameSite::Lax,
       max_age_secs: Some(DEFAULT_MAX_AGE_SECS),
       signing_key: signing_key.to_vec(),
+    })
+  }
+
+  /// Validates the complete configuration: key length and reserved cookie
+  /// prefixes.
+  ///
+  /// Called by [`SessionManager::try_new`](crate::SessionManager::try_new),
+  /// so a manually constructed `SessionConfig` is still checked.
+  pub(crate) fn validate(&self) -> std::result::Result<(), SessionConfigError> {
+    if self.signing_key.len() < 32 {
+      return Err(SessionConfigError::KeyTooShort);
     }
+    let name = self.cookie_name.to_ascii_lowercase();
+    let host = name.starts_with("__host-");
+    if (host || name.starts_with("__secure-")) && !self.secure {
+      return Err(SessionConfigError::InsecurePrefix);
+    }
+    if host && (self.path != "/" || self.domain.is_some()) {
+      return Err(SessionConfigError::HostPrefixScope);
+    }
+    Ok(())
   }
 
   /// Sets the name of the session cookie.

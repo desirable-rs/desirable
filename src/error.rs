@@ -1,11 +1,17 @@
 use crate::Response;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use thiserror::Error;
 
 pub(crate) type ErrorRenderer = Arc<dyn Fn(Error) -> Response + Send + Sync>;
 
-static ERROR_RENDERER: OnceLock<ErrorRenderer> = OnceLock::new();
+static ERROR_RENDERER: std::sync::RwLock<Option<ErrorRenderer>> = std::sync::RwLock::new(None);
+
+fn global_error_renderer() -> Option<ErrorRenderer> {
+  match ERROR_RENDERER.read() {
+    Ok(guard) => guard.as_ref().map(Arc::clone),
+    Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+  }
+}
 
 /// Router-local error renderer carried on the request so middleware can render
 /// rejections through the same policy as handler errors.
@@ -32,24 +38,25 @@ impl RejectionRenderer {
   /// renderer when installed. Without a custom renderer it returns `default`,
   /// preserving the middleware's exact static rejection response.
   pub(crate) fn render(self, err: Error, default: impl FnOnce() -> Response) -> Response {
-    match self.0 {
+    match self.0.or_else(global_error_renderer) {
       Some(renderer) => renderer(err),
-      None => match ERROR_RENDERER.get() {
-        Some(renderer) => renderer(err),
-        None => default(),
-      },
+      None => default(),
     }
   }
 }
 
 /// Sets a process-wide custom renderer for [`enum@Error`] responses.
 ///
-/// Call this once at startup (e.g. from `main`) to render every handler
-/// error through your own function — typically to emit a uniform JSON error
-/// envelope. Setting it twice keeps the first renderer.
+/// Call this at startup (e.g. from `main`) to render every handler error
+/// through your own function — typically to emit a uniform JSON error
+/// envelope. Calling it again replaces the previous renderer; use
+/// [`clear_error_handler`] to restore the default policy, and prefer
+/// [`Router::error_handler`](crate::Router::error_handler) when multiple
+/// routers need different renderers.
 ///
-/// Without a custom renderer, client errors (`4xx`) keep their message and
-/// server errors (`5xx`) return a generic `"internal server error"` body.
+/// Without a custom renderer, client errors (`4xx`) use
+/// [`Error::public_message`] and server errors (`5xx`) return a generic
+/// `"internal server error"` body.
 ///
 /// # Example
 ///
@@ -63,16 +70,33 @@ impl RejectionRenderer {
 ///       "error": err.public_message(),
 ///       "status": err.status().as_u16(),
 ///     }))
+///     .unwrap()
 /// });
 /// ```
 pub fn set_error_handler(renderer: impl Fn(Error) -> Response + Send + Sync + 'static) {
-  let _ = ERROR_RENDERER.set(Arc::new(renderer));
+  let mut guard = match ERROR_RENDERER.write() {
+    Ok(guard) => guard,
+    Err(poisoned) => poisoned.into_inner(),
+  };
+  *guard = Some(Arc::new(renderer));
+}
+
+/// Clears the process-wide renderer installed by [`set_error_handler`],
+/// restoring the default client-safe error policy.
+///
+/// Primarily for tests and embedded applications that share one process.
+pub fn clear_error_handler() {
+  let mut guard = match ERROR_RENDERER.write() {
+    Ok(guard) => guard,
+    Err(poisoned) => poisoned.into_inner(),
+  };
+  *guard = None;
 }
 
 /// Renders an error to a response via the custom renderer when installed,
 /// otherwise through the default 4xx/5xx policy.
 pub(crate) fn render_error(err: Error) -> Response {
-  match ERROR_RENDERER.get() {
+  match global_error_renderer() {
     Some(renderer) => renderer(err),
     None => default_render_error(&err),
   }
@@ -81,7 +105,7 @@ pub(crate) fn render_error(err: Error) -> Response {
 /// Renders an error like [`render_error`], but without the default policy's
 /// log line. Used for panics, which the server logs with a dedicated event.
 pub(crate) fn quiet_render_error(err: Error) -> Response {
-  match ERROR_RENDERER.get() {
+  match global_error_renderer() {
     Some(renderer) => renderer(err),
     None => default_error_response(&err),
   }
@@ -105,8 +129,8 @@ fn default_render_error(err: &Error) -> Response {
   response
 }
 
-/// The default 4xx/5xx policy: client errors keep their message, server
-/// errors get a generic body (still with their own 5xx status when
+/// The default 4xx/5xx policy: client errors use [`Error::public_message`],
+/// server errors get a generic body (still with their own 5xx status when
 /// [`Error::with_status`] set one).
 fn default_error_response(err: &Error) -> Response {
   use hyper::StatusCode;
@@ -116,16 +140,12 @@ fn default_error_response(err: &Error) -> Response {
     if status == StatusCode::INTERNAL_SERVER_ERROR {
       Response::status_text(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     } else {
-      Response::with_status_code(status, "internal server error".to_string())
+      Response::text(status, "internal server error".to_string())
     }
   } else {
-    #[cfg(feature = "multipart")]
-    if let Error::Multipart(multipart) = err
-      && multipart_error_status(multipart) == StatusCode::PAYLOAD_TOO_LARGE
-    {
-      return Response::status_text(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
-    }
-    Response::with_status_code(err.status(), err.to_string())
+    // Client-facing text is always the static public message; parser
+    // diagnostics stay in `Display` and server logs.
+    Response::text(err.status(), err.public_message().to_string())
   }
 }
 
@@ -209,7 +229,7 @@ pub enum Error {
   /// Malformed `multipart/form-data` request (feature `multipart`)
   #[cfg(feature = "multipart")]
   #[error("multipart error {0:?}")]
-  Multipart(#[from] multer::Error),
+  Multipart(#[from] crate::multipart::MultipartError),
 }
 
 impl Error {
@@ -317,11 +337,11 @@ impl Error {
   }
 }
 
-/// Maps a `multer` error to a status: a body-limit failure wrapped inside the
-/// multipart stream is still `413 Payload Too Large`; other parse errors
+/// Maps a multipart error to a status: a body-limit failure wrapped inside
+/// the multipart stream is still `413 Payload Too Large`; other parse errors
 /// remain `400 Bad Request`.
 #[cfg(feature = "multipart")]
-fn multipart_error_status(err: &multer::Error) -> hyper::StatusCode {
+fn multipart_error_status(err: &crate::multipart::MultipartError) -> hyper::StatusCode {
   use std::error::Error as _;
   let too_large = err
     .source()
@@ -533,12 +553,12 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn test_client_errors_keep_message() {
+  async fn test_client_errors_use_public_message() {
     use http_body_util::BodyExt as _;
 
     let response: Response = missing_param("user_id").into();
     let body = response.into_inner().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(body.to_vec()).unwrap();
-    assert!(text.contains("user_id"), "got: {}", text);
+    assert_eq!(text, "bad request");
   }
 }

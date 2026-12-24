@@ -124,7 +124,10 @@ mod tests {
     })
     .await;
     assert!(result.is_err());
-    let response = Response::with_status(408, "request timeout".to_string()).unwrap();
+    let response = Response::text(
+      hyper::StatusCode::REQUEST_TIMEOUT,
+      "request timeout".to_string(),
+    );
     assert_eq!(response.status(), hyper::StatusCode::REQUEST_TIMEOUT);
   }
 

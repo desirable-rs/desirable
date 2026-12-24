@@ -252,7 +252,7 @@ async fn request_form_pairs_preserves_duplicate_keys() {
   let mut app = Router::new();
   app.post("/callback", |mut req: Request| async move {
     let pairs = req.form_pairs().await?;
-    Ok::<_, desirable::Error>(Response::json(pairs))
+    Ok::<_, desirable::Error>(Response::json_ok(pairs))
   });
   let client = TestClient::new(app);
   let res = client
@@ -322,11 +322,11 @@ async fn structured_logger_can_emit_events_without_tracing_subscriber_when_hooke
   let count = Arc::new(AtomicUsize::new(0));
   let counter = Arc::clone(&count);
   let mut app = Router::new();
-  app.with(Logger::structured_on_response(
-    move |_: AccessResponse<'_>| {
+  app.with(
+    Logger::structured().on_response(move |_: AccessResponse<'_>| {
       counter.fetch_add(1, Ordering::SeqCst);
-    },
-  ));
+    }),
+  );
   app.get("/", |_| async { "ok" });
   assert_eq!(TestClient::new(app).get("/").await.status(), StatusCode::OK);
   assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -352,7 +352,7 @@ async fn rate_limit_store_with_memory_store_enforces_quota() {
 
 #[tokio::test]
 async fn response_json_error_payload_remains_200_for_compatibility() {
-  let response = Response::json(serde_json::json!({ "code": 401, "message": "x" }));
+  let response = Response::json_ok(serde_json::json!({ "code": 401, "message": "x" }));
   assert_eq!(response.status(), StatusCode::OK);
 }
 

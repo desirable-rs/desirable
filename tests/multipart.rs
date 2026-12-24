@@ -166,7 +166,7 @@ async fn multipart_field_bytes_and_text_use_question_mark() {
         _ => {}
       }
     }
-    Ok::<_, desirable::Error>(Response::json(serde_json::json!({
+    Ok::<_, desirable::Error>(Response::json_ok(serde_json::json!({
       "note": note,
       "size": size,
     })))

@@ -472,22 +472,55 @@ async fn strong_etag_for(
   meta: &std::fs::Metadata,
 ) -> std::io::Result<String> {
   use sha2::{Digest, Sha256};
-  use std::collections::HashMap;
+  use std::collections::{HashMap, VecDeque};
   use std::sync::{Mutex, OnceLock};
 
-  type EtagCache = Mutex<HashMap<PathBuf, (SystemTime, u64, String)>>;
+  const CACHE_CAPACITY: usize = 1024;
 
-  static CACHE: OnceLock<EtagCache> = OnceLock::new();
-  let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  struct EtagCache {
+    entries: HashMap<PathBuf, (SystemTime, u64, String)>,
+    order: VecDeque<PathBuf>,
+  }
+
+  impl EtagCache {
+    fn get(&self, path: &Path, mtime: SystemTime, size: u64) -> Option<String> {
+      self
+        .entries
+        .get(path)
+        .and_then(|(m, l, tag)| (*m == mtime && *l == size).then(|| tag.clone()))
+    }
+
+    fn insert(&mut self, path: PathBuf, mtime: SystemTime, size: u64, tag: String) {
+      if !self.entries.contains_key(&path) {
+        while self.entries.len() >= CACHE_CAPACITY {
+          let Some(oldest) = self.order.pop_front() else {
+            break;
+          };
+          self.entries.remove(&oldest);
+        }
+        self.order.push_back(path.clone());
+      }
+      self.entries.insert(path, (mtime, size, tag));
+    }
+  }
+
+  static CACHE: OnceLock<Mutex<EtagCache>> = OnceLock::new();
+  let cache = CACHE.get_or_init(|| {
+    Mutex::new(EtagCache {
+      entries: HashMap::new(),
+      order: VecDeque::new(),
+    })
+  });
 
   let mtime = meta.modified()?;
   let size = meta.len();
 
-  if let Some((m, l, tag)) = cache.lock().unwrap().get(path)
-    && *m == mtime
-    && *l == size
+  if let Some(tag) = cache
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .get(path, mtime, size)
   {
-    return Ok(tag.clone());
+    return Ok(tag);
   }
 
   let mut hasher = Sha256::new();
@@ -510,13 +543,10 @@ async fn strong_etag_for(
   }
   let tag = format!("\"{}-{}\"", hex, size);
 
-  {
-    let mut map = cache.lock().unwrap();
-    if map.len() >= 1024 {
-      map.clear();
-    }
-    map.insert(path.to_path_buf(), (mtime, size, tag.clone()));
-  }
+  cache
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .insert(path.to_path_buf(), mtime, size, tag.clone());
   Ok(tag)
 }
 
@@ -572,7 +602,7 @@ async fn try_serve_file_with_cache(
   let mime = mime_for_path(&selected);
   let mut encoding: Option<&'static str> = None;
   if options.precompressed && !index_fallback {
-    let prefs = crate::encoding::Encodings::parse(req.inner.headers());
+    let prefs = crate::encoding::Encodings::parse(req.hyper().headers());
     let mut choices = [(".br", "br", prefs.br), (".gz", "gzip", prefs.gzip)];
     if prefs.gzip > prefs.br {
       choices.swap(0, 1);
@@ -768,7 +798,7 @@ fn precondition_status(
   modified: SystemTime,
 ) -> Option<hyper::StatusCode> {
   use hyper::StatusCode;
-  let headers = req.inner.headers();
+  let headers = req.hyper().headers();
   // HTTP dates have one-second resolution. Ignore repeated or invalid dates.
   let changed_since = |name: header::HeaderName| {
     let mut values = headers.get_all(name).iter();
@@ -1114,12 +1144,6 @@ impl ServeDir {
     );
     self.fallback = Some(file);
     self
-  }
-
-  /// Alias for [`ServeDir::fallback`] emphasizing the SPA use case.
-  #[must_use]
-  pub fn spa_fallback(self, file: impl Into<PathBuf>) -> Self {
-    self.fallback(file)
   }
 
   /// Serves `relative` within this directory, applying traversal and symlink

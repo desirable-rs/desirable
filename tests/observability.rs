@@ -1,6 +1,7 @@
 //! End-to-end tests for the observability round: the `Metrics` middleware
 //! counters and the enriched request span fields.
 
+use desirable::http::StatusCode;
 use desirable::{Metrics, Response, Router, test::TestServer};
 
 #[tokio::test]
@@ -64,7 +65,7 @@ async fn route_metrics_follow_the_winning_registration() {
   let metrics = Metrics::new().with_route_metrics();
   let mut users = Router::new().prefix("/users");
   users.get("/:id", |_| async { "user" });
-  users.get("/me", |_| async { (404u16, "gone") });
+  users.get("/me", |_| async { (StatusCode::NOT_FOUND, "gone") });
   let mut api = Router::new();
   api.merge(users);
   let mut app = Router::new();
@@ -135,8 +136,12 @@ async fn final_status_includes_errors_outer_timeouts_and_nested_renderers() {
     Err::<(), _>(Error::with_status(StatusCode::BAD_REQUEST, "bad"))
   });
   app.get("/slow", |_| std::future::pending::<()>());
-  let mut child =
-    Router::new().error_handler(|_| Response::builder().status_u16(422).text("invalid").unwrap());
+  let mut child = Router::new().error_handler(|_| {
+    Response::builder()
+      .status(StatusCode::UNPROCESSABLE_ENTITY)
+      .text("invalid")
+      .unwrap()
+  });
   child.get("/error", |_| async {
     Err::<(), _>(Error::with_status(
       StatusCode::INTERNAL_SERVER_ERROR,
@@ -167,7 +172,9 @@ async fn outer_rewrite_and_merged_observer_use_final_status() {
   impl Middleware for Rewrite {
     async fn handle(&self, req: Request, next: Next<'_>) -> Result {
       let _ = next.run(req).await?;
-      Response::builder().status_u16(503).text("maintenance")
+      Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .text("maintenance")
     }
   }
   let m = Metrics::new().with_route_metrics();

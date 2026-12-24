@@ -114,11 +114,11 @@ impl StateLayer {
 #[derive(Debug)]
 pub struct Request {
   /// The underlying hyper request
-  pub inner: HyperRequest,
+  inner: HyperRequest,
   /// Named path captures. See [`Self::params`] for nesting and shadowing.
-  pub params: Params,
+  params: Params,
   /// The remote socket address of the client
-  pub remote_addr: Option<Arc<SocketAddr>>,
+  remote_addr: Option<Arc<SocketAddr>>,
 }
 
 impl Request {
@@ -215,20 +215,42 @@ impl Request {
     self.inner.extensions_mut()
   }
 
-  /// Returns a mutable reference to the underlying hyper request.
-  pub fn inner(&mut self) -> &mut HyperRequest {
+  pub(crate) fn params_mut(&mut self) -> &mut Params {
+    &mut self.params
+  }
+
+  pub(crate) fn remote_addr_mut(&mut self) -> &mut Option<Arc<SocketAddr>> {
+    &mut self.remote_addr
+  }
+
+  /// Borrows the underlying hyper request.
+  pub fn hyper(&self) -> &HyperRequest {
+    &self.inner
+  }
+
+  /// Mutably borrows the underlying hyper request.
+  pub fn hyper_mut(&mut self) -> &mut HyperRequest {
     &mut self.inner
+  }
+
+  /// Splits the request into its underlying hyper request, route parameters,
+  /// and remote socket address.
+  pub fn into_parts(self) -> (HyperRequest, Params, Option<Arc<SocketAddr>>) {
+    (self.inner, self.params, self.remote_addr)
+  }
+
+  /// Returns the remote socket address of the client.
+  pub fn remote_addr(&self) -> Option<&SocketAddr> {
+    self.remote_addr.as_deref()
   }
 
   /// Deserializes the request body as JSON into type `T`.
   ///
-  /// # Type Parameters
-  ///
-  /// * `T` - A type that implements `serde::DeserializeOwned`
-  ///
-  /// # Returns
-  ///
-  /// The deserialized body, or an error if deserialization fails
+  /// Reads the body (honoring the body limit) and parses it with
+  /// `serde_json`. Each request body can be consumed once; use
+  /// [`Request::bytes`] for the raw payload, [`Request::form`] for
+  /// `application/x-www-form-urlencoded`, or [`Request::multipart`] for
+  /// `multipart/form-data` instead.
   ///
   /// # Example
   ///
@@ -241,15 +263,15 @@ impl Request {
   /// }
   ///
   /// async fn create_user(mut req: Request) -> Result {
-  ///   let user: User = req.body().await?;
+  ///   let user: User = req.json().await?;
   ///   Ok(format!("Created {}", user.name).into())
   /// }
   /// ```
-  pub async fn body<T>(&mut self) -> Result<T>
+  pub async fn json<T>(&mut self) -> Result<T>
   where
     T: serde::de::DeserializeOwned + Send + Sync + 'static,
   {
-    let inner = self.inner();
+    let inner = self.hyper_mut();
     let bytes = Self::collect_body_limited(inner).await?;
     let payload: T = serde_json::from_reader(bytes.reader()).map_err(crate::error::Error::Json)?;
     Ok(payload)
@@ -432,7 +454,8 @@ impl Request {
       drain_deadline: None,
       finished: false,
     };
-    let boundary = multer::parse_boundary(content_type).map_err(crate::Error::Multipart)?;
+    let boundary = multer::parse_boundary(content_type)
+      .map_err(|err| crate::Error::Multipart(crate::multipart::MultipartError::new(err)))?;
     Ok(crate::multipart::Multipart {
       inner: multer::Multipart::new(stream, boundary),
     })
@@ -611,39 +634,9 @@ impl Request {
     }
   }
 
-  /// Deserializes the request body as JSON into type `T`.
-  ///
-  /// This is an alias for [`Request::body`] with a more descriptive name.
-  ///
-  /// # Type Parameters
-  ///
-  /// * `T` - A type that implements `serde::DeserializeOwned`
-  ///
-  /// # Example
-  ///
-  /// ```rust
-  /// # use desirable::{Request, Result};
-  /// #[derive(serde::Deserialize)]
-  /// struct Login {
-  ///   username: String,
-  ///   password: String,
-  /// }
-  ///
-  /// async fn login(mut req: Request) -> Result {
-  ///   let credentials: Login = req.body_json().await?;
-  ///   Ok("Logged in".into())
-  /// }
-  /// ```
-  pub async fn body_json<T>(&mut self) -> Result<T>
-  where
-    T: serde::de::DeserializeOwned + Send + Sync + 'static,
-  {
-    self.body::<T>().await
-  }
-
   /// Reads the raw request body as [`Bytes`], honoring the body limit.
   ///
-  /// Unlike [`Request::body`], this does not parse JSON: it returns the exact
+  /// Unlike [`Request::json`], this does not parse JSON: it returns the exact
   /// bytes sent by the client. The body limit — server default or
   /// [`BodyLimit`](crate::BodyLimit) — applies; exceeding it yields
   /// [`crate::Error::BodyTooLarge`] (`413`).
@@ -658,7 +651,7 @@ impl Request {
   /// }
   /// ```
   pub async fn bytes(&mut self) -> Result<Bytes> {
-    let inner = self.inner();
+    let inner = self.hyper_mut();
     Self::collect_body_limited(inner).await
   }
 
@@ -696,7 +689,7 @@ impl Request {
   where
     T: serde::de::DeserializeOwned,
   {
-    let inner = self.inner();
+    let inner = self.hyper_mut();
     let bytes = Self::collect_body_limited(inner).await?;
     let payload = serde_urlencoded::from_bytes(&bytes).map_err(crate::error::Error::Urlencoded)?;
     Ok(payload)
@@ -732,7 +725,7 @@ impl Request {
   /// }
   /// ```
   pub async fn form_pairs(&mut self) -> Result<Vec<(String, String)>> {
-    let inner = self.inner();
+    let inner = self.hyper_mut();
     let bytes = Self::collect_body_limited(inner).await?;
     let pairs: Vec<(String, String)> =
       serde_urlencoded::from_bytes(&bytes).map_err(crate::error::Error::Urlencoded)?;
@@ -1142,9 +1135,10 @@ impl Request {
   /// Returns the request's session, loaded by the
   /// [`SessionLayer`](crate::SessionLayer) middleware.
   ///
-  /// Dereferences to [`Mutex`](std::sync::Mutex)`<Session>`; modifications
-  /// are persisted via `Set-Cookie` automatically when the response returns
-  /// — and only when the session was actually modified.
+  /// The returned [`SessionHandle`](crate::SessionHandle) exposes session
+  /// methods directly; modifications are persisted via `Set-Cookie`
+  /// automatically when the response returns — and only when the session was
+  /// actually modified.
   ///
   /// When [`SessionLayer`](crate::SessionLayer) is not installed, returns a
   /// detached session whose changes are discarded (a debug-level log notes
@@ -1155,8 +1149,8 @@ impl Request {
   /// ```rust
   /// # use desirable::{Request, Result};
   /// # async fn handler(req: Request) -> Result {
-  /// req.session().lock().unwrap().insert("user_id", 42)?;
-  /// let uid: Option<i32> = req.session().lock().unwrap().get("user_id")?;
+  /// req.session().insert("user_id", 42)?;
+  /// let uid: Option<i32> = req.session().get("user_id")?;
   /// # let _ = uid;
   /// # Ok("".into())
   /// # }

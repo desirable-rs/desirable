@@ -10,7 +10,7 @@ use sha2::Sha256;
 use time::OffsetDateTime;
 
 use super::config::SessionConfig;
-use super::error::SessionError;
+use super::error::{SessionConfigError, SessionError};
 use super::store::SessionStore;
 use super::{Session, SessionData};
 use crate::Result;
@@ -133,17 +133,24 @@ impl SessionManager {
   }
 
   /// Validate the complete cookie configuration after all builders.
-  /// Returns an error for insecure reserved prefixes or a non-host-only
+  /// Returns an error for an insecure reserved prefix or a non-host-only
   /// `__Host-` cookie.
-  pub fn try_new(config: SessionConfig) -> std::result::Result<Self, &'static str> {
-    let name = config.cookie_name.to_ascii_lowercase();
-    let host = name.starts_with("__host-");
-    if (host || name.starts_with("__secure-")) && !config.secure {
-      return Err("prefixed session cookies require Secure");
-    }
-    if host && (config.path != "/" || config.domain.is_some()) {
-      return Err("__Host- requires Path=/ and no Domain");
-    }
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// use desirable::{SessionConfig, SessionConfigError, SessionManager};
+  ///
+  /// let config = SessionConfig::new(&[7; 32])
+  ///     .cookie_name("__Host-session")
+  ///     .path("/app");
+  /// assert_eq!(
+  ///     SessionManager::try_new(config).unwrap_err(),
+  ///     SessionConfigError::HostPrefixScope
+  /// );
+  /// ```
+  pub fn try_new(config: SessionConfig) -> std::result::Result<Self, SessionConfigError> {
+    config.validate()?;
     Ok(Self {
       config: Arc::new(config),
       window: None,

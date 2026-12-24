@@ -63,22 +63,6 @@ pub struct Sse {
 }
 
 impl Sse {
-  /// Create a shared topic retaining the last `capacity` frames. Keep one
-  /// topic per audience outside the handler. Panics if capacity is zero.
-  #[must_use]
-  pub fn with_replay(capacity: usize) -> SseReplay {
-    let (live, _) = broadcast::channel(capacity);
-    SseReplay {
-      topic: Arc::new(Mutex::new(Topic {
-        live,
-        history: VecDeque::new(),
-        capacity,
-        last: 0,
-      })),
-      heartbeat: None,
-    }
-  }
-
   /// Send an event with an application-assigned ID. Removes CR, LF and NUL
   /// from the ID. An empty ID resets the browser's resume cursor.
   pub async fn send_event_with_id(&self, id: &str, event: &str, data: impl AsRef<str>) -> bool {
@@ -251,6 +235,22 @@ pub struct SseReplay {
 }
 
 impl SseReplay {
+  /// Creates a shared topic retaining the last `capacity` frames. Keep one
+  /// topic per audience outside the handler. Panics if capacity is zero.
+  #[must_use]
+  pub fn new(capacity: usize) -> Self {
+    let (live, _) = broadcast::channel(capacity);
+    Self {
+      topic: Arc::new(Mutex::new(Topic {
+        live,
+        history: VecDeque::new(),
+        capacity,
+        last: 0,
+      })),
+      heartbeat: None,
+    }
+  }
+
   /// Send a comment when no event arrives for this long. Panics on zero.
   #[must_use]
   pub fn heartbeat_interval(mut self, interval: Duration) -> Self {
@@ -283,7 +283,7 @@ impl SseReplay {
   /// Old cursors receive the retained suffix. A lagging live client is
   /// disconnected so it can reconnect. Requires a Tokio runtime.
   pub fn subscribe(&self, req: &Request) -> Response {
-    let mut ids = req.inner.headers().get_all("last-event-id").iter();
+    let mut ids = req.hyper().headers().get_all("last-event-id").iter();
     let cursor = ids
       .next()
       .filter(|_| ids.next().is_none())

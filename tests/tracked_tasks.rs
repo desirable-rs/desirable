@@ -194,7 +194,10 @@ async fn handler_can_return_before_its_job_finishes() {
           stop.cancelled().await;
           tx.send("cleaned").await.unwrap();
         })?);
-        desirable::Response::with_status(202, "accepted".into())
+        Ok::<_, desirable::Error>(desirable::Response::status_text(
+          desirable::http::StatusCode::ACCEPTED,
+          "accepted",
+        ))
       }
     });
     let server = TestServer::spawn(app).await;

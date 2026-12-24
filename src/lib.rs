@@ -63,17 +63,18 @@ pub mod websocket;
 
 pub use body::{Body, BodySender, BoxError};
 pub use cors::Cors;
-pub use error::{Error, error_msg, invalid_param, missing_param, set_error_handler};
+pub use error::{
+  Error, clear_error_handler, error_msg, invalid_param, missing_param, set_error_handler,
+};
 pub use fs::{ServeDir, ServeFile, ServeOptions, resolve_within};
 pub use health::Health;
 pub use into_response::IntoResponse;
 pub use kernel::{DynEndpoint, Endpoint, Middleware, Next};
 pub use middleware::{
-  AccessResponse, BodyLimit, ConcurrencyLimit, Csrf, HookedStructuredLogger, Logger,
-  MemoryRateLimitStore, Metrics, MetricsSnapshot, ROUTE_BOUNDS_US, RateLimit, RateLimitDecision,
-  RateLimitKey, RateLimitPolicy, RateLimitStore, RequestId, RequestIdValue, RouteSnapshot,
-  SecurityHeaders, SessionHandle, SessionLayer, StoreErrorPolicy, StructuredLogger, Timeout,
-  TraceContext, TraceMetadata,
+  AccessResponse, BodyLimit, ConcurrencyLimit, Csrf, Logger, MemoryRateLimitStore, Metrics,
+  MetricsSnapshot, ROUTE_BOUNDS_US, RateLimit, RateLimitDecision, RateLimitKey, RateLimitPolicy,
+  RateLimitStore, RequestId, RequestIdValue, RouteSnapshot, SecurityHeaders, SessionHandle,
+  SessionLayer, StoreErrorPolicy, StructuredLogger, Timeout, TraceContext, TraceMetadata,
 };
 #[cfg(feature = "compression")]
 pub use middleware::{Compression, CompressionBuilder, ConfiguredCompression};
@@ -82,10 +83,11 @@ pub use middleware::{DEFAULT_REDIS_RATE_LIMIT_PREFIX, RedisRateLimitStore};
 pub use params::Params;
 pub use request::{Request, RequestBodyStream};
 pub use response::Response;
-pub use router::{RouteConflict, Router};
+pub use router::{AllowedMethods, RouteConflict, Router};
 pub use server::Server;
 pub use session::{
-  MemorySessionStore, Session, SessionConfig, SessionError, SessionManager, SessionStore,
+  MemorySessionStore, Session, SessionConfig, SessionConfigError, SessionError, SessionManager,
+  SessionStore,
 };
 pub use sse::{Sse, SseReplay};
 pub use task::SpawnError;
@@ -93,12 +95,20 @@ pub use task::SpawnError;
 pub use tls::server_config_from_pem;
 #[cfg(feature = "websocket")]
 pub use websocket::{
-  WebSocketCloseReason, WebSocketConn, WebSocketContext, WebSocketLimits, WebSocketMetrics,
-  WebSocketMetricsSnapshot, WebSocketOptions, WebSocketReceiver, WebSocketSender,
+  WebSocketCloseReason, WebSocketConn, WebSocketContext, WebSocketError, WebSocketLimits,
+  WebSocketMetrics, WebSocketMetricsSnapshot, WebSocketOptions, WebSocketReceiver, WebSocketSender,
   WebSocketTrySendError, WebSocketUpgrade,
 };
 
 pub use types::{AnyResult, HyperRequest, HyperResponse, Result};
+
+#[cfg(feature = "multipart")]
+pub use multipart::{MultipartError, MultipartField};
+
+pub use bytes::Bytes;
+pub use cookie::{Cookie, SameSite};
+pub use middleware::body_limit::BodyLimitValue;
+pub use request::ClientIp;
 
 /// Creates a new [`Server`] bound to the given address.
 ///
@@ -139,6 +149,10 @@ mod migration_5 {}
 #[cfg(doctest)]
 #[doc = include_str!("../docs/migration-6.md")]
 mod migration_6 {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../docs/migration-7.md")]
+mod migration_7 {}
 
 #[cfg(doctest)]
 #[doc = include_str!("../docs/composition.md")]

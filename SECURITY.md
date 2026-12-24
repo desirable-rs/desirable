@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are provided for the latest released `6.x` version. Older
+Security fixes are provided for the latest released `7.x` version. Older
 minor releases may receive fixes at the maintainers' discretion when the issue
 is critical and backporting is low risk.
 

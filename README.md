@@ -32,15 +32,16 @@ Local Apple M1 Pro microbenchmark, simple HTTP/1.1 keep-alive responses, median 
 
 Measured on an 8-core Apple M1 Pro with Rust 1.100, `opt-level=3`, thin LTO, 4 server workers, 4 `oha` worker threads and 50 keep-alive connections. Server and load generator share one host, so absolute RPS is host-limited. These are framework hot-path microbenchmarks, not application-level guarantees. See the [reproducible harness](benchmarks/framework-compare/README.md), [raw result](benchmarks/framework-compare/results/2026-12-23-apple-m1-pro.json) and [Benchmark details](#benchmark-details).
 
-Upgrading from 5.x? Read the [6.0 migration guide](docs/migration-6.md).
-From 4.x? Start with the [5.0 migration guide](docs/migration-5.md).
+Upgrading from 6.x? Read the [7.0 migration guide](docs/migration-7.md).
+From 5.x? Start with the [6.0 migration guide](docs/migration-6.md), then
+the [5.0 migration guide](docs/migration-5.md).
 For 3.x projects, start with the [4.0 migration guide](docs/migration-4.md).
 
 ## Quick start
 
 ```toml
 [dependencies]
-desirable = "6"
+desirable = "7"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -64,7 +65,7 @@ async fn main() -> Result<()> {
         let user = users.iter().find(|user| user.id == id).ok_or_else(|| {
             desirable::Error::with_status(desirable::http::StatusCode::NOT_FOUND, "user not found")
         })?;
-        Ok::<_, desirable::Error>(desirable::Response::json(user))
+        Ok::<_, desirable::Error>(desirable::Response::json_ok(user))
     });
 
     desirable::new("127.0.0.1:3000").run(app).await
@@ -88,7 +89,7 @@ lets inference do the rest (anonymous `async move` blocks need a
 async fn get_user(req: Request) -> Result {
     let id: i32 = req.param("id")?;
     let user = load_user(id).await?;
-    Ok(desirable::Response::json(user))
+    Ok(desirable::Response::json_ok(user))
 }
 # #[tokio::main]
 # async fn main() {
@@ -173,9 +174,9 @@ async fn status(req: Request) -> Result {
     const JSON: &str = "application/json";
     const TEXT: &str = "text/plain; charset=utf-8";
     let response = match req.preferred_media_type(&[JSON, TEXT]) {
-        Some(JSON) => Response::json(serde_json::json!({ "ready": true })),
+        Some(JSON) => Response::json_ok(serde_json::json!({ "ready": true })),
         Some(TEXT) => Response::from("ready"),
-        _ => Response::with_status(406, "Expected JSON or text".into())?,
+        _ => Response::status_text(desirable::http::StatusCode::NOT_ACCEPTABLE, "Expected JSON or text"),
     };
     Ok(response.vary(header::ACCEPT))
 }
@@ -267,9 +268,8 @@ app.with(desirable::Compression::new());          // gzip eligible responses
 never bypasses it. Through `Router::merge`, a child router's middleware stays
 scoped to the child's routes while the parent's middleware wraps everything.
 To scope middleware around a block of registrations explicitly, use
-`Router::scope(middleware, |r| { ... })`; `Router::route_layer` is the older
-registration-order form that wraps only routes added after the call (and
-warns in debug builds when called after registrations). The 404/405 handlers
+`Router::scope(middleware, |r| { ... })`; routes added before or after the
+closure are not wrapped. The 404/405 handlers
 have ergonomic setters: `app.fallback(handler)` and
 `app.method_not_allowed(handler)`.
 
@@ -304,7 +304,7 @@ and `X-RateLimit-Reset`.
 Body limits and timeouts combine conservatively: when several `BodyLimit` or
 `Timeout` middleware wrap a route, the smallest limit / shortest deadline
 wins, so an outer `with(...)` cannot be bypassed by an inner
-`route_layer(...)`. To allow a larger body or longer deadline for specific
+`scope(...)`. To allow a larger body or longer deadline for specific
 paths without splitting routers, declare per-path overrides on the router
 (or on the outer middleware instance with `for_path`):
 
@@ -539,10 +539,10 @@ start live. Clients falling behind the broadcast queue are disconnected.
 For lossless recovery beyond the retained window, use durable storage.
 
 ```rust
-use desirable::{Request, Router, Sse};
+use desirable::{Request, Router, Sse, SseReplay};
 use std::time::Duration;
 
-let changes = Sse::with_replay(128).heartbeat_interval(Duration::from_secs(15));
+let changes = SseReplay::new(128).heartbeat_interval(Duration::from_secs(15));
 let topic = changes.clone();
 let mut app = Router::new();
 app.get("/changes", move |req: Request| {
@@ -602,15 +602,15 @@ let stream = req.body_stream();                             // chunk stream
 # fn main() {}
 ```
 
-Field methods mirror `multer::Field` (`name()`, `file_name()`,
-`content_type()`, `headers()`, `bytes()`, `text()`, `chunk()`); their errors
-convert into `desirable::Error::Multipart`, so `field.bytes().await?` and
-`field.chunk().await?` work directly in handlers returning
-`desirable::Result`. A body-limit failure surfaced while reading a field maps
-to `413`; other malformed multipart data maps to `400`.
+`MultipartField` exposes `name()`, `file_name()`, `content_type()` (as
+`Option<&str>`), `headers()`, `bytes()`, `text()`, `chunk()`; errors convert
+into `desirable::Error::Multipart` or `Error::BodyTooLarge`, so
+`field.bytes().await?` and `field.chunk().await?` work directly in handlers
+returning `desirable::Result`. A body-limit failure surfaced while reading a
+field maps to `413`; other malformed multipart data maps to `400`.
 
 For raw bodies that are not multipart, `req.bytes().await?` returns the raw
-bytes as `Bytes` (honoring the body limit); `req.body()` still parses JSON.
+bytes as `Bytes` (honoring the body limit); `req.json().await?` parses JSON.
 
 `save_body_to` commits through a temporary file in the destination directory.
 An existing destination remains unchanged when the body fails, exceeds its
@@ -752,7 +752,7 @@ Cookies are HMAC-SHA256 signed (tamper-proof), configurable via
 app.with(SessionLayer::new(SessionManager::new(config)));
 
 app.post("/login", |req: Request| async move {
-    req.session().lock().unwrap().insert("user_id", 42)?;
+    req.session().insert("user_id", 42)?;
     Ok::<_, desirable::Error>(desirable::Response::builder().text("logged in")?)
 });
 # }
@@ -856,17 +856,15 @@ let api = Router::new().error_handler(|err| {
     Response::builder()
         .status(err.status())
         .json(serde_json::json!({ "error": err.public_message() }))
+        .unwrap()
 });
 ```
 
-`Response::json(payload)` always returns `200 OK` (in debug builds it logs a
-warning when a `{"code": 4xx/5xx}` JSON envelope is sent with status 200). For
-any other status use
-`Response::json_with_status(status, payload)` or
-`Response::builder().status(status).json(payload)`; `Response::status_text`
-builds a fixed `&'static str` text response without allocating the body.
-`Response::with_status(status, String)` returns `text/plain; charset=utf-8`,
-not JSON.
+`Response::json(status, payload)` requires the HTTP status, and
+`Response::json_ok(payload)` is the explicit `200 OK` shortcut. `Response::text`
+and `Response::status_text` return `text/plain; charset=utf-8`;
+`Response::builder().status(status).json(payload)` returns `Result` because
+queued headers are validated there.
 
 A common pattern is a single application error enum rendered into a JSON
 envelope. `desirable::Error` converts framework failures (bad parameters,
@@ -892,7 +890,7 @@ impl From<AppError> for desirable::Error {
 }
 
 let api = Router::new().error_handler(|err| {
-  Response::json_with_status(
+  Response::json(
     err.status(),
     serde_json::json!({
       "code": err.status().as_u16(),
@@ -906,7 +904,7 @@ let api = Router::new().error_handler(|err| {
 ```
 
 Use the same idea for 404/405 fallbacks when the API should answer JSON:
-`app.fallback(|_| async { Response::json_with_status(StatusCode::NOT_FOUND, serde_json::json!({ "code": 404, "message": "not found", "data": null })) })`
+`app.fallback(|_| async { Response::json(StatusCode::NOT_FOUND, serde_json::json!({ "code": 404, "message": "not found", "data": null })) })`
 (and `app.method_not_allowed(...)` for 405; read `AllowedMethods` from request
 extensions if the `Allow` header is needed).
 
@@ -986,7 +984,7 @@ app.with(
 # async fn handler(req: Request) {
 // Session fixation: rotate the ID at login — in store mode the pre-login
 // session is revoked server-side automatically.
-req.session().lock().unwrap().regenerate_id();
+req.session().regenerate_id();
 # }
 ```
 
@@ -1009,7 +1007,10 @@ struct Cache {
 async fn cleanup(req: Request) -> Result {
     let cache = req.state::<Cache>().ok_or_else(|| error_msg("cache unavailable"))?;
     let Ok(slot) = cache.sweep.clone().try_acquire_owned() else {
-        return Response::with_status(409, "cleanup already running".into());
+        return Ok(Response::status_text(
+            desirable::http::StatusCode::CONFLICT,
+            "cleanup already running",
+        ));
     };
     let stop = req.shutdown().ok_or(SpawnError::NoServer)?;
     let job = req.spawn_tracked(async move {
@@ -1023,7 +1024,10 @@ async fn cleanup(req: Request) -> Result {
         }
     })?;
     drop(job); // Release caller ownership while the listener continues tracking.
-    Response::with_status(202, "accepted".into())
+    Ok(Response::status_text(
+        desirable::http::StatusCode::ACCEPTED,
+        "accepted",
+    ))
 }
 ```
 
@@ -1071,8 +1075,7 @@ For orchestrators, `Health::live()` is a liveness endpoint (`200 ok`,
 always) and `Health::ready()` a readiness endpoint (`200 ok`, then
 `503 shutting down`; both send `Cache-Control: no-store`). They intentionally
 return plain text; if your API requires a JSON envelope, write small custom
-handlers that read `req.is_ready()` and return `Response::json_with_status`
-(or `Response::json`).
+handlers that read `req.is_ready()` and return `Response::json(desirable::http::StatusCode::SERVICE_UNAVAILABLE, ...)`.
 `Server::drain_notice(duration)` keeps the server accepting and serving for
 that window after the shutdown trigger fires — long enough for probes to see
 `503` and load balancers to stop routing — while `Request::is_ready()` already
@@ -1152,10 +1155,9 @@ present. To include `request_id`, register `RequestId` first and use
 `Logger::structured().with_request_id()`. Client-supplied IDs are untrusted.
 The separate request span, plain logger and diagnostic events can still
 contain raw data. Filter to the access target for a template-only log stream.
-`Logger::structured().on_response(|event| { ... })` (or
-`Logger::structured_on_response(...)`) calls a hook with the final status,
-route template and duration without requiring a tracing subscriber; the hook
-is shared across clones and runs at response handoff.
+`Logger::structured().on_response(|event| { ... })` calls a hook with the
+final status, route template and duration without requiring a tracing
+subscriber; the hook is shared across clones and runs at response handoff.
 
 Try `cargo run -p example-middleware-tour` from `examples/` to see live events.
 
@@ -1320,7 +1322,7 @@ assert_eq!(client.get("/hello").await.text(), "hi");
 ```
 
 Router registration and middleware methods — `at`, the verb helpers, `any`,
-`websocket`, `with`, `route_layer`, `fallback`, `method_not_allowed`, `merge`,
+`websocket`, `with`, `scope`, `fallback`, `method_not_allowed`, `merge`,
 and `nest` — return `&mut Self`, so a mutable router chains naturally
 (`app.with(Auth).get("/", home).merge(sub).nest("/app-a", spa).fallback(not_found)`).
 `prefix` consumes and returns `Self`. State and error rendering are available
@@ -1335,7 +1337,7 @@ throughout).
 
 ```toml
 [dependencies]
-desirable = "6"
+desirable = "7"
 ```
 
 ## Documentation
@@ -1343,7 +1345,8 @@ desirable = "6"
 - [docs.rs/desirable](https://docs.rs/desirable) — full API reference; every Rust example in these docs and this README compiles in `cargo test --doc`
 - [CHANGELOG](CHANGELOG.md) — release notes for every version
 - [ROADMAP](ROADMAP.md) — what shipped, what comes next, what is deliberately deferred, and why
-- [Composition guide](docs/composition.md) — `with` vs `route_layer`, `nest` vs `merge`, state and error scope
+- [Composition guide](docs/composition.md) — `with` vs `scope`, `nest` vs `merge`, state and error scope
+- [7.0 migration guide](docs/migration-7.md) — explicit response status, scopes, request/session/framework error cleanup
 - [6.0 migration guide](docs/migration-6.md) — unified fail-closed session storage
 - [Deployment guide](docs/deployment.md) — migrations, probes, proxy trust, limits, drain and rollout
 - [Upgrade guide](docs/upgrading.md) — semantic-version policy, preflight checks and safe rollback

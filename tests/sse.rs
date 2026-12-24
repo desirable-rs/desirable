@@ -1,7 +1,7 @@
 //! SSE helper: standard headers, event framing, heartbeats, and shutdown
 //! awareness of `Sse`.
 
-use desirable::{Request, Response, Router, Sse, test::TestServer};
+use desirable::{Request, Response, Router, Sse, SseReplay, test::TestServer};
 use std::time::Duration;
 
 #[tokio::test]
@@ -123,7 +123,7 @@ async fn replay_is_bounded_and_hands_off_to_live_without_duplicates() {
   ] {
     let mut app = Router::new();
     app.get("/", |req: Request| async move {
-      let topic = Sse::with_replay(2);
+      let topic = SseReplay::new(2);
       for i in 1..=4 {
         assert_eq!(topic.publish(i.to_string()), i);
       }
@@ -165,7 +165,7 @@ async fn shared_topic_heartbeats_live_frames_and_shutdown() {
   use http_body_util::BodyExt;
   use hyper_util::rt::TokioIo;
   tokio::time::timeout(Duration::from_secs(5), async {
-    let publisher = Sse::with_replay(4).heartbeat_interval(Duration::from_millis(30));
+    let publisher = SseReplay::new(4).heartbeat_interval(Duration::from_millis(30));
     let topic = publisher.clone();
     publisher.publish("past");
     let mut app = Router::new();
@@ -230,7 +230,7 @@ async fn heartbeat_does_not_hold_the_response_open_after_sender_drop() {
 async fn lagged_subscriber_disconnects_instead_of_skipping_frames() {
   let mut app = Router::new();
   app.get("/", |req: Request| async move {
-    let topic = Sse::with_replay(1);
+    let topic = SseReplay::new(1);
     let response = topic.subscribe(&req);
     // The current-thread driver cannot poll the subscriber until we yield.
     topic.publish("one");

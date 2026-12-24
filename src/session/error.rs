@@ -22,12 +22,6 @@
 ///         SessionError::Expired => {
 ///             println!("The session has expired");
 ///         }
-///         SessionError::NotFound => {
-///             println!("Session not found");
-///         }
-///         SessionError::KeyNotFound(key) => {
-///             println!("Key '{}' not found in session", key);
-///         }
 ///         SessionError::Serialization(e) => {
 ///             println!("JSON serialization error: {}", e);
 ///         }
@@ -70,22 +64,6 @@ pub enum SessionError {
   #[error("session expired")]
   Expired,
 
-  /// The requested session was not found.
-  ///
-  /// This may occur when:
-  /// - No session cookie is present in the request
-  /// - The session ID doesn't exist in the session store
-  #[error("session not found")]
-  NotFound,
-
-  /// The specified key was not found in the session data.
-  ///
-  /// # Arguments
-  ///
-  /// * `key` - The key that was not found
-  #[error("key not found in session: {0}")]
-  KeyNotFound(String),
-
   /// An error occurred during session data serialization or deserialization.
   ///
   /// This typically indicates corrupted session data or a mismatch between
@@ -96,4 +74,21 @@ pub enum SessionError {
   /// * `error` - The underlying serde_json error
   #[error("session serialization error: {0}")]
   Serialization(#[from] serde_json::Error),
+}
+
+/// Configuration validation errors returned by
+/// [`SessionConfig::try_new`](crate::SessionConfig::try_new) and
+/// [`SessionManager::try_new`](crate::SessionManager::try_new).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionConfigError {
+  /// The signing key is shorter than the required 32 bytes.
+  #[error("signing key must be at least 32 bytes")]
+  KeyTooShort,
+  /// A `__Host-` or `__Secure-` cookie name was configured without `Secure`.
+  #[error("prefixed session cookies require Secure")]
+  InsecurePrefix,
+  /// A `__Host-` cookie requires `Path=/` and no `Domain`.
+  #[error("__Host- requires Path=/ and no Domain")]
+  HostPrefixScope,
 }
