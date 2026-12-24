@@ -697,7 +697,7 @@ async fn try_serve_file_with_cache(
 async fn serve_file_with_cache(req: &Request, path: &Path, options: &ServeOptions) -> Result {
   match try_serve_file_with_cache(req, path, options, CacheSource::Default).await? {
     Some(response) => Ok(response),
-    None => Ok(Response::static_text(
+    None => Ok(Response::status_text(
       hyper::StatusCode::NOT_FOUND,
       "not found",
     )),
@@ -1129,7 +1129,7 @@ impl ServeDir {
     let resolved = match resolve_within(&self.dir, relative) {
       Some(path) => path,
       None => {
-        return Ok(Some(Response::static_text(
+        return Ok(Some(Response::status_text(
           hyper::StatusCode::FORBIDDEN,
           "Forbidden",
         )));
@@ -1146,7 +1146,7 @@ impl ServeDir {
         .canonical_base
         .get_or_init(|| self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone()));
       if !actual.starts_with(base) {
-        return Ok(Some(Response::static_text(
+        return Ok(Some(Response::status_text(
           hyper::StatusCode::NOT_FOUND,
           "not found",
         )));
@@ -1208,7 +1208,7 @@ impl Endpoint for ServeDir {
     {
       return Ok(response);
     }
-    Ok(Response::static_text(
+    Ok(Response::status_text(
       hyper::StatusCode::NOT_FOUND,
       "not found",
     ))

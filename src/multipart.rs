@@ -8,6 +8,14 @@
 //! to disk (or anywhere else) without ever being buffered in memory. The
 //! body limit — server default or [`BodyLimit`](crate::BodyLimit) — applies
 //! while parsing, aborting oversized uploads with 413.
+//!
+//! Field methods mirror [`multer::Field`]: `name()`, `file_name()`,
+//! `content_type()`, `headers()`, `index()`, `bytes()`, `text()`, and
+//! `chunk()`. Read errors are `multer::Error`; every error converts into
+//! [`crate::Error::Multipart`] (400, or 413 when the body limit tripped), so
+//! `field.bytes().await?` works directly in handlers returning
+//! [`crate::Result`]. Fields cannot be inspected with `field.name()` after
+//! `bytes()`/`text()` consume `self`; capture metadata first.
 
 use std::error::Error as _;
 
@@ -50,7 +58,13 @@ impl<'a> Multipart<'a> {
 
 /// One field of a multipart body: a form value or an uploaded file.
 ///
-/// Re-exported from [`multer`]; the `chunk`/`bytes` methods consume the
-/// field's data. Check `name()` / `file_name()` to tell form fields from
-/// file uploads.
+/// Re-exported from [`multer`]; check `name()` / `file_name()` to tell form
+/// fields from file uploads, and `content_type()` / `headers()` for
+/// metadata. `chunk()` streams the data incrementally; `bytes()` and
+/// `text()` buffer it (the body limit still applies).
+///
+/// Reading methods return `Result<_, multer::Error>`, which converts into
+/// [`crate::Error::Multipart`] so `?` works in handlers returning
+/// [`crate::Result`]. A body-limit failure surfaced while reading a field
+/// maps to `413`; malformed multipart data maps to `400`.
 pub type MultipartField<'r> = multer::Field<'r>;

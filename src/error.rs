@@ -3,9 +3,44 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use thiserror::Error;
 
-type ErrorRenderer = Arc<dyn Fn(Error) -> Response + Send + Sync>;
+pub(crate) type ErrorRenderer = Arc<dyn Fn(Error) -> Response + Send + Sync>;
 
 static ERROR_RENDERER: OnceLock<ErrorRenderer> = OnceLock::new();
+
+/// Router-local error renderer carried on the request so middleware can render
+/// rejections through the same policy as handler errors.
+#[derive(Clone)]
+pub(crate) struct RequestErrorRenderer(pub(crate) ErrorRenderer);
+
+/// Captures the active rejection renderer before the request is consumed by
+/// the middleware chain (used by `Timeout`, which may render after moving the
+/// request).
+#[derive(Clone, Default)]
+pub(crate) struct RejectionRenderer(Option<ErrorRenderer>);
+
+impl RejectionRenderer {
+  pub(crate) fn capture(req: &crate::Request) -> Self {
+    Self(
+      req
+        .extensions()
+        .get::<RequestErrorRenderer>()
+        .map(|renderer| Arc::clone(&renderer.0)),
+    )
+  }
+
+  /// Renders `err` through the router-local renderer or the process-wide
+  /// renderer when installed. Without a custom renderer it returns `default`,
+  /// preserving the middleware's exact static rejection response.
+  pub(crate) fn render(self, err: Error, default: impl FnOnce() -> Response) -> Response {
+    match self.0 {
+      Some(renderer) => renderer(err),
+      None => match ERROR_RENDERER.get() {
+        Some(renderer) => renderer(err),
+        None => default(),
+      },
+    }
+  }
+}
 
 /// Sets a process-wide custom renderer for [`enum@Error`] responses.
 ///
@@ -79,11 +114,17 @@ fn default_error_response(err: &Error) -> Response {
   if err.is_server_error() {
     let status = err.status();
     if status == StatusCode::INTERNAL_SERVER_ERROR {
-      Response::static_text(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+      Response::status_text(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     } else {
       Response::with_status_code(status, "internal server error".to_string())
     }
   } else {
+    #[cfg(feature = "multipart")]
+    if let Error::Multipart(multipart) = err
+      && multipart_error_status(multipart) == StatusCode::PAYLOAD_TOO_LARGE
+    {
+      return Response::status_text(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
     Response::with_status_code(err.status(), err.to_string())
   }
 }
@@ -224,7 +265,7 @@ impl Error {
       Error::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
       Error::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
       #[cfg(feature = "multipart")]
-      Error::Multipart(_) => StatusCode::BAD_REQUEST,
+      Error::Multipart(err) => multipart_error_status(err),
       Self::Status { status, .. } => *status,
       _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -252,6 +293,14 @@ impl Error {
       Self::Status { status, message } if status.is_client_error() => message,
       Self::BodyTooLarge => "request body too large",
       Self::UnsupportedMediaType => "unsupported media type",
+      #[cfg(feature = "multipart")]
+      Self::Multipart(err) => {
+        if multipart_error_status(err) == hyper::StatusCode::PAYLOAD_TOO_LARGE {
+          "request body too large"
+        } else {
+          "bad request"
+        }
+      }
       _ => match self.status().as_u16() {
         400..=499 => "bad request",
         500..=599 => "internal server error",
@@ -265,6 +314,23 @@ impl Error {
   /// with [`Error::with_status`]).
   pub fn is_server_error(&self) -> bool {
     self.status().is_server_error()
+  }
+}
+
+/// Maps a `multer` error to a status: a body-limit failure wrapped inside the
+/// multipart stream is still `413 Payload Too Large`; other parse errors
+/// remain `400 Bad Request`.
+#[cfg(feature = "multipart")]
+fn multipart_error_status(err: &multer::Error) -> hyper::StatusCode {
+  use std::error::Error as _;
+  let too_large = err
+    .source()
+    .and_then(|source| source.downcast_ref::<Error>())
+    .is_some_and(|source| matches!(source, Error::BodyTooLarge));
+  if too_large {
+    hyper::StatusCode::PAYLOAD_TOO_LARGE
+  } else {
+    hyper::StatusCode::BAD_REQUEST
   }
 }
 

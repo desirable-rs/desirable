@@ -454,6 +454,38 @@ impl TestServer {
       .await
   }
 
+  /// Sends a POST with a [`MultipartBody`] form and the matching
+  /// `Content-Type` header (including its boundary).
+  pub async fn post_multipart(&self, path: &str, form: &MultipartBody) -> TestResponse {
+    let content_type = form.content_type();
+    self
+      .request_with(
+        "POST",
+        path,
+        &[("content-type", content_type.as_str())],
+        Some(form.body()),
+      )
+      .await
+  }
+
+  /// Sends `method` with a [`MultipartBody`] form.
+  pub async fn request_multipart(
+    &self,
+    method: &str,
+    path: &str,
+    form: &MultipartBody,
+  ) -> TestResponse {
+    let content_type = form.content_type();
+    self
+      .request_with(
+        method,
+        path,
+        &[("content-type", content_type.as_str())],
+        Some(form.body()),
+      )
+      .await
+  }
+
   /// Like [`TestServer::request_with`], but with a streamed request body.
   ///
   /// `body` is written as it is produced: each chunk becomes a chunked
@@ -726,6 +758,38 @@ impl TestClient {
       .await
   }
 
+  /// Sends a POST with a [`MultipartBody`] form and the matching
+  /// `Content-Type` header (including its boundary).
+  pub async fn post_multipart(&self, path: &str, form: &MultipartBody) -> TestResponse {
+    let content_type = form.content_type();
+    self
+      .request_with(
+        "POST",
+        path,
+        &[("content-type", content_type.as_str())],
+        Some(form.body()),
+      )
+      .await
+  }
+
+  /// Sends `method` with a [`MultipartBody`] form.
+  pub async fn request_multipart(
+    &self,
+    method: &str,
+    path: &str,
+    form: &MultipartBody,
+  ) -> TestResponse {
+    let content_type = form.content_type();
+    self
+      .request_with(
+        method,
+        path,
+        &[("content-type", content_type.as_str())],
+        Some(form.body()),
+      )
+      .await
+  }
+
   /// Like [`TestClient::request_with`], but with a streamed request body;
   /// see [`TestServer::request_stream`].
   pub async fn request_stream(
@@ -910,6 +974,145 @@ impl Jar {
       .find(|entry| entry.name == name)
       .map(|entry| entry.value.clone())
   }
+}
+
+/// Builder for a `multipart/form-data` request body in tests.
+///
+/// Produces a deterministic boundary and body bytes so upload endpoints can be
+/// tested without a real browser or curl. Works with either test client via
+/// `post_multipart` / `request_multipart`.
+///
+/// ```rust
+/// # #[cfg(feature = "multipart")]
+/// # mod demo {
+/// # use desirable::{Request, Router, test::TestClient};
+/// # use desirable::test::MultipartBody;
+/// # #[tokio::main]
+/// # async fn main() {
+/// let mut app = Router::new();
+/// app.post("/upload", |mut req: Request| async move {
+///   let mut mp = req.multipart()?;
+///   let mut size = 0;
+///   while let Some(mut field) = mp.next_field().await? {
+///     if field.name() == Some("file") {
+///       size = field.bytes().await?.len();
+///     }
+///   }
+///   Ok::<_, desirable::Error>(format!("{size}"))
+/// });
+/// let client = TestClient::new(app);
+/// let form = MultipartBody::new()
+///   .text("note", "hello")
+///   .file("file", "data.txt", "text/plain", b"content".as_slice());
+/// let res = client.post_multipart("/upload", &form).await;
+/// # assert_eq!(res.status(), 200u16);
+/// # assert_eq!(res.text(), "7");
+/// # }
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct MultipartBody {
+  boundary: String,
+  body: Vec<u8>,
+}
+
+impl Default for MultipartBody {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl MultipartBody {
+  /// Creates an empty multipart form with a fresh deterministic boundary.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      boundary: format!("desirable-test-boundary-{}", std::process::id()),
+      body: Vec::new(),
+    }
+  }
+
+  /// Sets a custom boundary string.
+  #[must_use]
+  pub fn boundary(mut self, boundary: impl Into<String>) -> Self {
+    let boundary = boundary.into();
+    assert!(!boundary.is_empty(), "multipart boundary must not be empty");
+    self.boundary = boundary;
+    self
+  }
+
+  /// Adds a plain text form field.
+  #[must_use]
+  pub fn text(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
+    self.push_part(name, None, None, value.as_ref());
+    self
+  }
+
+  /// Adds a file field with filename, content type, and bytes.
+  #[must_use]
+  pub fn file(
+    mut self,
+    name: &str,
+    file_name: &str,
+    content_type: &str,
+    data: impl AsRef<[u8]>,
+  ) -> Self {
+    self.push_part(name, Some(file_name), Some(content_type), data.as_ref());
+    self
+  }
+
+  fn push_part(
+    &mut self,
+    name: &str,
+    file_name: Option<&str>,
+    content_type: Option<&str>,
+    data: &[u8],
+  ) {
+    let boundary = self.boundary.as_bytes();
+    self.body.extend_from_slice(b"--");
+    self.body.extend_from_slice(boundary);
+    self
+      .body
+      .extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+    self.body.extend_from_slice(escape_quoted(name).as_bytes());
+    self.body.push(b'"');
+    if let Some(file_name) = file_name {
+      self.body.extend_from_slice(b"; filename=\"");
+      self
+        .body
+        .extend_from_slice(escape_quoted(file_name).as_bytes());
+      self.body.push(b'"');
+    }
+    self.body.extend_from_slice(b"\r\n");
+    if let Some(content_type) = content_type {
+      self.body.extend_from_slice(b"Content-Type: ");
+      self.body.extend_from_slice(content_type.as_bytes());
+      self.body.extend_from_slice(b"\r\n");
+    }
+    self.body.extend_from_slice(b"\r\n");
+    self.body.extend_from_slice(data);
+    self.body.extend_from_slice(b"\r\n");
+  }
+
+  /// The `Content-Type` header value including the boundary parameter.
+  #[must_use]
+  pub fn content_type(&self) -> String {
+    format!("multipart/form-data; boundary={}", self.boundary)
+  }
+
+  /// The encoded body bytes, including the closing boundary.
+  #[must_use]
+  pub fn body(&self) -> Bytes {
+    let mut body = self.body.clone();
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(self.boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+    Bytes::from(body)
+  }
+}
+
+fn escape_quoted(value: &str) -> String {
+  value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Builds a test request: method, absolute `url`, caller headers, jar cookies

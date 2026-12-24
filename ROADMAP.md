@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-23, against 6.6.0.
+Last updated 2026-12-24, against 6.7.0.
 
 ## Release plan
 
@@ -33,6 +33,7 @@ exercises all three APIs with the default feature set.
 | 6.4.0 | P1 | Isolate WebSocket delivery with bounded per-connection queues | Released |
 | 6.5.0 | P1 | Reduce request hot-path overhead to the first framework tier | Released |
 | 6.6.0 | P1 | Make performance and production stability reproducible | Released |
+| 6.7.0 | P1 | Act on real-application API ergonomics feedback | Released |
 
 ### 5.1.0 — Client-facing errors
 
@@ -257,6 +258,27 @@ start:
   inputs, existing mitigations and audit focus.
 - Keep the published crate free of harness dependencies and preserve the
   public API.
+
+### 6.7.0 — Application feedback ergonomics
+
+**Released 2026-12-24**
+
+- Add `Response::json_with_status` and `Response::status_text`; clarify the
+  fixed-200 behavior of `Response::json` and the text content type of
+  `Response::with_status`.
+- Add `Router::body_limit_for` and `Router::timeout_for` per-path overrides so
+  router-wide limits can allow larger uploads and longer timeouts without
+  splitting routers; `BodyLimit::for_path` and `Timeout::for_path` provide the
+  middleware-level equivalent. Multiple limit/timeout layers combine with the
+  smallest limit / shortest deadline.
+- Render `BodyLimit`, `Timeout`, `Csrf`, `RateLimit` and `ConcurrencyLimit`
+  rejections through the active error renderer when installed, preserving
+  default plain-text responses otherwise.
+- Add `Request::bytes`, `Request::query_required`, multipart field error
+  mapping to `413`, and `test::MultipartBody` with
+  `post_multipart`/`request_multipart` helpers.
+- Document the `AppError` JSON envelope pattern, JSON 404/405 fallbacks,
+  multipart field methods, and custom health handlers.
 
 ### Later — demand-gated simplification
 

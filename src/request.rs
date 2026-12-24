@@ -264,10 +264,7 @@ impl Request {
   ) -> std::result::Result<Bytes, crate::Error> {
     use http_body_util::BodyExt as _;
 
-    let limit = req
-      .extensions()
-      .get::<crate::middleware::body_limit::BodyLimitValue>()
-      .map(|l| l.0);
+    let limit = effective_body_limit(req);
     let body = req.body_mut();
     let collected = match limit {
       Some(max) => match http_body_util::Limited::new(body, max).collect().await {
@@ -324,11 +321,7 @@ impl Request {
   /// }
   /// ```
   pub fn body_stream(&mut self) -> RequestBodyStream<'_> {
-    let limit = self
-      .inner
-      .extensions()
-      .get::<crate::middleware::body_limit::BodyLimitValue>()
-      .map(|l| l.0);
+    let limit = effective_body_limit(&self.inner);
     RequestBodyStream {
       body: self.inner.body_mut(),
       limit,
@@ -430,11 +423,7 @@ impl Request {
     if !content_type.starts_with("multipart/form-data") {
       return Err(crate::Error::UnsupportedMediaType);
     }
-    let limit = self
-      .inner
-      .extensions()
-      .get::<crate::middleware::body_limit::BodyLimitValue>()
-      .map(|l| l.0);
+    let limit = effective_body_limit(&self.inner);
     let stream = RequestBodyStream {
       body: self.inner.body_mut(),
       limit,
@@ -489,6 +478,40 @@ impl Request {
       Ok(Some(result))
     } else {
       Ok(None)
+    }
+  }
+
+  /// Parses the query string into type `T`, requiring a query string to be
+  /// present.
+  ///
+  /// Unlike [`Request::query`], a request without a query string is rejected
+  /// with [`crate::Error::MissingParam`] (`400 Bad Request`) instead of
+  /// returning `Ok(None)`. Use this when the query parameters are mandatory;
+  /// parse failures from an invalid query also map to `400`.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Result};
+  /// #[derive(serde::Deserialize)]
+  /// struct Search {
+  ///   q: String,
+  /// }
+  ///
+  /// async fn search(req: Request) -> Result {
+  ///   let query: Search = req.query_required()?;
+  ///   Ok(format!("query={}", query.q).into())
+  /// }
+  /// ```
+  pub fn query_required<T>(&self) -> Result<T>
+  where
+    T: serde::de::DeserializeOwned,
+  {
+    match self.uri().query() {
+      Some(query) => {
+        serde_urlencoded::from_str::<T>(query).map_err(crate::error::Error::Urlencoded)
+      }
+      None => Err(missing_param("query")),
     }
   }
 
@@ -616,6 +639,27 @@ impl Request {
     T: serde::de::DeserializeOwned + Send + Sync + 'static,
   {
     self.body::<T>().await
+  }
+
+  /// Reads the raw request body as [`Bytes`], honoring the body limit.
+  ///
+  /// Unlike [`Request::body`], this does not parse JSON: it returns the exact
+  /// bytes sent by the client. The body limit — server default or
+  /// [`BodyLimit`](crate::BodyLimit) — applies; exceeding it yields
+  /// [`crate::Error::BodyTooLarge`] (`413`).
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Request, Response};
+  /// async fn upload(mut req: Request) -> desirable::Result {
+  ///   let bytes = req.bytes().await?;
+  ///   Ok(Response::builder().text(format!("{} bytes", bytes.len()))?)
+  /// }
+  /// ```
+  pub async fn bytes(&mut self) -> Result<Bytes> {
+    let inner = self.inner();
+    Self::collect_body_limited(inner).await
   }
 
   /// Deserializes an `application/x-www-form-urlencoded` request body into type `T`.
@@ -1091,6 +1135,18 @@ impl Request {
       SessionHandle::new(Session::new(SessionData::new()))
     }
   }
+}
+
+/// Effective body limit for a request: an explicit [`BodyLimit`](crate::BodyLimit)
+/// middleware value wins over the server-level default.
+fn effective_body_limit(req: &HyperRequest) -> Option<usize> {
+  use crate::middleware::body_limit::{BodyLimitOverride, BodyLimitValue, ServerBodyLimitValue};
+  req
+    .extensions()
+    .get::<BodyLimitValue>()
+    .map(|l| l.0)
+    .or_else(|| req.extensions().get::<BodyLimitOverride>().map(|l| l.0))
+    .or_else(|| req.extensions().get::<ServerBodyLimitValue>().map(|l| l.0))
 }
 
 /// Splits an `Authorization` header value into its scheme and the rest.

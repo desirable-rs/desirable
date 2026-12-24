@@ -119,6 +119,10 @@ pub struct Router {
   /// Optional router-local error renderer. Overrides the process-wide
   /// [`set_error_handler`](crate::set_error_handler) for this router.
   error_handler: Option<Arc<dyn Fn(crate::Error) -> Response + Send + Sync>>,
+  /// Per-path body-limit overrides installed with [`Router::body_limit_for`].
+  body_limit_overrides: crate::middleware::path_rule::PathRules<usize>,
+  /// Per-path timeout overrides installed with [`Router::timeout_for`].
+  timeout_overrides: crate::middleware::path_rule::PathRules<std::time::Duration>,
 }
 
 /// One registered route, kept so a router's middleware scope survives merge.
@@ -419,6 +423,8 @@ impl Router {
       method_not_allowed_handler: Box::new(default_method_not_allowed_handler),
       states: Arc::new(crate::request::StateMap::default()),
       error_handler: None,
+      body_limit_overrides: Default::default(),
+      timeout_overrides: Default::default(),
     }
   }
 
@@ -668,6 +674,25 @@ impl Router {
     match &self.prefix {
       Some(prefix) => format!("{}{}", prefix, route),
       None => route.to_string(),
+    }
+  }
+
+  /// Normalizes a per-path override pattern into the same path space as route
+  /// entries (with this router's `prefix` applied unless already present).
+  fn override_pattern(&self, pattern: &str) -> String {
+    let Some(prefix) = &self.prefix else {
+      return pattern.to_string();
+    };
+    let already_prefixed = pattern == prefix
+      || pattern
+        .strip_prefix(prefix.as_str())
+        .is_some_and(|rest| rest.starts_with('/'));
+    if already_prefixed {
+      pattern.to_string()
+    } else if pattern.starts_with('/') {
+      format!("{prefix}{pattern}")
+    } else {
+      format!("{prefix}/{pattern}")
     }
   }
 
@@ -1117,6 +1142,15 @@ impl Router {
   pub fn nest(&mut self, prefix: &str, router: Router) -> &mut Self {
     let template = normalize_prefix(prefix).unwrap_or_default();
     let pattern = MountPattern::parse(&template);
+    // Per-path limit overrides inside the child are expressed relative to the
+    // child's routes. Lift them to this router's path space so a router-wide
+    // BodyLimit/Timeout on the parent observes the child's overrides too.
+    self
+      .body_limit_overrides
+      .extend(&router.body_limit_overrides.with_prefix(&template));
+    self
+      .timeout_overrides
+      .extend(&router.timeout_overrides.with_prefix(&template));
     let router = Arc::new(router);
     let endpoint: Arc<DynEndpoint> = Arc::new(NestedEndpoint {
       pattern: pattern.clone(),
@@ -1160,6 +1194,81 @@ impl Router {
     let mut child = Router::new();
     configure(&mut child);
     self.nest(prefix, child)
+  }
+
+  /// Overrides the request-body limit for paths matching `pattern`.
+  ///
+  /// The override is applied by the router before any middleware runs, so it
+  /// works with a router-wide [`BodyLimit`](crate::BodyLimit), a
+  /// `route_layer(BodyLimit)`, or the server default. More specific patterns
+  /// win: literal segments beat `:name` parameters, which beat a trailing `*`
+  /// wildcard; ties keep the later call.
+  ///
+  /// Pattern syntax is the route syntax without a method: literal segments,
+  /// `:name` for one segment, and a final `*`/`*name` for the rest of the
+  /// path. Patterns are relative to this router's routes: its own `prefix` is
+  /// applied automatically when not already present. Inside a nested router
+  /// the mount prefix is stripped before matching, so the pattern matches the
+  /// child's route path.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `pattern` is empty or contains a non-final wildcard segment.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{BodyLimit, Request, Router, test::TestClient};
+  /// # #[tokio::main]
+  /// # async fn main() {
+  /// let mut app = Router::new();
+  /// app.with(BodyLimit::new(1024));
+  /// app.body_limit_for("/uploads/*", 4096);
+  /// app.post("/uploads/:key", |mut req: Request| async move {
+  ///   let body = req.bytes().await?;
+  ///   Ok::<_, desirable::Error>(format!("{}", body.len()))
+  /// });
+  /// app.post("/api", |mut req: Request| async move {
+  ///   let body = req.bytes().await?;
+  ///   Ok::<_, desirable::Error>(format!("{}", body.len()))
+  /// });
+  /// # let client = TestClient::new(app);
+  /// # let upload = vec![b'x'; 2048];
+  /// # assert_eq!(client.post("/uploads/a", upload.clone()).await.status(), 200);
+  /// # assert_eq!(client.post("/api", upload).await.status(), 413);
+  /// # }
+  /// ```
+  pub fn body_limit_for(&mut self, pattern: &str, max_bytes: usize) -> &mut Self {
+    let pattern = self.override_pattern(pattern);
+    self.body_limit_overrides.insert(&pattern, max_bytes);
+    self
+  }
+
+  /// Overrides the [`Timeout`](crate::Timeout) deadline for paths matching
+  /// `pattern`.
+  ///
+  /// The override is applied by this router before its middleware runs, so a
+  /// router-wide `Timeout` on the same router uses the configured deadline
+  /// for matching paths. A nested router's own `timeout_for` cannot extend an
+  /// outer `Timeout` that already started; configure the override on the
+  /// outer router. Pattern specificity and panic rules follow
+  /// [`Router::body_limit_for`].
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use std::time::Duration;
+  /// # use desirable::{Request, Router, Timeout, test::TestClient};
+  /// let mut app = Router::new();
+  /// app.with(Timeout::new(Duration::from_secs(30)));
+  /// app.timeout_for("/uploads/*", Duration::from_secs(300));
+  /// # app.post("/uploads/:key", |_req: Request| async { "ok" });
+  /// # let _ = TestClient::new(app);
+  /// ```
+  pub fn timeout_for(&mut self, pattern: &str, duration: std::time::Duration) -> &mut Self {
+    let pattern = self.override_pattern(pattern);
+    self.timeout_overrides.insert(&pattern, duration);
+    self
   }
 
   /// Adds router-wide middleware.
@@ -1357,6 +1466,14 @@ impl Router {
         states.entry(*type_id).or_insert_with(|| Arc::clone(value));
       }
     }
+    // Per-path overrides travel with merged routes. The target's rules go
+    // first so this router's equally specific rules still win on a conflict.
+    let mut body_limit_overrides = target.body_limit_overrides;
+    body_limit_overrides.extend(&self.body_limit_overrides);
+    self.body_limit_overrides = body_limit_overrides;
+    let mut timeout_overrides = target.timeout_overrides;
+    timeout_overrides.extend(&self.timeout_overrides);
+    self.timeout_overrides = timeout_overrides;
     // The child's routes stay inside the child's middleware scope; the
     // parent's own router-wide middleware is applied at dispatch time to
     // everything, including these merged routes.
@@ -1487,6 +1604,22 @@ impl Router {
 
     req.params = params;
     req.remote_addr = remote_addr;
+    // Per-path limit overrides are chosen once the route is known and before
+    // any middleware runs, so outer middleware observes the same value.
+    if !self.body_limit_overrides.is_empty()
+      && let Some(max_bytes) = self.body_limit_overrides.select(req.uri().path())
+    {
+      req
+        .extensions_mut()
+        .insert(crate::middleware::body_limit::BodyLimitOverride(max_bytes));
+    }
+    if !self.timeout_overrides.is_empty()
+      && let Some(duration) = self.timeout_overrides.select(req.uri().path())
+    {
+      req
+        .extensions_mut()
+        .insert(crate::middleware::timeout::TimeoutOverride(duration));
+    }
     // Typed state: one layer per router, chained to any outer layer already
     // on the request so a nested or merged handler sees the parent's state
     // types too (inner layers win for the same type).
@@ -1500,6 +1633,22 @@ impl Router {
         states: Arc::clone(&self.states),
         outer,
       });
+    }
+    // Rejection responses (body limit, timeout, rate limit, ...) render
+    // through this router's error renderer when one is installed. A nested
+    // router without its own renderer clears an outer value so it keeps the
+    // same policy as its handler errors (process-wide renderer or default).
+    match &self.error_handler {
+      Some(renderer) => {
+        req
+          .extensions_mut()
+          .insert(crate::error::RequestErrorRenderer(Arc::clone(renderer)));
+      }
+      None => {
+        req
+          .extensions_mut()
+          .remove::<crate::error::RequestErrorRenderer>();
+      }
     }
     // Direct dispatch has no server renderer. The outermost router then
     // owns completion and uses the error's mapped status.

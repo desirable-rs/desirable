@@ -215,7 +215,7 @@ async fn dispatch(
   if let Some(max) = body_limit {
     req
       .extensions_mut()
-      .insert(crate::middleware::body_limit::BodyLimitValue(max));
+      .insert(crate::middleware::body_limit::ServerBodyLimitValue(max));
   }
   let trusted_peer = remote_addr.as_ref().is_some_and(|addr| {
     !trusted_proxies.is_empty() && trusted_proxies.iter().any(|net| net.contains(&addr.ip()))

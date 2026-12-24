@@ -114,7 +114,11 @@ impl Response {
     Ok(response)
   }
 
-  /// Creates a text response with a specific status code.
+  /// Creates a `text/plain; charset=utf-8` response with a specific status code.
+  ///
+  /// Prefer [`Response::status_text`] for fixed `&'static str` bodies (it
+  /// avoids allocating the body) and [`Response::json_with_status`] for JSON
+  /// payloads.
   ///
   /// # Arguments
   ///
@@ -128,11 +132,11 @@ impl Response {
   /// # Example
   ///
   /// ```rust
-  /// # use desirable::Response;
+  /// # use desirable::{header, Response};
   /// # fn main() {
-  /// # let _ =
-  /// Response::with_status(404, "Not Found".to_string())
-  /// # ;
+  /// let response = Response::with_status(404, "Not Found".to_string()).unwrap();
+  /// assert_eq!(response.status(), desirable::http::StatusCode::NOT_FOUND);
+  /// assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8");
   /// # }
   /// ```
   pub fn with_status(status: u16, val: String) -> Result<Self> {
@@ -151,9 +155,23 @@ impl Response {
       .into()
   }
 
-  /// Creates a response with a fixed `&'static str` body — no allocation
-  /// for the status, the static content-type, or the body.
-  pub(crate) fn static_text(status: StatusCode, body: &'static str) -> Self {
+  /// Creates a `text/plain; charset=utf-8` response with a fixed
+  /// `&'static str` body — no allocation for the status, the static
+  /// content-type, or the body.
+  ///
+  /// Useful for fixed middleware rejections and fallback responses that
+  /// should not allocate per request. For JSON payloads use
+  /// [`Response::json_with_status`].
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Response, http::StatusCode};
+  /// let response = Response::status_text(StatusCode::UNAUTHORIZED, "unauthorized");
+  /// assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+  /// assert_eq!(response.headers()[desirable::header::CONTENT_TYPE], "text/plain; charset=utf-8");
+  /// ```
+  pub fn status_text(status: StatusCode, body: &'static str) -> Self {
     hyper::http::Response::builder()
       .header(header::CONTENT_TYPE, &CONTENT_TYPE_TEXT)
       .status(status)
@@ -162,7 +180,48 @@ impl Response {
       .into()
   }
 
-  /// Creates a JSON response with the given serializable payload.
+  /// Creates a JSON response with the given serializable payload and HTTP
+  /// status code.
+  ///
+  /// Sets `Content-Type: application/json`. Like [`Response::json`], this is
+  /// infallible for valid status values and serializable payloads.
+  ///
+  /// # Arguments
+  ///
+  /// * `status` - The HTTP status code (e.g. `StatusCode::CREATED`)
+  /// * `payload` - The data to serialize as JSON
+  ///
+  /// # Panics
+  ///
+  /// Panics if serialization fails. This should never happen for well-formed types.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// # use desirable::{Response, http::StatusCode};
+  /// let response = Response::json_with_status(
+  ///   StatusCode::UNAUTHORIZED,
+  ///   serde_json::json!({ "code": 401, "message": "unauthorized" }),
+  /// );
+  /// assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+  /// assert_eq!(response.headers()[desirable::header::CONTENT_TYPE], "application/json");
+  /// ```
+  pub fn json_with_status<T: serde::Serialize>(status: StatusCode, payload: T) -> Self {
+    let data = serde_json::to_vec(&payload).expect("JSON serialization failed");
+    hyper::http::Response::builder()
+      .status(status)
+      .header(header::CONTENT_TYPE, &CONTENT_TYPE_JSON)
+      .body(Body::full(data))
+      .unwrap()
+      .into()
+  }
+
+  /// Creates a JSON response with the given serializable payload and status
+  /// `200 OK`.
+  ///
+  /// This constructor always returns status `200 OK`. For any other status
+  /// code use [`Response::json_with_status`] or
+  /// `Response::builder().status(...).json(payload)`.
   ///
   /// # Type Parameters
   ///
@@ -563,6 +622,10 @@ impl ResponseBuilder {
   ///
   /// Panics if serialization fails.
   pub fn json<T: serde::Serialize>(self, payload: T) -> Response {
+    // The status is whatever `.status(...)` set on the builder (200 by
+    // default), so `builder().status(...).json(...)` is the explicit form for
+    // error/status-bearing responses.
+
     let data = serde_json::to_vec(&payload).expect("JSON serialization failed");
     self
       .inner

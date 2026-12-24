@@ -118,3 +118,67 @@ async fn multipart_body_limit_trips_mid_parse() {
   assert_eq!(res.status(), hyper::StatusCode::PAYLOAD_TOO_LARGE);
   server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn multipart_chunked_body_limit_maps_to_413_from_field_reads() {
+  let server = TestServer::spawn_with(app(), |s| s.body_limit(1024)).await;
+  let form = desirable::test::MultipartBody::new().file(
+    "file",
+    "data.bin",
+    "application/octet-stream",
+    vec![b'y'; 32 * 1024],
+  );
+  let content_type = form.content_type();
+  let bytes = form.body();
+  let (sender, stream) = desirable::Body::channel(4);
+  tokio::spawn(async move {
+    for chunk in bytes.chunks(1024) {
+      if sender.send(chunk.to_vec()).await.is_err() {
+        break;
+      }
+    }
+  });
+  let res = server
+    .request_stream(
+      "POST",
+      "/upload",
+      &[("Content-Type", &content_type)],
+      stream,
+    )
+    .await;
+  let status = res.status();
+  let text = res.text();
+  assert_eq!(status, hyper::StatusCode::PAYLOAD_TOO_LARGE, "got: {text}");
+  assert_eq!(text, "request body too large");
+  server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn multipart_field_bytes_and_text_use_question_mark() {
+  let mut app = Router::new();
+  app.post("/summary", |mut req: Request| async move {
+    let mut mp = req.multipart()?;
+    let (mut note, mut size) = (String::new(), 0usize);
+    while let Some(field) = mp.next_field().await? {
+      match field.name() {
+        Some("note") => note = field.text().await?,
+        Some("file") => size = field.bytes().await?.len(),
+        _ => {}
+      }
+    }
+    Ok::<_, desirable::Error>(Response::json(serde_json::json!({
+      "note": note,
+      "size": size,
+    })))
+  });
+  let client = desirable::test::TestClient::new(app);
+  let form = desirable::test::MultipartBody::new()
+    .text("note", "hello")
+    .file("file", "data.txt", "text/plain", b"content");
+  let res = client.post_multipart("/summary", &form).await;
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  assert_eq!(
+    res.json::<serde_json::Value>(),
+    serde_json::json!({ "note": "hello", "size": 7 })
+  );
+}

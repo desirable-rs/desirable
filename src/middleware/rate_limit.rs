@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use hyper::{StatusCode, header};
 
+use crate::error::{Error, RejectionRenderer};
 use crate::{AnyResult, Middleware, Next, Request, Response, Result};
 
 const DEFAULT_MAX_BUCKETS: usize = 65_536;
@@ -220,9 +221,10 @@ impl Middleware for RateLimit {
       match store.acquire(&key, self.policy).await {
         Ok(decision) => decision,
         Err(_) => {
-          return Ok(Response::static_text(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "service unavailable",
+          let renderer = RejectionRenderer::capture(&req);
+          return Ok(renderer.render(
+            Error::with_status(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
+            || Response::status_text(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
           ));
         }
       }
@@ -236,7 +238,11 @@ impl Middleware for RateLimit {
       self.local.take(key, self.policy)
     };
     if let RateLimitDecision::Deny(delay) = decision {
-      let mut response = Response::static_text(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+      let renderer = RejectionRenderer::capture(&req);
+      let mut response = renderer.render(
+        Error::with_status(StatusCode::TOO_MANY_REQUESTS, "too many requests"),
+        || Response::status_text(StatusCode::TOO_MANY_REQUESTS, "too many requests"),
+      );
       let seconds = delay
         .as_secs()
         .saturating_add(u64::from(delay.subsec_nanos() > 0))

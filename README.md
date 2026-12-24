@@ -268,6 +268,40 @@ For the rare explicit registration-order scope, use `Router::route_layer`
 (which never wraps fallbacks); the 404/405 handlers themselves have ergonomic
 setters: `app.fallback(handler)` and `app.method_not_allowed(handler)`.
 
+Body limits and timeouts combine conservatively: when several `BodyLimit` or
+`Timeout` middleware wrap a route, the smallest limit / shortest deadline
+wins, so an outer `with(...)` cannot be bypassed by an inner
+`route_layer(...)`. To allow a larger body or longer deadline for specific
+paths without splitting routers, declare per-path overrides on the router
+(or on the outer middleware instance with `for_path`):
+
+```rust
+# use desirable::{BodyLimit, Request, Router, Timeout};
+use std::time::Duration;
+
+let mut app = Router::new();
+app.with(BodyLimit::new(1024 * 1024));            // 1 MiB for JSON routes
+app.with(Timeout::new(Duration::from_secs(30)));  // 30 s default
+app.body_limit_for("/uploads/*", 500 * 1024 * 1024);
+app.timeout_for("/uploads/*", Duration::from_secs(300));
+app.put("/uploads/:key", |mut req: Request| async move {
+    let written = req.save_body_to("/tmp/upload.bin").await?;
+    Ok::<_, desirable::Error>(format!("{written} bytes"))
+});
+# let _ = app;
+```
+
+Patterns are relative to the router (its `prefix` is applied automatically;
+inside `nest` they match the child's route paths) and support literal
+segments, `:name`, and a trailing `*`. More specific patterns win.
+
+Middleware rejections (`BodyLimit` 413, `Timeout` 408, `Csrf` 403,
+`RateLimit` 429/503, `ConcurrencyLimit` 503) render through the active error
+renderer — `Router::error_handler` or `set_error_handler` — when one is
+installed, keeping status-specific headers such as `Retry-After`, `Cache-Control`
+and `Set-Cookie`. Without a custom renderer they stay the fixed plain-text
+responses.
+
 **Protect a slow dependency**
 
 Suppose a report service has eight workers. Both preview and export call it.
@@ -534,6 +568,16 @@ let stream = req.body_stream();                             // chunk stream
 # fn main() {}
 ```
 
+Field methods mirror `multer::Field` (`name()`, `file_name()`,
+`content_type()`, `headers()`, `bytes()`, `text()`, `chunk()`); their errors
+convert into `desirable::Error::Multipart`, so `field.bytes().await?` and
+`field.chunk().await?` work directly in handlers returning
+`desirable::Result`. A body-limit failure surfaced while reading a field maps
+to `413`; other malformed multipart data maps to `400`.
+
+For raw bodies that are not multipart, `req.bytes().await?` returns the raw
+bytes as `Bytes` (honoring the body limit); `req.body()` still parses JSON.
+
 `save_body_to` commits through a temporary file in the destination directory.
 An existing destination remains unchanged when the body fails, exceeds its
 limit, or the handler is cancelled. Streaming reads that exceed the body limit
@@ -757,6 +801,9 @@ let ip = req.client_ip();
 they fall back to the absolute-form URI scheme / the `Host` header / the URI
 authority. `req.bearer_token()` and `req.basic_auth()` parse the
 `Authorization` header (parsing only — policy stays in your middleware).
+`req.query::<T>()` returns `Option<T>`; when query parameters are mandatory,
+`req.query_required::<T>()` rejects a missing query with `400 Bad Request`.
+`req.bytes().await?` reads the raw request body (honoring `BodyLimit`).
 
 **Error responses** — the default renderer keeps client error messages
 and hides 5xx details. Oversized bodies return 413. The server catches handler
@@ -777,6 +824,55 @@ let api = Router::new().error_handler(|err| {
         .json(serde_json::json!({ "error": err.public_message() }))
 });
 ```
+
+`Response::json(payload)` always returns `200 OK`. For any other status use
+`Response::json_with_status(status, payload)` or
+`Response::builder().status(status).json(payload)`; `Response::status_text`
+builds a fixed `&'static str` text response without allocating the body.
+`Response::with_status(status, String)` returns `text/plain; charset=utf-8`,
+not JSON.
+
+A common pattern is a single application error enum rendered into a JSON
+envelope. `desirable::Error` converts framework failures (bad parameters,
+JSON parse errors, body limits, multipart errors) and exposes `status()` and
+`public_message()` for client-safe text:
+
+```rust
+# use desirable::{Response, Router, http::StatusCode};
+# #[derive(Debug, thiserror::Error)]
+# enum AppError {
+#   #[error(transparent)]
+#   Framework(#[from] desirable::Error),
+#   #[error("email already taken")]
+#   Conflict,
+# }
+impl From<AppError> for desirable::Error {
+  fn from(err: AppError) -> Self {
+    match err {
+      AppError::Framework(err) => err,
+      AppError::Conflict => desirable::Error::with_status(StatusCode::CONFLICT, "email already taken"),
+    }
+  }
+}
+
+let api = Router::new().error_handler(|err| {
+  Response::json_with_status(
+    err.status(),
+    serde_json::json!({
+      "code": err.status().as_u16(),
+      "message": err.public_message(),
+      "data": null,
+    }),
+  )
+});
+# let _ = api;
+# let _ = AppError::Conflict;
+```
+
+Use the same idea for 404/405 fallbacks when the API should answer JSON:
+`app.fallback(|_| async { Response::json_with_status(StatusCode::NOT_FOUND, serde_json::json!({ "code": 404, "message": "not found", "data": null })) })`
+(and `app.method_not_allowed(...)` for 405; read `AllowedMethods` from request
+extensions if the `Allow` header is needed).
 
 Raise a domain error with `Error::with_status`. The default renderer and the
 custom JSON example above both preserve the conflict message.
@@ -799,7 +895,7 @@ app.post("/users", |_| async {
 # }
 ```
 
-**Safe by default** — request bodies are capped at 2 MiB (`413` beyond), so one huge upload can't exhaust memory. Raise or lower it per server (`server.body_limit(16 * 1024 * 1024)`, `server.no_body_limit()`) or per route with the `BodyLimit` middleware, which overrides the server default. Optionally cap concurrent connections (`server.max_connections(10_000)` — overflow is closed fail-fast). Every request is also wrapped in a `tracing` span carrying `http.method`/`http.path`/`http.request_id`, so handler logs are auto-correlated.
+**Safe by default** — request bodies are capped at 2 MiB (`413` beyond), so one huge upload can't exhaust memory. Raise or lower it per server (`server.body_limit(16 * 1024 * 1024)`, `server.no_body_limit()`) or per route with the `BodyLimit` middleware, which overrides the server default; use `app.body_limit_for("/uploads/*", bytes)` (or `BodyLimit::for_path`) for path-specific allowances. Optionally cap concurrent connections (`server.max_connections(10_000)` — overflow is closed fail-fast). Every request is also wrapped in a `tracing` span carrying `http.method`/`http.path`/`http.request_id`, so handler logs are auto-correlated.
 
 **Browser policies** — use an exact origin list for credentialed CORS,
 or `allow_origin_if` with an explicit scheme and domain boundary. Dynamic
@@ -937,7 +1033,10 @@ tokio::select! {
 
 For orchestrators, `Health::live()` is a liveness endpoint (`200 ok`,
 always) and `Health::ready()` a readiness endpoint (`200 ok`, then
-`503 shutting down`; both send `Cache-Control: no-store`).
+`503 shutting down`; both send `Cache-Control: no-store`). They intentionally
+return plain text; if your API requires a JSON envelope, write small custom
+handlers that read `req.is_ready()` and return `Response::json_with_status`
+(or `Response::json`).
 `Server::drain_notice(duration)` keeps the server accepting and serving for
 that window after the shutdown trigger fires — long enough for probes to see
 `503` and load balancers to stop routing — while `Request::is_ready()` already
@@ -1132,7 +1231,7 @@ async fn protected_route() {
 # }
 ```
 
-Two more dependency-free test tools: `TestClient::new(router)` is an
+Two dependency-free test tools: `TestClient::new(router)` is an
 in-memory client — no socket, no port, no `await` to set up — that speaks
 HTTP/1.1 over an in-process pipe into the same dispatch path `TestServer`
 uses. It presents the loopback peer `127.0.0.1` and takes `body_limit(n)`,
@@ -1143,7 +1242,10 @@ and `Expires` are honored, and an empty value, non-positive `Max-Age`, or
 past `Expires` deletes; `cookie(name)` and `clear_cookies()` inspect it) and
 `request_stream(method, path, headers, Body)` for chunked uploads. Both also
 provide `put`, `patch`, `delete`, and `head` helpers alongside `get` and
-`post`:
+`post`, plus `post_multipart(path, &MultipartBody)` /
+`request_multipart(...)` with `desirable::test::MultipartBody` for building
+multipart forms (`.text(name, value)`, `.file(name, filename, content_type,
+bytes)`) without curl:
 
 ```rust
 # use desirable::{Router, test::TestClient};

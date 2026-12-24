@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.7.0] - 2026-12-24
+
+> **Upgrade note** — Additive only. Existing `Response::json` still returns
+> `200 OK`; middleware rejection responses keep their plain-text bodies unless
+> an error renderer is installed. Multiple `BodyLimit`/`Timeout` layers now
+> combine with the smallest limit / shortest deadline, and per-path overrides
+> can raise them explicitly.
+
+- Add `Response::json_with_status(status, payload)` and
+  `Response::status_text(status, &'static str)`, and clarify that
+  `Response::json` always returns `200 OK` while `Response::with_status`
+  returns `text/plain; charset=utf-8`.
+- Add `Router::body_limit_for(pattern, max_bytes)` and
+  `Router::timeout_for(pattern, duration)` so a router-wide `BodyLimit` or
+  `Timeout` can allow longer/larger work for specific paths (for example
+  uploads) without splitting routers. Nested and merged routers carry their
+  overrides into the parent path space.
+- Add `BodyLimit::for_path` and `Timeout::for_path` on the middleware
+  instances, plus `BodyLimit::max_bytes` and `Timeout::duration`.
+- Make multiple `BodyLimit`/`Timeout` layers combine conservatively (smallest
+  limit / shortest deadline wins), so an inner `route_layer` cannot bypass an
+  outer router-wide limit.
+- Render middleware rejections (`BodyLimit`, `Timeout`, `Csrf`, `RateLimit`,
+  `ConcurrencyLimit`) through the active `Router::error_handler` /
+  `set_error_handler` when installed, while keeping default plain-text
+  responses and status-specific headers (`Retry-After`, `Cache-Control`,
+  `Set-Cookie`).
+- Add `Request::bytes()` for raw request bodies (honoring the body limit) and
+  `Request::query_required()` for mandatory query strings (`400` when absent).
+- Map body-limit failures surfaced while reading multipart fields to `413`
+  with the public message `request body too large`.
+- Add `desirable::test::MultipartBody` plus
+  `TestServer`/`TestClient::post_multipart` and `request_multipart` for
+  building multipart upload tests without curl.
+- Document the `AppError` + JSON envelope pattern, JSON 404/405 fallbacks,
+  multipart field methods, and custom JSON health handlers in the README.
+
 ## [6.6.0] - 2026-12-23
 
 > **Upgrade note** — No public API or default runtime dependency changes.
@@ -1779,6 +1816,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[6.7.0]: https://github.com/desirable-rs/desirable/compare/v6.6.0...v6.7.0
 [6.6.0]: https://github.com/desirable-rs/desirable/compare/v6.5.0...v6.6.0
 [6.5.0]: https://github.com/desirable-rs/desirable/compare/v6.4.0...v6.5.0
 [6.4.0]: https://github.com/desirable-rs/desirable/compare/v6.3.0...v6.4.0

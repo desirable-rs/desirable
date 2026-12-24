@@ -7,6 +7,7 @@ use hyper::{
 };
 use tokio::sync::Semaphore;
 
+use crate::error::{Error, RejectionRenderer};
 use crate::{Middleware, Next, Request, Response, Result};
 
 /// Limits simultaneous downstream requests without queuing them.
@@ -67,8 +68,13 @@ impl ConcurrencyLimit {
 impl Middleware for ConcurrencyLimit {
   async fn handle(&self, req: Request, next: Next<'_>) -> Result {
     let Ok(_permit) = self.slots.try_acquire() else {
+      let renderer = RejectionRenderer::capture(&req);
+      let response = renderer.render(
+        Error::with_status(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
+        || Response::status_text(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
+      );
       return Ok(
-        Response::static_text(StatusCode::SERVICE_UNAVAILABLE, "service unavailable")
+        response
           .with_header(header::RETRY_AFTER, self.retry_after.clone())
           .with_header(header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
       );

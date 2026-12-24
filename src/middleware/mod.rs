@@ -6,6 +6,7 @@ pub mod concurrency_limit;
 pub mod csrf;
 pub mod logger;
 pub mod metrics;
+pub(crate) mod path_rule;
 pub mod rate_limit;
 pub mod request_id;
 pub mod security_headers;

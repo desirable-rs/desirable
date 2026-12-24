@@ -2,6 +2,7 @@ use hyper::header::HeaderName;
 use rand::Rng as _;
 
 use crate::cors::{single_header, valid_origin};
+use crate::error::{Error, RejectionRenderer};
 use crate::{Middleware, Next, Request, Response, Result};
 
 /// Default name of the CSRF cookie and (by convention) the header clients
@@ -165,9 +166,10 @@ impl Middleware for Csrf {
 
     if let Some(origin) = &self.origin {
       if !is_safe && !Self::matches_origin(&req, origin) {
-        return Ok(Response::static_text(
-          hyper::StatusCode::FORBIDDEN,
-          "csrf check failed",
+        let renderer = RejectionRenderer::capture(&req);
+        return Ok(renderer.render(
+          Error::with_status(hyper::StatusCode::FORBIDDEN, "csrf check failed"),
+          || Response::status_text(hyper::StatusCode::FORBIDDEN, "csrf check failed"),
         ));
       }
       return next.run(req).await;
@@ -186,7 +188,11 @@ impl Middleware for Csrf {
       if !valid {
         // Attach a fresh token so a corrected next attempt can succeed.
         let fresh = Self::generate_token();
-        let mut blocked = Response::static_text(hyper::StatusCode::FORBIDDEN, "csrf check failed");
+        let renderer = RejectionRenderer::capture(&req);
+        let mut blocked = renderer.render(
+          Error::with_status(hyper::StatusCode::FORBIDDEN, "csrf check failed"),
+          || Response::status_text(hyper::StatusCode::FORBIDDEN, "csrf check failed"),
+        );
         blocked.append_header(hyper::header::SET_COOKIE, self.make_cookie(&fresh));
         return Ok(blocked);
       }
