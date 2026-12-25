@@ -174,14 +174,15 @@ impl Middleware for Csrf {
       }
       return next.run(req).await;
     }
-    let cookie_token = req.cookie(&self.cookie_name).map(|c| c.value().to_string());
+    let cookie = crate::request::cookie_from_headers(req.hyper().headers(), &self.cookie_name);
+    let needs_cookie = cookie.is_none();
 
     // Unsafe requests must present the cookie's token in the header.
     if !is_safe {
       let provided = single_header(&req, self.header_name.as_str()).and_then(|v| v.to_str().ok());
-      let valid = match (&cookie_token, provided) {
-        (Some(cookie_token), Some(provided)) => {
-          !cookie_token.is_empty() && constant_time_eq(cookie_token, provided)
+      let valid = match (cookie, provided) {
+        (Some(cookie), Some(provided)) => {
+          !cookie.value().is_empty() && constant_time_eq(cookie.value(), provided)
         }
         _ => false,
       };
@@ -202,7 +203,7 @@ impl Middleware for Csrf {
 
     // Arm the protection: no token cookie yet → set one on the response.
     if let Ok(res) = &mut response
-      && cookie_token.is_none()
+      && needs_cookie
     {
       let fresh = Self::generate_token();
       res.append_header(hyper::header::SET_COOKIE, self.make_cookie(&fresh));

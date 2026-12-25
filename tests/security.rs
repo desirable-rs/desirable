@@ -33,12 +33,13 @@ async fn csrf_arms_on_first_get_and_blocks_unsafe_without_token() {
   assert_eq!(res.status(), hyper::StatusCode::FORBIDDEN);
   assert!(cookie_from(&res, "csrf_token=").is_some());
 
-  // POST with the matching header → passes.
+  // A matching token may arrive in a later Cookie field.
   let res = server
     .request_with(
       "POST",
       "/submit",
       &[
+        ("Cookie", "theme=dark"),
         ("Cookie", cookie.as_str()),
         ("X-CSRF-Token", token.as_str()),
       ],

@@ -22,6 +22,31 @@ fn info_app() -> Router {
 }
 
 #[tokio::test]
+async fn split_cookie_fields_preserve_order_and_padding() {
+  let mut app = Router::new();
+  app.get("/", |req: Request| async move {
+    req
+      .cookie("session")
+      .map(|c| c.value().to_owned())
+      .unwrap_or_default()
+  });
+  let client = desirable::test::TestClient::new(app);
+  let res = client
+    .request_with(
+      "GET",
+      "/",
+      &[
+        ("cookie", "sessionx=unrelated"),
+        ("cookie", "theme=dark; session=first=="),
+        ("cookie", "session=second"),
+      ],
+      None,
+    )
+    .await;
+  assert_eq!(res.text(), "first==");
+}
+
+#[tokio::test]
 async fn untrusted_peer_forwarded_headers_are_ignored() {
   let server = TestServer::spawn(info_app()).await;
   let res = server

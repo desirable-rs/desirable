@@ -91,6 +91,26 @@ fn validates_final_prefix_configuration() {
 }
 
 #[tokio::test]
+async fn split_cookie_fields_restore_the_first_matching_session() {
+  let manager = SessionManager::new(config());
+  let pair = cookie(&manager, &aged(10, 5));
+  let client = TestClient::new(app(manager));
+  let res = client
+    .request_with(
+      "GET",
+      "/",
+      &[
+        ("cookie", "theme=dark"),
+        ("cookie", &pair),
+        ("cookie", "desirable_session=ignored"),
+      ],
+      None,
+    )
+    .await;
+  assert_eq!(res.text(), "alice");
+}
+
+#[tokio::test]
 async fn sliding_refreshes_at_half_life_but_never_extends_absolute_expiry() {
   let manager = SessionManager::new(config()).sliding_expiration_secs(600);
   let client = TestClient::new(app(manager.clone()));

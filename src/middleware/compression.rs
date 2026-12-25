@@ -28,24 +28,29 @@
 //! # }
 //! ```
 
-use crate::body::BoxError;
-use crate::{Body, Middleware, Next, Request, Result};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
 use async_compression::tokio::write::GzipEncoder;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http_body::Body as _;
 use http_body::Frame;
 use http_body_util::combinators::BoxBody;
 use hyper::header::{self, HeaderMap, HeaderValue};
-use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use tokio::io::AsyncWrite as _;
+
+use crate::body::BoxError;
+use crate::{Body, Middleware, Next, Request, Result};
 
 /// Minimum body size worth compressing (bytes).
 const MIN_SIZE: usize = 256;
 
-/// Largest data frame the streaming encoder hands to hyper at a time.
+/// Limit both input per poll and output per frame to 64 KiB.
 const MAX_FRAME: usize = 64 * 1024;
+
+/// Also bound the work for a stream of tiny or empty frames.
+const MAX_INPUT_FRAMES: usize = 128;
 
 /// Content types that are already compressed or compress poorly.
 const SKIP_TYPE_PREFIXES: &[&str] = &[
@@ -317,37 +322,13 @@ async fn compress(req: Request, next: Next<'_>, settings: Settings) -> Result {
   response
 }
 
-/// An in-memory [`tokio::io::AsyncWrite`] that accepts everything
-/// immediately: the streaming encoder's output buffer. It never blocks, so
-/// the encoder only ever waits on the underlying body.
-struct Sink(Vec<u8>);
-
-impl tokio::io::AsyncWrite for Sink {
-  fn poll_write(
-    self: Pin<&mut Self>,
-    _cx: &mut Context<'_>,
-    buf: &[u8],
-  ) -> Poll<io::Result<usize>> {
-    self.get_mut().0.extend_from_slice(buf);
-    Poll::Ready(Ok(buf.len()))
-  }
-
-  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    Poll::Ready(Ok(()))
-  }
-
-  fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    Poll::Ready(Ok(()))
-  }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum EncodeState {
   /// Pulling data from the underlying body.
   Streaming,
   /// The body ended; writing the gzip trailer.
   Closing,
-  /// Nothing left to emit.
+  /// No more writes. Any pending output still needs to be sent.
   Done,
 }
 
@@ -359,14 +340,14 @@ enum EncodeState {
 /// body has nothing more ready keeps latency low without flushing between
 /// back-to-back chunks (the compression ratio is preserved).
 ///
-/// The encoder writes into a [`Sink`] it owns; [`GzipBody::collect_output`]
-/// moves those bytes into `pending`, which `poll_frame` hands to hyper in
-/// bounded frames.
+/// Large input frames stay in `input` while the encoder consumes them in
+/// slices. The output Vec moves into Bytes so splitting it never copies
+/// the remaining compressed data.
 struct GzipBody {
   inner: Body,
-  encoder: Option<GzipEncoder<Sink>>,
-  /// Encoded bytes not yet handed to hyper.
-  pending: Vec<u8>,
+  encoder: GzipEncoder<Vec<u8>>,
+  input: Bytes,
+  pending: Bytes,
   state: EncodeState,
 }
 
@@ -374,34 +355,18 @@ impl GzipBody {
   fn new(inner: Body) -> Self {
     Self {
       inner,
-      encoder: Some(GzipEncoder::new(Sink(Vec::new()))),
-      pending: Vec::new(),
+      encoder: GzipEncoder::new(Vec::new()),
+      input: Bytes::new(),
+      pending: Bytes::new(),
       state: EncodeState::Streaming,
     }
   }
 
-  /// Moves everything the encoder has written so far into `pending`.
-  fn collect_output(&mut self) {
-    if let Some(encoder) = &mut self.encoder {
-      let buffered = &mut encoder.get_mut().0;
-      if !buffered.is_empty() {
-        self.pending.append(buffered);
-      }
-    }
-  }
-
-  /// Ends the stream with `err`: the headers are already sent, so hyper
-  /// truncates the response (the client sees an incomplete gzip stream
-  /// rather than silent corruption).
+  /// End the stream without writing a valid trailer after an error.
   fn fail(&mut self, err: impl Into<BoxError>) -> BoxError {
-    self.encoder = None;
-    self.pending.clear();
+    self.input = Bytes::new();
     self.state = EncodeState::Done;
     err.into()
-  }
-
-  fn encoder_mut(&mut self) -> Pin<&mut GzipEncoder<Sink>> {
-    Pin::new(self.encoder.as_mut().expect("encoder lives until Closing"))
   }
 }
 
@@ -413,85 +378,72 @@ impl http_body::Body for GzipBody {
     self: Pin<&mut Self>,
     cx: &mut Context<'_>,
   ) -> Poll<Option<std::result::Result<Frame<Bytes>, BoxError>>> {
-    // Every field is `Unpin`, so `get_mut` is all the projection needed.
     let this = self.get_mut();
-    loop {
-      this.collect_output();
-      // Hand over what is ready, in bounded frames.
-      if !this.pending.is_empty() {
-        let chunk = if this.pending.len() <= MAX_FRAME {
-          std::mem::take(&mut this.pending)
-        } else {
-          let rest = this.pending.split_off(MAX_FRAME);
-          std::mem::replace(&mut this.pending, rest)
-        };
-        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(chunk)))));
+    let mut bytes_left = MAX_FRAME;
+    let mut frames_left = MAX_INPUT_FRAMES;
+    while this.pending.is_empty() {
+      // A ready producer may exhaust the budget without producing any
+      // compressed output. Arrange another poll without waiting for I/O.
+      if bytes_left == 0 || (frames_left == 0 && this.input.is_empty()) {
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
       }
-
       match this.state {
+        EncodeState::Streaming if !this.input.is_empty() => {
+          let chunk = &this.input[..bytes_left.min(this.input.len())];
+          let written = match ready!(Pin::new(&mut this.encoder).poll_write(cx, chunk)) {
+            Ok(0) => {
+              return Poll::Ready(Some(Err(
+                this.fail(io::Error::other("gzip encoder made no progress")),
+              )));
+            }
+            Ok(n) => n,
+            Err(err) => return Poll::Ready(Some(Err(this.fail(err)))),
+          };
+          bytes_left -= written;
+          if written == this.input.len() {
+            // Release the allocation even if the next frame takes a long time.
+            this.input = Bytes::new();
+          } else {
+            this.input.advance(written);
+          }
+        }
         EncodeState::Streaming => match Pin::new(&mut this.inner).poll_frame(cx) {
           Poll::Ready(Some(Ok(frame))) => {
-            // Only data is encoded; trailers are not forwarded.
-            let Ok(data) = frame.into_data() else {
-              continue;
-            };
-            let mut offset = 0;
-            // The sink never blocks, so the whole chunk goes in during this
-            // poll.
-            loop {
-              let Poll::Ready(result) = this.encoder_mut().poll_write(cx, &data[offset..]) else {
-                return Poll::Pending;
-              };
-              match result {
-                Ok(0) => {
-                  return Poll::Ready(Some(Err(
-                    this.fail(io::Error::other("gzip encoder made no progress")),
-                  )));
-                }
-                Ok(written) => {
-                  offset += written;
-                  if offset >= data.len() {
-                    break;
-                  }
-                }
-                Err(err) => return Poll::Ready(Some(Err(this.fail(err)))),
-              }
-            }
+            frames_left -= 1;
+            // Empty data and trailers require no write.
+            this.input = frame.into_data().unwrap_or_default();
+            continue;
           }
           Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(this.fail(err)))),
-          Poll::Ready(None) => this.state = EncodeState::Closing,
+          Poll::Ready(None) => {
+            this.state = EncodeState::Closing;
+            continue;
+          }
           Poll::Pending => {
-            // Nothing more ready right now: push the encoder's buffered
-            // output so the client sees progress without waiting for the
-            // stream to end.
-            match this.encoder_mut().poll_flush(cx) {
-              Poll::Ready(Ok(())) => {}
-              Poll::Ready(Err(err)) => return Poll::Ready(Some(Err(this.fail(err)))),
-              Poll::Pending => return Poll::Pending,
+            // Flush before waiting for the producer so readers see progress.
+            if let Err(err) = ready!(Pin::new(&mut this.encoder).poll_flush(cx)) {
+              return Poll::Ready(Some(Err(this.fail(err))));
             }
-            this.collect_output();
-            if this.pending.is_empty() {
+            if this.encoder.get_ref().is_empty() {
               return Poll::Pending;
             }
-            // Emit what was flushed.
           }
         },
         EncodeState::Closing => {
-          match this.encoder_mut().poll_shutdown(cx) {
-            Poll::Ready(Ok(())) => {
-              // The trailer is in the encoder's writer; keep it, then drop
-              // the encoder.
-              this.collect_output();
-              this.encoder = None;
-              this.state = EncodeState::Done;
-            }
-            Poll::Ready(Err(err)) => return Poll::Ready(Some(Err(this.fail(err)))),
-            Poll::Pending => return Poll::Pending,
+          if let Err(err) = ready!(Pin::new(&mut this.encoder).poll_shutdown(cx)) {
+            return Poll::Ready(Some(Err(this.fail(err))));
           }
+          this.state = EncodeState::Done;
         }
         EncodeState::Done => return Poll::Ready(None),
       }
+      if !this.encoder.get_ref().is_empty() {
+        this.pending = Bytes::from(std::mem::take(this.encoder.get_mut()));
+      }
     }
+    let chunk = this.pending.split_to(MAX_FRAME.min(this.pending.len()));
+    Poll::Ready(Some(Ok(Frame::data(chunk))))
   }
 
   /// Unknown: the encoded size is not known in advance.
@@ -602,6 +554,68 @@ mod tests {
     }
     let decoded = gunzip(encoded).await;
     assert_eq!(decoded, b"one,two,three");
+  }
+
+  #[tokio::test]
+  async fn gzip_skips_empty_data_frames() {
+    use http_body_util::BodyExt as _;
+
+    let (sender, body) = Body::channel(5);
+    for chunk in ["", "one", "", "two", ""] {
+      sender.send(chunk).await.unwrap();
+    }
+    drop(sender);
+    let encoded = GzipBody::new(body).collect().await.unwrap().to_bytes();
+    assert_eq!(gunzip(encoded.to_vec()).await, b"onetwo");
+  }
+
+  #[tokio::test]
+  async fn gzip_resumes_after_yielding_without_output() {
+    use http_body_util::BodyExt as _;
+    use tokio::time::{Duration, timeout};
+
+    let (sender, body) = Body::channel(MAX_INPUT_FRAMES + 1);
+    for _ in 0..MAX_INPUT_FRAMES {
+      sender.send(Bytes::new()).await.unwrap();
+    }
+    let data = Bytes::from(vec![b'a'; 4 * MAX_FRAME]);
+    sender.send(data.clone()).await.unwrap();
+    drop(sender);
+
+    let encoded = timeout(Duration::from_secs(5), GzipBody::new(body).collect())
+      .await
+      .expect("the encoder must wake itself when it exhausts its budget")
+      .unwrap()
+      .to_bytes();
+    assert_eq!(gunzip(encoded.to_vec()).await, data);
+  }
+
+  #[tokio::test]
+  async fn gzip_bounds_output_for_a_large_input_frame() {
+    use http_body_util::BodyExt as _;
+    use rand::{Rng as _, SeedableRng, rngs::SmallRng};
+
+    let mut data = vec![0; 16 * MAX_FRAME];
+    SmallRng::seed_from_u64(42).fill_bytes(&mut data);
+    let data = Bytes::from(data);
+    let (sender, body) = Body::channel(1);
+    sender.send(data.clone()).await.unwrap();
+    drop(sender);
+
+    let mut gz = GzipBody::new(body);
+    let mut encoded = Vec::new();
+    while let Some(frame) = gz.frame().await {
+      let chunk = frame.unwrap().into_data().unwrap();
+      assert!(!chunk.is_empty() && chunk.len() <= MAX_FRAME);
+      assert!(
+        gz.pending.len() <= MAX_FRAME,
+        "queued {} bytes",
+        gz.pending.len()
+      );
+      encoded.extend_from_slice(&chunk);
+    }
+    assert!(gz.is_end_stream());
+    assert_eq!(gunzip(encoded).await, data);
   }
 
   #[tokio::test]

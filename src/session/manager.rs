@@ -649,8 +649,7 @@ impl SessionManager {
 
   /// Extracts the session cookie value from a request's headers.
   ///
-  /// Parses the Cookie header and extracts the value of the configured
-  /// session cookie name.
+  /// Returns the first match for the configured name across all `Cookie` fields.
   ///
   /// # Arguments
   ///
@@ -688,19 +687,9 @@ impl SessionManager {
     &self,
     headers: &'a hyper::header::HeaderMap,
   ) -> Option<&'a str> {
-    let name = &self.config.cookie_name;
-    headers
-      .get(http::header::COOKIE)
-      .and_then(|v| v.to_str().ok())
-      .and_then(|cookie_str| {
-        cookie_str
-          .split(';')
-          .map(str::trim)
-          // Compare the `name=` prefix without allocating, then take
-          // everything after the FIRST `=` — cookie values may themselves
-          // contain `=` (base64 padding), which must not be truncated.
-          .find(|s| s.starts_with(name.as_str()) && s.as_bytes().get(name.len()) == Some(&b'='))
-          .and_then(|s| s.split_once('=').map(|(_, value)| value))
-      })
+    let name = self.config.cookie_name.as_str();
+    // Keep the exact name= prefix and any base64 padding in the value.
+    crate::request::cookie_parts(headers)
+      .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
   }
 }
