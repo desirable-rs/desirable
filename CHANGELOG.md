@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [7.0.1] - 2026-12-28
+
+> **Upgrade note** — Correctness patch. Requests whose `Cookie` header is
+> split across multiple field lines are now read in field order: the first
+> matching cookie pair wins across all fields and base64 padding survives.
+> Streaming gzip skips empty input frames, caps input work per poll and output
+> per frame at 64 KiB, and ends an errored upstream stream without a valid gzip
+> completion trailer. No source changes are required.
+
+- Read cookies in field order for `Request::cookie`, sessions and CSRF checks;
+  the first matching pair wins and signed cookie padding is preserved.
+- Skip empty gzip input frames, bound input work per poll and output per frame
+  at 64 KiB, and terminate errored streams without a gzip completion trailer.
+- Correct path-pattern rustdoc so `*`/`*name` is documented as matching zero
+  or more segments anywhere, and cover split cookies, delayed/failing streams
+  and middle wildcards with public and socket tests.
+
 ## [7.0.0] - 2026-12-25
 
 > **Upgrade note** — Breaking major release. See the [7.0 migration guide](docs/migration-7.md)
@@ -1897,6 +1914,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[7.0.1]: https://github.com/desirable-rs/desirable/compare/v7.0.0...v7.0.1
 [7.0.0]: https://github.com/desirable-rs/desirable/compare/v6.8.0...v7.0.0
 [6.8.0]: https://github.com/desirable-rs/desirable/compare/v6.7.0...v6.8.0
 [6.7.0]: https://github.com/desirable-rs/desirable/compare/v6.6.0...v6.7.0

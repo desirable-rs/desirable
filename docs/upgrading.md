@@ -101,6 +101,16 @@ for the complete old-to-new mapping before upgrading from 6.x. Session cookie
 format, router precedence and default server behavior other than documented
 4xx bodies and replaceable global error rendering are unchanged.
 
+## Upgrade behavior in 7.0.1
+
+No source changes are required. Requests whose `Cookie` header arrives across
+multiple field lines are now read in field order across `Request::cookie`,
+sessions and CSRF checks; the first matching pair wins and base64 padding is
+preserved. Streaming gzip skips empty input frames, bounds input work per poll
+and output per frame at 64 KiB, and ends an errored upstream stream without a
+valid gzip completion trailer. Pattern wildcard documentation now describes
+`*`/`*name` matching zero or more segments anywhere.
+
 ## Major-version migrations
 
 The repository keeps detailed guides for breaking releases:
