@@ -369,9 +369,16 @@ them to charge every attempt. An outer `Timeout` cancels downstream work
 and frees its slot. Put logging and request IDs outside the limit to include
 rejected requests.
 
-A slot covers the downstream future through response creation. Streaming a
-body, holding a WebSocket open and running a detached task need separate
-limits if those activities consume the scarce resource.
+A slot covers the downstream future through response creation by default.
+For SSE or download routes that should hold a slot while their body is active,
+use `ConcurrencyLimit::new(n).hold_for_streaming_body()` inside a separate
+`Router::scope`. The slot moves into the streaming body and is released on end,
+error, reset or drop; `HEAD`, bodyless statuses, upgrades and full responses
+still release at handoff. Keep health checks and ordinary handlers in their own
+pool. A limiter outside `Compression` wraps the encoded stream. Holding a
+WebSocket open or running a detached task still needs separate controls. See
+the [deployment guide](docs/deployment.md#bound-work-at-every-layer) for a
+bounded SSE example.
 
 **Response compression**
 
@@ -1396,9 +1403,10 @@ and renders the README performance table. Shared CI checks response
 equivalence and table consistency without gating on noisy RPS thresholds.
 
 `tools/soak/` exercises HTTP/1.1, HTTP/2, SSE disconnects, oversized bodies,
-WebSocket churn and slow consumers against a real socket. Short runs gate PRs;
-the scheduled workflow runs a 20-minute soak and checks that in-flight work and
-WebSockets return to zero, file descriptors settle and RSS remains bounded.
+a saturated streaming scope, WebSocket churn and slow consumers against a real
+socket. Short runs gate PRs; the scheduled workflow runs a 20-minute soak and
+checks that in-flight work and WebSockets return to zero, the streaming scope
+recovers during shutdown, file descriptors settle and RSS remains bounded.
 `fuzz/` contains router matcher and registration targets used by the scheduled
 fuzz workflow.
 

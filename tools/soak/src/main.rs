@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use desirable::test::TestServer;
+use desirable::test::{TestServer, raw_request};
 use desirable::websocket::{Message, WebSocketOptions};
-use desirable::{Metrics, Request, Response, Result, Router, Sse, WebSocketConn, WebSocketMetrics};
+use desirable::{
+  ConcurrencyLimit, Metrics, Request, Response, Result, Router, Sse, WebSocketConn,
+  WebSocketMetrics,
+};
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full};
 use hyper::Request as HyperRequest;
@@ -75,6 +78,9 @@ struct Counters {
   http2_requests: AtomicU64,
   oversized_requests: AtomicU64,
   sse_cycles: AtomicU64,
+  stream_cycles: AtomicU64,
+  stream_rejections: AtomicU64,
+  stream_shutdown_recoveries: AtomicU64,
   websocket_cycles: AtomicU64,
   slow_websocket_cycles: AtomicU64,
   errors: AtomicU64,
@@ -98,6 +104,9 @@ impl Counters {
       "http2_requests": self.http2_requests.load(Ordering::Relaxed),
       "oversized_requests": self.oversized_requests.load(Ordering::Relaxed),
       "sse_cycles": self.sse_cycles.load(Ordering::Relaxed),
+      "stream_cycles": self.stream_cycles.load(Ordering::Relaxed),
+      "stream_rejections": self.stream_rejections.load(Ordering::Relaxed),
+      "stream_shutdown_recoveries": self.stream_shutdown_recoveries.load(Ordering::Relaxed),
       "websocket_cycles": self.websocket_cycles.load(Ordering::Relaxed),
       "slow_websocket_cycles": self.slow_websocket_cycles.load(Ordering::Relaxed),
       "errors": self.errors.load(Ordering::Relaxed),
@@ -307,6 +316,83 @@ async fn sse_worker(addr: std::net::SocketAddr, counters: Arc<Counters>, deadlin
   }
 }
 
+fn probe_request(addr: std::net::SocketAddr, path: &str) -> String {
+  format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+}
+
+async fn try_probe(addr: std::net::SocketAddr, path: &str) -> Option<String> {
+  let mut stream = TcpStream::connect(addr).await.ok()?;
+  stream
+    .write_all(probe_request(addr, path).as_bytes())
+    .await
+    .ok()?;
+  let mut buf = Vec::new();
+  stream.read_to_end(&mut buf).await.ok()?;
+  Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn stream_worker(addr: std::net::SocketAddr, counters: Arc<Counters>, deadline: Instant) {
+  while Instant::now() < deadline {
+    if let Err(err) = stream_session(addr, &counters).await
+      && Instant::now() < deadline
+    {
+      counters.report_error("stream worker error", err);
+    }
+  }
+}
+
+async fn stream_session(
+  addr: std::net::SocketAddr,
+  counters: &Counters,
+) -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+  let mut stream = TcpStream::connect(addr).await?;
+  stream.set_nodelay(true)?;
+  stream
+    .write_all(probe_request(addr, "/stream").as_bytes())
+    .await?;
+  let mut seen = String::new();
+  let mut buffer = [0u8; 1024];
+  while !seen.contains("data: open") {
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buffer)).await??;
+    if read == 0 {
+      return Err("stream ended before its first event".into());
+    }
+    seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+  }
+  let saturated = raw_request(addr, &probe_request(addr, "/stream-probe")).await;
+  if !saturated.starts_with("HTTP/1.1 503") {
+    return Err(
+      format!(
+        "saturated stream probe returned {}",
+        saturated.lines().next().unwrap_or_default()
+      )
+      .into(),
+    );
+  }
+  Counters::inc(&counters.stream_rejections);
+  drop(stream);
+  let recovered = tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let probe = raw_request(addr, &probe_request(addr, "/stream-probe")).await;
+      if probe.starts_with("HTTP/1.1 200") {
+        break true;
+      }
+      if probe.starts_with("HTTP/1.1 503") {
+        Counters::inc(&counters.stream_rejections);
+      }
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  })
+  .await
+  .unwrap_or(false);
+  if !recovered {
+    return Err("stream scope did not recover after the client disconnect".into());
+  }
+  Counters::inc(&counters.stream_cycles);
+  tokio::time::sleep(Duration::from_millis(25)).await;
+  Ok(())
+}
+
 async fn websocket_worker(
   addr: std::net::SocketAddr,
   counters: Arc<Counters>,
@@ -388,6 +474,31 @@ async fn run() -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
     });
     Ok::<_, desirable::Error>(response)
   });
+  app.scope(
+    ConcurrencyLimit::new(1).hold_for_streaming_body(),
+    |streams| {
+      streams.get("/stream", |req: Request| async move {
+        let (sse, response) = Sse::new(&req, 4);
+        tokio::spawn(async move {
+          if !sse.send_data("open").await {
+            return;
+          }
+          loop {
+            tokio::select! {
+              _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                if !sse.send_data("tick").await {
+                  break;
+                }
+              }
+              _ = sse.cancelled() => break,
+            }
+          }
+        });
+        Ok::<_, desirable::Error>(response)
+      });
+      streams.get("/stream-probe", |_| async { "ok" });
+    },
+  );
   app.websocket_with_options(
     "/ws",
     WebSocketOptions::new()
@@ -428,6 +539,7 @@ async fn run() -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
     server
       .body_limit(BODY_LIMIT)
       .max_connections(512)
+      .drain_notice(Duration::from_secs(1))
       .drain_timeout(Duration::from_secs(3))
   })
   .await;
@@ -459,6 +571,11 @@ async fn run() -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
     Arc::clone(&counters),
     deadline,
   )));
+  workers.push(tokio::spawn(stream_worker(
+    addr,
+    Arc::clone(&counters),
+    deadline,
+  )));
   for index in 0..config.websockets {
     workers.push(tokio::spawn(websocket_worker(
       addr,
@@ -477,14 +594,58 @@ async fn run() -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
   }
   tokio::time::sleep(Duration::from_secs(1)).await;
   let settled = sample();
-  let http = metrics.snapshot();
-  let counts = counters.snapshot();
+
+  // Saturate the bounded stream scope, then verify the slot recovers while
+  // shutdown drains. The stream generator observes Request::shutdown and ends.
+  let mut shutdown_stream = TcpStream::connect(addr).await?;
+  shutdown_stream.set_nodelay(true)?;
+  shutdown_stream
+    .write_all(probe_request(addr, "/stream").as_bytes())
+    .await?;
+  let mut seen = String::new();
+  let mut buffer = [0u8; 1024];
+  while !seen.contains("data: open") {
+    let read = tokio::time::timeout(Duration::from_secs(2), shutdown_stream.read(&mut buffer))
+      .await
+      .map_err(|_| "shutdown stream did not start")??;
+    if read == 0 {
+      return Err("shutdown stream ended before its first event".into());
+    }
+    seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+  }
+  let saturated = raw_request(addr, &probe_request(addr, "/stream-probe")).await;
+  if !saturated.starts_with("HTTP/1.1 503") {
+    return Err("shutdown stream scope was not saturated".into());
+  }
+  Counters::inc(&counters.stream_rejections);
 
   // Keep one WebSocket open while shutdown begins. The server must send
   // 1001 Going Away and still complete the drain within the configured bound.
   let mut drain_client = server.websocket("/ws").await;
   let shutdown_start = Instant::now();
   let shutdown_task = tokio::spawn(async move { server.shutdown().await });
+  tokio::time::sleep(Duration::from_millis(50)).await;
+
+  // Disconnect the held stream during the drain notice and confirm the
+  // streaming scope accepts work again before the listener closes.
+  drop(shutdown_stream);
+  let recovered = tokio::time::timeout(Duration::from_millis(900), async {
+    loop {
+      if let Some(probe) = try_probe(addr, "/stream-probe").await
+        && probe.starts_with("HTTP/1.1 200")
+      {
+        break true;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .unwrap_or(false);
+  if !recovered {
+    return Err("stream scope did not recover during shutdown".into());
+  }
+  Counters::inc(&counters.stream_shutdown_recoveries);
+
   let close = tokio::time::timeout(Duration::from_secs(5), drain_client.recv())
     .await
     .map_err(|_| "drain close timed out")?
@@ -493,7 +654,9 @@ async fn run() -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
     Message::Close(Some(frame)) if frame.code == CloseCode::Away => {}
     other => return Err(format!("unexpected drain close: {other:?}").into()),
   }
+  let counts = counters.snapshot();
   shutdown_task.await??;
+  let http = metrics.snapshot();
   let shutdown_ms = shutdown_start.elapsed().as_millis() as u64;
   let websocket = websocket_metrics.snapshot();
 
@@ -504,11 +667,28 @@ async fn run() -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
   if http.requests == 0 {
     failures.push("no HTTP requests completed".to_string());
   }
-  if http.server_errors != 0 {
-    failures.push(format!("{} server errors", http.server_errors));
+  let expected_server_errors = counts["stream_rejections"].as_u64().unwrap_or_default();
+  if http.server_errors != expected_server_errors {
+    failures.push(format!(
+      "{} server errors ({} deliberate stream rejections)",
+      http.server_errors, expected_server_errors
+    ));
   }
   if http.in_flight != 0 {
     failures.push(format!("{} requests still in flight", http.in_flight));
+  }
+  if counts["stream_cycles"].as_u64().unwrap_or_default() == 0 {
+    failures.push("no saturated stream cycles completed".to_string());
+  }
+  if counts["stream_rejections"].as_u64().unwrap_or_default() == 0 {
+    failures.push("no saturated stream rejections observed".to_string());
+  }
+  if counts["stream_shutdown_recoveries"]
+    .as_u64()
+    .unwrap_or_default()
+    != 1
+  {
+    failures.push("stream scope did not recover during shutdown".to_string());
   }
   if websocket.active_connections != 0 {
     failures.push(format!(

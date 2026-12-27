@@ -188,6 +188,53 @@ Password hashing belongs on a blocking thread pool and needs its own
 concurrency bound. A route-level limiter can share one Redis quota across
 credential endpoints while leaving health checks available.
 
+### Keep slots for long-lived streams
+
+A `ConcurrencyLimit` releases its slot at response handoff by default. When
+SSE connections or downloads should hold a slot for their full body lifetime,
+opt in with `hold_for_streaming_body()` and install the limiter with
+`Router::scope` around only those routes. Full responses, `HEAD`,
+informational, `204` and `304` statuses and upgrades still release at handoff;
+stream end, errors, resets, disconnects and dropped bodies release exactly
+once. A body already at end at handoff needs no guard.
+
+Keep health checks and ordinary routes outside the streaming scope with their
+own pool. When combined with `Compression`, a limiter outside compression wraps
+the encoded stream; a limiter inside compression is released when encoding
+finishes or the encoded body drops.
+
+```rust,no_run
+use std::time::Duration;
+
+use desirable::{ConcurrencyLimit, Health, Request, Router, Sse};
+
+let mut app = Router::new();
+app.get("/healthz", Health::live());
+
+app.scope(
+  ConcurrencyLimit::new(32).hold_for_streaming_body(),
+  |streams| {
+    streams.get("/events", |req: Request| async move {
+      let (sse, response) = Sse::new(&req, 16);
+      tokio::spawn(async move {
+        while sse.send_data("tick").await {
+          tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = sse.cancelled() => break,
+          }
+        }
+      });
+      Ok::<_, desirable::Error>(response)
+    });
+  },
+);
+
+app.scope(ConcurrencyLimit::new(64), |routes| {
+  routes.post("/jobs", |_req: Request| async { "accepted" });
+});
+# let _ = app;
+```
+
 ## Observe the deployed process
 
 Install a tracing subscriber in the application. The framework emits request
