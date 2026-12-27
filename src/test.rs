@@ -8,12 +8,12 @@
 //! `request_with`, `request_stream`, plus an opt-in cookie jar through
 //! `cookie_jar`):
 //!
-//! - [`TestServer`](crate::test::TestServer) runs the real server on an
+//! - [`TestServer`] runs the real server on an
 //!   ephemeral TCP port — use it for raw malformed input
-//!   ([`raw_request`](crate::test::raw_request)) and WebSocket upgrades
+//!   ([`raw_request`]) and WebSocket upgrades
 //!   through `websocket`, `websocket_with`, `websocket_h2`, and
 //!   `websocket_h2_with`.
-//! - [`TestClient`](crate::test::TestClient) speaks HTTP/1.1 over an
+//! - [`TestClient`] speaks HTTP/1.1 over an
 //!   in-process duplex pipe with no socket and no port, through the same
 //!   dispatch path the server uses.
 //!
