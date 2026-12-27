@@ -24,7 +24,7 @@ async fn main() -> desirable::Result<()> {
     Ok::<_, desirable::Error>("Hello, World!")
   });
   app.get("/json", |_| async {
-    Response::json(Payload {
+    Response::json_ok(Payload {
       message: "Hello, World!",
     })
   });

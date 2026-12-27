@@ -116,8 +116,8 @@ async fn health() -> &'static str {
 }
 
 async fn echo(mut req: Request) -> Result {
-  let payload: serde_json::Value = req.body().await?;
-  Ok(Response::json(payload))
+  let payload: serde_json::Value = req.json().await?;
+  Ok(Response::json_ok(payload))
 }
 
 fn sample() -> Sample {
