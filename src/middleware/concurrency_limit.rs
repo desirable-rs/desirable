@@ -72,13 +72,14 @@ impl ConcurrencyLimit {
 
   /// Skips the concurrency limit for paths matching `pattern`.
   ///
-  /// Patterns use route syntax (`:name`, trailing `*`) and match the request
-  /// path. Skipped requests pass straight to the next handler without taking
-  /// a slot or being rejected.
+  /// Patterns use route syntax (`:name`, and `*`/`*name` for zero or more
+  /// segments anywhere in the pattern) and match the request path. Skipped
+  /// requests pass straight to the next handler without taking a slot or
+  /// being rejected.
   ///
   /// # Panics
   ///
-  /// Panics if `pattern` is empty or has a non-final wildcard segment.
+  /// Panics if `pattern` is empty or a `:name` segment has no name.
   #[must_use]
   pub fn except(mut self, pattern: &str) -> Self {
     self.skip.insert(pattern, ());

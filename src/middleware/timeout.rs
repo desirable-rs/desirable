@@ -57,9 +57,10 @@ impl Timeout {
   /// Overrides the deadline for paths matching `pattern`.
   ///
   /// Patterns operate on the request path (without query): literal segments
-  /// match exactly, `:name` matches one non-empty segment, and a trailing `*`
-  /// or `*name` matches the remaining path. More specific patterns win; equal
-  /// specificity keeps the later override.
+  /// match exactly, `:name` matches one non-empty segment, and `*` or `*name`
+  /// matches zero or more segments anywhere in the pattern. More specific
+  /// patterns win: a rule without a wildcard beats one with a wildcard, then
+  /// more literal characters win; equal specificity keeps the later override.
   ///
   /// The override applies to this instance when it handles the request. An
   /// outer `Timeout` still enforces its own (shorter) deadline; configure the
@@ -68,7 +69,7 @@ impl Timeout {
   ///
   /// # Panics
   ///
-  /// Panics if `pattern` is empty or has a non-final wildcard segment.
+  /// Panics if `pattern` is empty or a `:name` segment has no name.
   #[must_use]
   pub fn for_path(mut self, pattern: &str, duration: Duration) -> Self {
     self.overrides.insert(pattern, duration);

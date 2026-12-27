@@ -182,8 +182,19 @@ async fn concurrency_limit_skips_configured_paths() {
   let entered = Arc::new(tokio::sync::Notify::new());
   let release = Arc::new(tokio::sync::Notify::new());
   let mut app = Router::new();
-  app.with(ConcurrencyLimit::new(1).except("/health"));
+  app.with(
+    ConcurrencyLimit::new(1)
+      .except("/health")
+      .except("/api/pay/*/notify"),
+  );
   app.get("/health", |_| async { "ok" });
+  for path in [
+    "/api/pay/notify",
+    "/api/pay/alipay/notify",
+    "/api/pay/a/b/notify",
+  ] {
+    app.get(path, |_| async { "ok" });
+  }
   app.get("/hold", {
     let entered = entered.clone();
     let release = release.clone();
@@ -221,6 +232,13 @@ async fn concurrency_limit_skips_configured_paths() {
     StatusCode::SERVICE_UNAVAILABLE
   );
   assert_eq!(server.get("/health").await.status(), StatusCode::OK);
+  for path in [
+    "/api/pay/notify",
+    "/api/pay/alipay/notify",
+    "/api/pay/a/b/notify",
+  ] {
+    assert_eq!(server.get(path).await.status(), StatusCode::OK, "{path}");
+  }
   release.notify_waiters();
   assert!(held.await.unwrap().starts_with("HTTP/1.1 200"));
   server.shutdown().await.unwrap();
@@ -362,4 +380,54 @@ async fn rate_limit_policy_helper_values() {
   assert_eq!(RateLimitPolicy::per_second(10).refill_per_sec, 10.0);
   let app = TestClient::new(Router::new());
   assert_eq!(app.get("/").await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn middle_wildcard_rate_limit_matches_zero_one_and_many_segments() {
+  // Skip rules exempt all three shapes but not a differing tail.
+  for path in [
+    "/api/pay/notify",
+    "/api/pay/alipay/notify",
+    "/api/pay/a/b/notify",
+  ] {
+    let mut app = Router::new();
+    app.with(RateLimit::new(1, 0.0).except("/api/pay/*/notify"));
+    app.get(path, |_| async { "ok" });
+    app.get("/api/pay/alipay/other", |_| async { "ok" });
+    let client = TestClient::new(app);
+    for _ in 0..3 {
+      assert_eq!(client.get(path).await.status(), StatusCode::OK, "{path}");
+    }
+    assert_eq!(
+      client.get("/api/pay/alipay/other").await.status(),
+      StatusCode::OK
+    );
+    assert_eq!(
+      client.get("/api/pay/alipay/other").await.status(),
+      StatusCode::TOO_MANY_REQUESTS
+    );
+  }
+
+  // Per-path policies also apply to zero, one and many intermediate segments.
+  for path in [
+    "/api/pay/notify",
+    "/api/pay/alipay/notify",
+    "/api/pay/a/b/notify",
+  ] {
+    let mut app = Router::new();
+    app.with(
+      RateLimit::new(1, 0.0)
+        .for_path("/api/pay/*/notify", 3, 0.0)
+        .for_path("/api/pay/alipay/other", 1, 0.0),
+    );
+    app.get(path, |_| async { "ok" });
+    let client = TestClient::new(app);
+    for _ in 0..3 {
+      assert_eq!(client.get(path).await.status(), StatusCode::OK, "{path}");
+    }
+    assert_eq!(
+      client.get(path).await.status(),
+      StatusCode::TOO_MANY_REQUESTS
+    );
+  }
 }

@@ -8,7 +8,8 @@ use std::time::Duration;
 use desirable::http::StatusCode;
 use desirable::test::{TestClient, TestServer};
 use desirable::{
-  BodyLimit, ConcurrencyLimit, Csrf, Error, RateLimit, Request, Response, Router, Timeout,
+  BodyLimit, ConcurrencyLimit, Csrf, Error, Middleware, Next, RateLimit, Request, Response, Router,
+  Timeout,
 };
 
 #[tokio::test]
@@ -487,5 +488,72 @@ async fn nested_router_body_limit_override_extends_up_the_mount() {
   assert_eq!(
     client.post("/child/api", body).await.status(),
     StatusCode::PAYLOAD_TOO_LARGE
+  );
+}
+
+#[tokio::test]
+async fn middle_wildcard_body_limit_matches_zero_one_and_many_segments() {
+  let mut app = Router::new();
+  app.with(BodyLimit::new(1024));
+  app.body_limit_for("/api/pay/*/notify", 4096);
+  for path in [
+    "/api/pay/notify",
+    "/api/pay/alipay/notify",
+    "/api/pay/a/b/notify",
+    "/api/pay/alipay/other",
+  ] {
+    app.post(path, |mut req: Request| async move {
+      Ok::<_, Error>(format!("{}", req.bytes().await?.len()))
+    });
+  }
+
+  let client = TestClient::new(app);
+  let body = vec![b'x'; 2048];
+  for path in [
+    "/api/pay/notify",
+    "/api/pay/alipay/notify",
+    "/api/pay/a/b/notify",
+  ] {
+    assert_eq!(
+      client.post(path, body.clone()).await.status(),
+      StatusCode::OK,
+      "{path}"
+    );
+  }
+  assert_eq!(
+    client.post("/api/pay/alipay/other", body).await.status(),
+    StatusCode::PAYLOAD_TOO_LARGE
+  );
+}
+
+#[tokio::test]
+async fn middle_wildcard_timeout_matches_zero_one_and_many_segments() {
+  let mut app = Router::new();
+  app.with(
+    Timeout::new(Duration::from_millis(30)).for_path("/api/pay/*/notify", Duration::from_secs(2)),
+  );
+  for path in [
+    "/api/pay/notify",
+    "/api/pay/alipay/notify",
+    "/api/pay/a/b/notify",
+    "/api/pay/alipay/other",
+  ] {
+    app.get(path, |_| async {
+      tokio::time::sleep(Duration::from_millis(80)).await;
+      "ok"
+    });
+  }
+
+  let client = TestClient::new(app);
+  for path in [
+    "/api/pay/notify",
+    "/api/pay/alipay/notify",
+    "/api/pay/a/b/notify",
+  ] {
+    assert_eq!(client.get(path).await.status(), StatusCode::OK, "{path}");
+  }
+  assert_eq!(
+    client.get("/api/pay/alipay/other").await.status(),
+    StatusCode::REQUEST_TIMEOUT
   );
 }

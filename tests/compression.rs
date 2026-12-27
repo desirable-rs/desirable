@@ -8,12 +8,18 @@ use desirable::header::{self, HeaderValue};
 use desirable::http::StatusCode;
 use desirable::test::TestServer;
 use desirable::{Body, Compression, Response, Router, ServeDir};
+use futures_core::Stream;
+use http_body_util::BodyExt as _;
+use hyper_util::rt::TokioIo;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 const GZIP: &[(&str, &str)] = &[("accept-encoding", "gzip")];
 
@@ -23,12 +29,16 @@ const BIG_LEN: usize = 100 * 1024;
 const SMALL_LEN: usize = 100;
 
 async fn gunzip(bytes: Vec<u8>) -> Vec<u8> {
+  gunzip_result(bytes).await.unwrap()
+}
+
+async fn gunzip_result(bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
   use tokio::io::AsyncWriteExt as _;
 
   let mut decoder = async_compression::tokio::write::GzipDecoder::new(Vec::new());
-  decoder.write_all(&bytes).await.unwrap();
-  decoder.shutdown().await.unwrap();
-  decoder.into_inner()
+  decoder.write_all(&bytes).await?;
+  decoder.shutdown().await?;
+  Ok(decoder.into_inner())
 }
 
 /// The response's `Content-Length`, parsed.
@@ -434,6 +444,153 @@ async fn client_disconnect_stops_the_producer() {
     .await
     .expect("the server must drain")
     .unwrap();
+}
+
+#[tokio::test]
+async fn delayed_producer_with_empty_and_large_chunks_decodes_byte_for_byte() {
+  let gate = Arc::new(Notify::new());
+  let mut app = Router::new();
+  app.with(Compression::new());
+  let large = Bytes::from(vec![b'a'; 192 * 1024]);
+  let payload = {
+    let mut payload = large.to_vec();
+    payload.extend_from_slice(b"end");
+    payload
+  };
+  app.get("/delayed", {
+    let gate = Arc::clone(&gate);
+    move |_| {
+      let gate = Arc::clone(&gate);
+      let large = large.clone();
+      async move {
+        let (sender, body) = Body::channel(4);
+        tokio::spawn(async move {
+          gate.notified().await;
+          for chunk in [
+            Bytes::new(),
+            large,
+            Bytes::new(),
+            Bytes::from_static(b"end"),
+          ] {
+            if sender.send(chunk).await.is_err() {
+              break;
+            }
+          }
+        });
+        Response::builder()
+          .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))
+          .body(body)
+          .unwrap()
+      }
+    }
+  });
+
+  let server = TestServer::spawn(app).await;
+  let io = TokioIo::new(TcpStream::connect(server.addr()).await.unwrap());
+  let (mut sender, connection) = hyper::client::conn::http1::handshake::<_, Body>(io)
+    .await
+    .unwrap();
+  let driver = tokio::spawn(async move {
+    let _ = connection.await;
+  });
+  let request = hyper::Request::builder()
+    .uri(server.url("/delayed"))
+    .header("accept-encoding", "gzip")
+    .body(Body::empty())
+    .unwrap();
+  let response = sender.send_request(request).await.unwrap();
+  assert_eq!(response.status(), StatusCode::OK);
+  assert_eq!(response.headers()["content-encoding"], "gzip");
+  // Headers arrive before the producer starts; release it now.
+  gate.notify_one();
+  let encoded = response.into_body().collect().await.unwrap().to_bytes();
+  assert_eq!(gunzip(encoded.to_vec()).await, payload);
+
+  drop(sender);
+  driver.abort();
+  server.shutdown().await.unwrap();
+}
+
+struct FailingStream(u8);
+
+impl Stream for FailingStream {
+  type Item = Result<Bytes, std::io::Error>;
+
+  fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    match this.0 {
+      0 => {
+        this.0 = 1;
+        Poll::Ready(Some(Ok(Bytes::from(vec![b'z'; 192 * 1024]))))
+      }
+      1 => {
+        this.0 = 2;
+        Poll::Ready(Some(Err(std::io::Error::other("upstream failed"))))
+      }
+      _ => Poll::Ready(None),
+    }
+  }
+}
+
+#[tokio::test]
+async fn upstream_failure_terminates_without_a_gzip_completion_trailer() {
+  let mut app = Router::new();
+  app.with(Compression::new());
+  app.get("/failing", |_| async {
+    Response::builder()
+      .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))
+      .body(Body::stream(FailingStream(0)))
+      .unwrap()
+  });
+
+  let server = TestServer::spawn(app).await;
+  let io = TokioIo::new(TcpStream::connect(server.addr()).await.unwrap());
+  let (mut sender, connection) = hyper::client::conn::http1::handshake::<_, Body>(io)
+    .await
+    .unwrap();
+  let driver = tokio::spawn(async move {
+    let _ = connection.await;
+  });
+  let request = hyper::Request::builder()
+    .uri(server.url("/failing"))
+    .header("accept-encoding", "gzip")
+    .body(Body::empty())
+    .unwrap();
+  let response = sender.send_request(request).await.unwrap();
+  assert_eq!(response.status(), StatusCode::OK);
+  assert_eq!(response.headers()["content-encoding"], "gzip");
+  let mut body = response.into_body();
+  let mut encoded = Vec::new();
+  let mut error = None;
+  while let Some(frame) = body.frame().await {
+    match frame {
+      Ok(frame) => {
+        if let Ok(data) = frame.into_data() {
+          encoded.extend_from_slice(&data);
+        }
+      }
+      Err(err) => {
+        error = Some(err);
+        break;
+      }
+    }
+  }
+  assert!(
+    error.is_some(),
+    "the upstream failure must reach the client"
+  );
+  assert!(
+    !encoded.is_empty(),
+    "some output should precede the failure"
+  );
+  assert!(
+    gunzip_result(encoded).await.is_err(),
+    "an errored stream must not carry a valid gzip trailer"
+  );
+
+  drop(sender);
+  driver.abort();
+  server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

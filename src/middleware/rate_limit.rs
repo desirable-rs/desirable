@@ -260,14 +260,14 @@ impl RateLimit {
 
   /// Skips rate limiting for paths matching `pattern`.
   ///
-  /// Patterns use route syntax (`:name`, trailing `*`) and match the path
-  /// visible to this middleware. Use it for health checks, metrics and
-  /// provider callbacks. More specific patterns can still be skipped with
-  /// additional calls.
+  /// Patterns use route syntax (`:name`, and `*`/`*name` for zero or more
+  /// segments anywhere in the pattern) and match the path visible to this
+  /// middleware. Use it for health checks, metrics and provider callbacks.
+  /// More specific patterns can still be skipped with additional calls.
   ///
   /// # Panics
   ///
-  /// Panics if `pattern` is empty or has a non-final wildcard segment.
+  /// Panics if `pattern` is empty or a `:name` segment has no name.
   #[must_use]
   pub fn except(mut self, pattern: &str) -> Self {
     self.skip.insert(pattern, ());
@@ -290,14 +290,14 @@ impl RateLimit {
 
   /// Uses a different bucket policy for paths matching `pattern`.
   ///
-  /// A more specific pattern wins; ties keep the later call. A router-level
-  /// override installed with
+  /// Patterns follow [`RateLimit::except`] syntax. A more specific pattern
+  /// wins; ties keep the later call. A router-level override installed with
   /// [`Router::rate_limit_for`](crate::Router::rate_limit_for) takes
   /// precedence over this instance's path override.
   ///
   /// # Panics
   ///
-  /// Panics if `pattern` is empty or has a non-final wildcard segment.
+  /// Panics if `pattern` is empty or a `:name` segment has no name.
   #[must_use]
   pub fn for_path(mut self, pattern: &str, capacity: u64, refill_per_sec: f64) -> Self {
     self

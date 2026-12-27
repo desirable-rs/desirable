@@ -1208,20 +1208,21 @@ impl Router {
   ///
   /// The override is applied by the router before any middleware runs, so it
   /// works with a router-wide [`BodyLimit`](crate::BodyLimit), a scoped
-  /// `BodyLimit`, or the server default. More specific patterns
-  /// win: literal segments beat `:name` parameters, which beat a trailing `*`
-  /// wildcard; ties keep the later call.
+  /// `BodyLimit`, or the server default. More specific patterns win: a rule
+  /// without a wildcard beats one with a wildcard, then more literal
+  /// characters win; ties keep the later call.
   ///
   /// Pattern syntax is the route syntax without a method: literal segments,
-  /// `:name` for one segment, and a final `*`/`*name` for the rest of the
-  /// path. Patterns are relative to this router's routes: its own `prefix` is
+  /// `:name` for one non-empty segment, and `*`/`*name` for zero or more
+  /// segments anywhere in the pattern (for example `/api/pay/*/notify`).
+  /// Patterns are relative to this router's routes: its own `prefix` is
   /// applied automatically when not already present. Inside a nested router
   /// the mount prefix is stripped before matching, so the pattern matches the
   /// child's route path.
   ///
   /// # Panics
   ///
-  /// Panics if `pattern` is empty or contains a non-final wildcard segment.
+  /// Panics if `pattern` is empty or a `:name` segment has no name.
   ///
   /// # Example
   ///

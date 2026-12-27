@@ -2,6 +2,8 @@
 //! double-submit protection and SecurityHeaders.
 
 use desirable::{Csrf, Request, Response, Router, SecurityHeaders, test::TestServer};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::net::TcpStream;
 
 fn csrf_app() -> Router {
   let mut app = Router::new();
@@ -158,5 +160,112 @@ async fn session_handlers_and_csrf_coexist() {
       .any(|v| v.to_str().unwrap().starts_with("csrf_token=")),
     "csrf cookie missing, got: {set_cookies:?}"
   );
+  server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn h2_split_cookie_fields_restore_identity_and_check_csrf() {
+  use desirable::{Body, SessionConfig, SessionLayer, SessionManager};
+  use http_body_util::BodyExt as _;
+
+  let manager = SessionManager::new(SessionConfig::new(b"h2-split-cookie-key-32-bytes-000!"));
+  let mut session = manager.create_session();
+  session.insert("user", "alice").unwrap();
+  let session_pair = format!("desirable_session={}", manager.write_session(&session));
+
+  let mut app = Router::new();
+  app.with(Csrf::new());
+  app.with(SessionLayer::new(manager));
+  app.get("/", |req: Request| async move {
+    req
+      .session()
+      .get::<String>("user")
+      .unwrap()
+      .unwrap_or_else(|| "guest".to_owned())
+  });
+  app.post("/submit", |req: Request| async move {
+    req
+      .session()
+      .get::<String>("user")
+      .unwrap()
+      .unwrap_or_else(|| "guest".to_owned())
+  });
+
+  let server = TestServer::spawn(app).await;
+  let io = TokioIo::new(TcpStream::connect(server.addr()).await.unwrap());
+  let (mut client, connection) =
+    hyper::client::conn::http2::handshake::<_, _, Body>(TokioExecutor::new(), io)
+      .await
+      .unwrap();
+  let driver = tokio::spawn(connection);
+  let request = |method: &str, path: &str, headers: &[(String, String)]| {
+    let mut builder = hyper::Request::builder()
+      .method(method)
+      .uri(server.url(path))
+      .version(hyper::Version::HTTP_2);
+    for (name, value) in headers {
+      builder = builder.header(name.as_str(), value.as_str());
+    }
+    builder.body(Body::empty()).unwrap()
+  };
+
+  // Unrelated first field, signed session in the next field, later duplicate.
+  let res = client
+    .send_request(request(
+      "GET",
+      "/",
+      &[
+        ("cookie".into(), "theme=dark".into()),
+        ("cookie".into(), session_pair.clone()),
+        ("cookie".into(), "desirable_session=ignored".into()),
+      ],
+    ))
+    .await
+    .unwrap();
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  let csrf_cookie = res
+    .headers()
+    .get_all("set-cookie")
+    .iter()
+    .filter_map(|value| value.to_str().ok())
+    .find_map(|value| value.split(';').next())
+    .filter(|pair| pair.starts_with("csrf_token="))
+    .expect("GET must arm the CSRF cookie")
+    .to_owned();
+  let token = csrf_cookie
+    .split_once('=')
+    .expect("csrf cookie contains a value")
+    .1
+    .to_owned();
+  let body = res.into_body().collect().await.unwrap().to_bytes();
+  assert_eq!(&body[..], b"alice");
+
+  // The first matching CSRF cookie wins even when a later field disagrees.
+  let split = vec![
+    ("cookie".into(), "theme=dark".into()),
+    ("cookie".into(), format!("{csrf_cookie}; {session_pair}")),
+    ("cookie".into(), "csrf_token=wrong".into()),
+  ];
+  let mut accepted = split.clone();
+  accepted.push(("x-csrf-token".into(), token));
+  let res = client
+    .send_request(request("POST", "/submit", &accepted))
+    .await
+    .unwrap();
+  assert_eq!(res.status(), hyper::StatusCode::OK);
+  let body = res.into_body().collect().await.unwrap().to_bytes();
+  assert_eq!(&body[..], b"alice");
+
+  // A token from the later duplicate does not replace the first matching pair.
+  let mut rejected = split;
+  rejected.push(("x-csrf-token".into(), "wrong".into()));
+  let res = client
+    .send_request(request("POST", "/submit", &rejected))
+    .await
+    .unwrap();
+  assert_eq!(res.status(), hyper::StatusCode::FORBIDDEN);
+
+  drop(client);
+  driver.abort();
   server.shutdown().await.unwrap();
 }
