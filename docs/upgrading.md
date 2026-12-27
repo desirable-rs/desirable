@@ -125,6 +125,15 @@ bodyless statuses and upgrades still release at handoff, and existing
 limiter inside compression is released when encoding finishes or the encoded
 body drops.
 
+## Upgrade behavior in 7.2
+
+No source changes are required. Per-path policy selection splits the request
+path once per non-empty rule set instead of once per candidate rule, keeping
+the same winning rules, source pattern strings and rate-limit namespaces.
+Empty rule sets remain allocation-free, and paths rewritten by middleware are
+matched against the current URI. APIs, defaults and routing grammar are
+unchanged.
+
 ## Major-version migrations
 
 The repository keeps detailed guides for breaking releases:

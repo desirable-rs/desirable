@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [7.2.0] - 2026-12-28
+
+> **Upgrade note** — Additive performance release. Path-policy matching keeps
+> the same winning rules, source pattern strings and rate-limit namespaces;
+> APIs, defaults and routing grammar are unchanged.
+
+- Split the request path once per non-empty `PathRules` selection and pass
+  borrowed segments to every candidate matcher. Empty rule sets stay
+  allocation-free; 1, 16 and 128 rules use one allocation per selection
+  instead of one per candidate rule (128 allocations with 128 rules).
+- Preserve winning source patterns and values, including rate-limit override
+  namespaces. Add differential coverage for repeated slashes, percent-encoded
+  and Unicode segments, ties, prefixed/merged/nested routers and URI rewrites.
+- Extend `tests/performance_budgets.rs` with path-policy allocation budgets and
+  `benches/middleware_overhead.rs` with path-policy selection and per-path
+  body-limit dispatch timing for 1, 16 and 128 rules.
+
 ## [7.1.0] - 2026-12-28
 
 > **Upgrade note** — Additive. `ConcurrencyLimit` keeps its default handoff
@@ -1934,6 +1951,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[7.2.0]: https://github.com/desirable-rs/desirable/compare/v7.1.0...v7.2.0
 [7.1.0]: https://github.com/desirable-rs/desirable/compare/v7.0.1...v7.1.0
 [7.0.1]: https://github.com/desirable-rs/desirable/compare/v7.0.0...v7.0.1
 [7.0.0]: https://github.com/desirable-rs/desirable/compare/v6.8.0...v7.0.0

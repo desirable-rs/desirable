@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-28. Released baseline [7.1.0](CHANGELOG.md#710---2026-12-28).
+Last updated 2026-12-28. Released baseline [7.2.0](CHANGELOG.md#720---2026-12-28).
 
 ## Release plan
 
@@ -20,8 +20,8 @@ and evaluate method-level metrics against a concrete dashboard query.
 | --- | --- | --- | --- |
 | 7.0.1 | P0 | Keep sessions across split Cookie fields and stream gzip through empty or large chunks | Released |
 | 7.1.0 | P1 | Keep a concurrency slot while a download or SSE body is active | Released |
-| 7.2 | P1 | Avoid repeated path splitting across policy rules | Proposed, baseline measured at 128 allocations for 128 rules |
-| 7.3 | P2 | Distinguish reads and writes on the same route in Prometheus | Conditional on a real query and bounded series count |
+| 7.2.0 | P1 | Avoid repeated path splitting across policy rules | Released; path split once per rule selection |
+| 7.3 | P2 | Distinguish reads and writes on the same route in Prometheus | Deferred — no concrete dashboard query; entry criterion unmet |
 
 These are planning targets. The [7.x design and acceptance criteria](docs/superpowers/specs/2026-12-28-desirable-v7.x-design.md)
 define what would justify each change. Fixes can ship independently.
@@ -376,6 +376,27 @@ variants private would require a major release.
 - Document bounded SSE deployment and extend the soak harness with a
   saturated stream scope that recovers after disconnect and during shutdown.
 
+### 7.2.0 — Single-split path policy matching
+
+**Released 2026-12-28**
+[Design and acceptance criteria](docs/superpowers/specs/2026-12-28-desirable-v7.x-design.md#72--reduce-the-cost-of-per-path-limits).
+
+- Split a request path once per non-empty per-path rule selection and match
+  every candidate against borrowed segments; empty rule sets stay
+  allocation-free and 1, 16 and 128 rules cost one allocation per selection.
+- Preserve winning rule sources, values and rate-limit namespaces, with
+  differential tests for repeated slashes, percent-encoded and Unicode
+  segments, ties, prefixed/merged/nested routers and URI rewrites.
+- Extend allocation budgets and `middleware_overhead` timings for path-policy
+  selection and per-path body-limit dispatch.
+
+### 7.3 — Deferred
+
+Method-level metrics remain deferred: no concrete dashboard query in the 7.x
+review justified the extra opt-in series (up to 6,150 additional series per
+registry). Revisit with an actual query and scrape measurements before adding
+method counters.
+
 ### Later — demand-gated simplification
 
 Further breaking changes beyond 7.0 remain demand-gated. Each change must
@@ -543,6 +564,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 6.6.0 | Verifiable production performance and resilience | Reproducible framework comparison, real-socket soak, fuzz targets, security policy and threat model |
 | 7.0.1 | Split cookie and gzip streaming correctness | Ordered split-Cookie reading and bounded streaming gzip, with socket regressions and middle-wildcard documentation |
 | 7.1.0 | Streaming body concurrency slots | Opt-in streaming-body permits in `ConcurrencyLimit`, socket lifetime coverage, bounded SSE documentation and soak recovery verification |
+| 7.2.0 | Single-split path policy matching | One path split per rule selection, allocation budgets, timing benchmarks and compatibility tests |
 
 ## Historical baseline at 3.11
 
