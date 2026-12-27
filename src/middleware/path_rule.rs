@@ -46,8 +46,7 @@ impl Pattern {
     }
   }
 
-  pub(crate) fn matches(&self, path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+  pub(crate) fn matches_segments(&self, parts: &[&str]) -> bool {
     let pattern = &self.segments;
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<usize> = None;
@@ -156,9 +155,18 @@ impl<T: Copy> PathRules<T> {
   }
 
   pub(crate) fn select_with_source(&self, path: &str) -> Option<(&str, T)> {
+    if self.rules.is_empty() {
+      return None;
+    }
+    // Split once per nonempty rule set, then match every candidate against
+    // the borrowed segments. Empty rule sets stay allocation-free, and the
+    // exact capacity keeps segmentation to a single allocation for any path.
+    let count = path.split('/').filter(|part| !part.is_empty()).count();
+    let mut segments = Vec::with_capacity(count);
+    segments.extend(path.split('/').filter(|part| !part.is_empty()));
     let mut best: Option<((bool, usize), &Rule<T>)> = None;
     for rule in &self.rules {
-      if !rule.pattern.matches(path) {
+      if !rule.pattern.matches_segments(&segments) {
         continue;
       }
       let rank = rule.pattern.rank();
@@ -222,5 +230,112 @@ mod tests {
     assert_eq!(rules.select("/uploads/private/secret"), Some(3));
     assert_eq!(rules.select("/uploads/public/a"), Some(5));
     assert_eq!(rules.select("/other"), None);
+  }
+
+  #[test]
+  fn splitting_once_preserves_sources_values_and_seven_zero_behavior() {
+    fn legacy_matches(pattern: &[Segment], parts: &[&str]) -> bool {
+      let (mut pi, mut ti) = (0usize, 0usize);
+      let mut star: Option<usize> = None;
+      let mut star_ti = 0usize;
+      while ti < parts.len() {
+        if pi < pattern.len() {
+          match &pattern[pi] {
+            Segment::Wildcard => {
+              star = Some(pi);
+              star_ti = ti;
+              pi += 1;
+              continue;
+            }
+            Segment::Param => {
+              pi += 1;
+              ti += 1;
+              continue;
+            }
+            Segment::Literal(literal) if literal == parts[ti] => {
+              pi += 1;
+              ti += 1;
+              continue;
+            }
+            Segment::Literal(_) => {}
+          }
+        }
+        if let Some(star_pi) = star {
+          star_ti += 1;
+          ti = star_ti;
+          pi = star_pi + 1;
+        } else {
+          return false;
+        }
+      }
+      while pi < pattern.len() && pattern[pi] == Segment::Wildcard {
+        pi += 1;
+      }
+      pi == pattern.len()
+    }
+
+    let sources = [
+      "/",
+      " /a ",
+      "/a/*",
+      "/a/:id",
+      "a/:id",
+      "/a//b/*",
+      "/api/pay/*/notify",
+      "/api/pay/:provider/notify",
+      "/api/pay/*/other",
+      "/api/支付/*/通知",
+      "/api/支付/微信/通知",
+      "/api/pay/:a/:b/notify",
+      "/api/*/notify",
+      "/api/pay/a%2Fb/notify",
+      "/api/pay/a*",
+      "/api/*",
+    ];
+    let paths = [
+      "",
+      "/",
+      "//",
+      "/a",
+      "/a/",
+      "/a/b",
+      "/a//b///c",
+      "/api/pay/notify",
+      "/api/pay/alipay/notify",
+      "/api/pay/a/b/notify",
+      "/api//pay///alipay//notify",
+      "/api/pay/alipay/other",
+      "/api/pay/a%2Fb/notify",
+      "/api/支付/通知",
+      "/api/支付/微信/通知",
+      "/api/支付/其他/other",
+      "/a/x/b/y",
+      "/api/pay/notify/extra",
+    ];
+    let mut rules = PathRules::default();
+    for (index, source) in sources.iter().enumerate() {
+      rules.insert(source, index);
+    }
+    for path in paths {
+      let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+      let mut expected: Option<((bool, usize), &str, usize)> = None;
+      for (index, source) in sources.iter().enumerate() {
+        let pattern = Pattern::parse(source);
+        if !legacy_matches(&pattern.segments, &parts) {
+          continue;
+        }
+        let rank = pattern.rank();
+        if expected.is_none_or(|(best_rank, _, _)| rank >= best_rank) {
+          expected = Some((rank, source, index));
+        }
+      }
+      let expected = expected.map(|(_, source, value)| (source, value));
+      assert_eq!(rules.select_with_source(path), expected, "path: {path:?}");
+      assert_eq!(
+        rules.select(path),
+        expected.map(|(_, value)| value),
+        "path: {path:?}"
+      );
+    }
   }
 }

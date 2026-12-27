@@ -1385,11 +1385,14 @@ dispatch. The CSV repeats router build time and retained heap bytes for each
 case at the same table size. Per-request measurements cover
 allocation calls, requested bytes, p50, p99 and throughput. Both ends of the
 connection run in one process, so these counts include the client. For
-middleware overhead use `cargo bench --bench middleware_overhead`.
+middleware overhead use `cargo bench --bench middleware_overhead`; it also
+reports path-policy selection timing for 1, 16 and 128 rules (early hits,
+misses, late hits and wildcard backtracking) and per-path body-limit dispatch.
 
 Use `cargo bench --bench allocations` for matcher-only and in-memory service
 allocation counts. `tests/performance_budgets.rs` enforces machine-independent
-allocation budgets for probes, misses, captures, and wildcard matching.
+allocation budgets for probes, misses, captures, wildcard matching and path
+policy selection (one path split per selection regardless of rule count).
 
 Use `cargo bench --bench routing_load` for mixed HTTP/1.1 traffic on 1, 8
 and 32 persistent connections. The benchmark checks client-specific captures,

@@ -10,6 +10,9 @@ mod index;
 mod params;
 #[path = "../src/router/pattern.rs"]
 mod pattern;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/middleware/path_rule.rs"]
+mod policy;
 
 use index::Index;
 pub use params::Params;
@@ -154,4 +157,65 @@ fn params_content_equality_does_not_depend_on_name_storage() {
     [("id", "42"), ("team", "acme")]
   );
   assert_eq!(public.find("team"), Some("acme"));
+}
+
+#[test]
+fn path_policy_selection_splits_once_regardless_of_candidate_count() {
+  let empty = policy::PathRules::<usize>::default();
+  let (found, empty_counts) = measure(|| {
+    for _ in 0..1_000 {
+      assert!(black_box(empty.select(black_box("/api/0/42"))).is_none());
+    }
+  });
+  assert_eq!(found, ());
+  assert_eq!(
+    empty_counts.calls, 0,
+    "empty rule sets stay allocation-free"
+  );
+  assert_eq!(empty_counts.bytes, 0);
+
+  for (label, path, pattern) in [
+    ("early", "/api/0/42", "/api/0/:id"),
+    ("miss", "/api/miss/42", "/api/0/:id"),
+    ("late", "/late/x/y/end", "/late/*/end"),
+    ("backtrack", "/a/x/z/b/y/w/c", "/a/*/b/*/c"),
+  ] {
+    let mut counts_by_rule_count = Vec::new();
+    for n in [1usize, 16, 128] {
+      let mut rules = policy::PathRules::default();
+      if label == "early" {
+        rules.insert(pattern, 1);
+        for i in 1..n {
+          rules.insert(&format!("/other/{i}/:id"), i + 1);
+        }
+      } else {
+        for i in 0..n.saturating_sub(1) {
+          rules.insert(&format!("/other/{i}/:id"), i);
+        }
+        rules.insert(pattern, n);
+      }
+      let (selected, counts) = measure(|| {
+        for _ in 0..1_000 {
+          let result = black_box(rules.select(black_box(path)));
+          if label == "miss" {
+            assert!(result.is_none());
+          } else {
+            assert!(result.is_some());
+          }
+        }
+      });
+      assert_eq!(selected, ());
+      assert_eq!(
+        counts.calls, 1_000,
+        "{label} with {n} rules must split once per selection"
+      );
+      counts_by_rule_count.push((counts.calls, counts.bytes));
+    }
+    assert!(
+      counts_by_rule_count
+        .windows(2)
+        .all(|pair| pair[0] == pair[1]),
+      "{label} allocation counts changed as candidates grew: {counts_by_rule_count:?}"
+    );
+  }
 }

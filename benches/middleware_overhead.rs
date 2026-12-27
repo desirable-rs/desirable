@@ -11,6 +11,10 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 
+#[allow(dead_code, unused_imports)]
+#[path = "../src/middleware/path_rule.rs"]
+mod policy;
+
 /// The plain baseline: no trait object, no boxing.
 async fn plain_handler(n: u64) -> u64 {
   n + 1
@@ -156,5 +160,71 @@ fn admission_benchmark(c: &mut Criterion) {
   group.finish();
 }
 
-criterion_group!(benches, middleware_boxing_benchmark, admission_benchmark);
+fn build_policy_rules(n: usize, label: &str, pattern: &str) -> policy::PathRules<usize> {
+  let mut rules = policy::PathRules::default();
+  if label == "early" {
+    rules.insert(pattern, 1);
+    for i in 1..n {
+      rules.insert(&format!("/other/{i}/:id"), i + 1);
+    }
+  } else {
+    for i in 0..n.saturating_sub(1) {
+      rules.insert(&format!("/other/{i}/:id"), i);
+    }
+    rules.insert(pattern, n);
+  }
+  rules
+}
+
+fn path_policy_benchmark(c: &mut Criterion) {
+  let mut group = c.benchmark_group("path_policy_selection");
+  for n in [1usize, 16, 128] {
+    for (label, path, pattern) in [
+      ("early", "/api/0/42", "/api/0/:id"),
+      ("miss", "/api/miss/42", "/api/0/:id"),
+      ("late", "/late/x/y/end", "/late/*/end"),
+      ("backtrack", "/a/x/z/b/y/w/c", "/a/*/b/*/c"),
+    ] {
+      let rules = build_policy_rules(n, label, pattern);
+      group.bench_function(criterion::BenchmarkId::new(label, n), |b| {
+        b.iter(|| black_box(rules.select(black_box(path))));
+      });
+    }
+  }
+  group.finish();
+}
+
+fn path_limit_dispatch_benchmark(c: &mut Criterion) {
+  use desirable::{BodyLimit, Router, test::TestClient};
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .unwrap();
+  let mut group = c.benchmark_group("path_limit_dispatch");
+  group.throughput(criterion::Throughput::Elements(1));
+  for n in [1usize, 16, 128] {
+    let mut limit = BodyLimit::new(1024 * 1024);
+    for i in 0..n.saturating_sub(1) {
+      limit = limit.for_path(&format!("/other/{i}/*"), 2048);
+    }
+    limit = limit.for_path("/api/*/thing", 4096);
+    let mut app = Router::new();
+    app.with(limit);
+    app.get("/api/:id/thing", |_| async { "ok" });
+    let client = TestClient::new(app);
+    group.bench_function(criterion::BenchmarkId::new("matched", n), |b| {
+      b.to_async(&rt).iter(|| client.get("/api/42/thing"))
+    });
+  }
+  group.finish();
+}
+
+criterion_group!(
+  benches,
+  middleware_boxing_benchmark,
+  admission_benchmark,
+  path_policy_benchmark,
+  path_limit_dispatch_benchmark
+);
 criterion_main!(benches);

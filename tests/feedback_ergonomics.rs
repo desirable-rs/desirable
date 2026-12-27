@@ -8,8 +8,30 @@ use std::time::Duration;
 use desirable::http::StatusCode;
 use desirable::test::{TestClient, TestServer};
 use desirable::{
-  BodyLimit, ConcurrencyLimit, Csrf, Error, RateLimit, Request, Response, Router, Timeout,
+  BodyLimit, ConcurrencyLimit, Csrf, Error, Middleware, Next, RateLimit, Request, Response, Router,
+  Timeout,
 };
+
+struct RewritePath;
+
+#[async_trait::async_trait]
+impl Middleware for RewritePath {
+  async fn handle(&self, mut req: Request, next: Next<'_>) -> desirable::Result {
+    let uri = req.hyper().uri();
+    if let Some(rest) = uri.path().strip_prefix("/old/") {
+      let mut path = format!("/new/{rest}");
+      if let Some(query) = uri.query() {
+        path.push('?');
+        path.push_str(query);
+      }
+      let mut parts = uri.clone().into_parts();
+      parts.path_and_query = Some(path.parse().expect("valid rewrite path"));
+      *req.hyper_mut().uri_mut() =
+        desirable::http::Uri::from_parts(parts).expect("valid rewrite uri");
+    }
+    next.run(req).await
+  }
+}
 
 #[tokio::test]
 async fn response_status_helpers_keep_status_and_content_type() {
@@ -555,4 +577,47 @@ async fn middle_wildcard_timeout_matches_zero_one_and_many_segments() {
     client.get("/api/pay/alipay/other").await.status(),
     StatusCode::REQUEST_TIMEOUT
   );
+}
+
+#[tokio::test]
+async fn merged_router_overrides_keep_parent_precedence() {
+  async fn size(mut req: Request) -> Result<String, Error> {
+    Ok(format!("{}", req.bytes().await?.len()))
+  }
+  let mut child = Router::new();
+  child.body_limit_for("/uploads/*", 2048);
+  child.body_limit_for("/child-only/*", 2048);
+  child.post("/uploads/:key", size);
+  child.post("/child-only/:key", size);
+
+  let mut app = Router::new();
+  app.with(BodyLimit::new(1024));
+  app.body_limit_for("/uploads/*", 4096);
+  app.merge(child);
+
+  let client = TestClient::new(app);
+  let body = vec![b'x'; 3000];
+  assert_eq!(
+    client.post("/uploads/a", body.clone()).await.status(),
+    StatusCode::OK
+  );
+  assert_eq!(
+    client.post("/child-only/a", body).await.status(),
+    StatusCode::PAYLOAD_TOO_LARGE
+  );
+}
+
+#[tokio::test]
+async fn uri_rewriting_never_reuses_segments_from_the_previous_path() {
+  let mut app = Router::new();
+  app.with(RewritePath);
+  app.with(BodyLimit::new(1024).for_path("/new/*", 4096));
+  app.post("/old/:key", |mut req: Request| async move {
+    Ok::<_, Error>(format!("{}", req.bytes().await?.len()))
+  });
+
+  let client = TestClient::new(app);
+  let res = client.post("/old/a?x=1", vec![b'x'; 2048]).await;
+  assert_eq!(res.status(), StatusCode::OK);
+  assert_eq!(res.text(), "2048");
 }
