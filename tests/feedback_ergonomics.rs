@@ -8,8 +8,7 @@ use std::time::Duration;
 use desirable::http::StatusCode;
 use desirable::test::{TestClient, TestServer};
 use desirable::{
-  BodyLimit, ConcurrencyLimit, Csrf, Error, Middleware, Next, RateLimit, Request, Response, Router,
-  Timeout,
+  BodyLimit, ConcurrencyLimit, Csrf, Error, RateLimit, Request, Response, Router, Timeout,
 };
 
 #[tokio::test]
