@@ -111,6 +111,20 @@ and output per frame at 64 KiB, and ends an errored upstream stream without a
 valid gzip completion trailer. Pattern wildcard documentation now describes
 `*`/`*name` matching zero or more segments anywhere.
 
+## Upgrade behavior in 7.1
+
+This release is additive. `ConcurrencyLimit` still releases its slot at
+response handoff by default. Applications with long-lived SSE connections,
+downloads or other streaming bodies can opt in with
+`ConcurrencyLimit::hold_for_streaming_body()` inside a separate
+`Router::scope`: the slot is carried by the response body and released when
+the body ends, errors, resets or is dropped. Full responses, `HEAD`,
+bodyless statuses and upgrades still release at handoff, and existing
+`Body` variants and feature defaults are unchanged. When combined with
+`Compression`, a limiter outside compression wraps the encoded stream; a
+limiter inside compression is released when encoding finishes or the encoded
+body drops.
+
 ## Major-version migrations
 
 The repository keeps detailed guides for breaking releases:

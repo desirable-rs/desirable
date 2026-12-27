@@ -6,7 +6,7 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-28. Released baseline [7.0.1](CHANGELOG.md#701---2026-12-28).
+Last updated 2026-12-28. Released baseline [7.1.0](CHANGELOG.md#710---2026-12-28).
 
 ## Release plan
 
@@ -19,7 +19,7 @@ and evaluate method-level metrics against a concrete dashboard query.
 | Target | Priority | User outcome | Decision |
 | --- | --- | --- | --- |
 | 7.0.1 | P0 | Keep sessions across split Cookie fields and stream gzip through empty or large chunks | Released |
-| 7.1 | P1 | Keep a concurrency slot while a download or SSE body is active | Proposed, opt-in |
+| 7.1.0 | P1 | Keep a concurrency slot while a download or SSE body is active | Released |
 | 7.2 | P1 | Avoid repeated path splitting across policy rules | Proposed, baseline measured at 128 allocations for 128 rules |
 | 7.3 | P2 | Distinguish reads and writes on the same route in Prometheus | Conditional on a real query and bounded series count |
 
@@ -362,6 +362,20 @@ variants private would require a major release.
 - Add HTTP/2 split-cookie, delayed/failing stream and middle-wildcard public
   tests, and correct wildcard rustdoc.
 
+### 7.1.0 — Streaming body concurrency slots
+
+**Released 2026-12-28**
+[Design and acceptance criteria](docs/superpowers/specs/2026-12-28-desirable-v7.x-design.md#71--limit-active-http-response-streams).
+
+- Add opt-in `ConcurrencyLimit::hold_for_streaming_body()`; a streaming body
+  owns the existing permit and releases it exactly once at end, error, reset
+  or drop while full responses, HEAD, bodyless statuses and upgrades still
+  release at handoff.
+- Cover HTTP/1.1 disconnects, HTTP/2 resets, trailers, failures, timeouts,
+  compression order and upgrades over real sockets.
+- Document bounded SSE deployment and extend the soak harness with a
+  saturated stream scope that recovers after disconnect and during shutdown.
+
 ### Later — demand-gated simplification
 
 Further breaking changes beyond 7.0 remain demand-gated. Each change must
@@ -528,6 +542,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 6.5.0 | Request hot-path performance | Disabled-tracing fast path, consolidated server context, shared lifecycle tokens, abort-mode polling and fixed-state routing maps |
 | 6.6.0 | Verifiable production performance and resilience | Reproducible framework comparison, real-socket soak, fuzz targets, security policy and threat model |
 | 7.0.1 | Split cookie and gzip streaming correctness | Ordered split-Cookie reading and bounded streaming gzip, with socket regressions and middle-wildcard documentation |
+| 7.1.0 | Streaming body concurrency slots | Opt-in streaming-body permits in `ConcurrencyLimit`, socket lifetime coverage, bounded SSE documentation and soak recovery verification |
 
 ## Historical baseline at 3.11
 

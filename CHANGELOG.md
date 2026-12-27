@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [7.1.0] - 2026-12-28
+
+> **Upgrade note** — Additive. `ConcurrencyLimit` keeps its default handoff
+> behavior unless `.hold_for_streaming_body()` is selected; existing `Body`
+> variants, feature defaults and wire behavior are unchanged.
+
+- Add `ConcurrencyLimit::hold_for_streaming_body()`. In opt-in mode a
+  streaming response carries the slot in a private body wrapper until the
+  stream ends, errors, resets or is dropped — including an unpolled body.
+  Full responses, `HEAD`, informational/`204`/`304` statuses and upgrades
+  still release at handoff; handler failure, cancellation, unwind and timeout
+  release when the future ends. `size_hint`, `is_end_stream`, data and
+  trailers are forwarded unchanged.
+- Add socket coverage for paired default/opt-in handoff, HTTP/1.1 disconnect,
+  HTTP/2 stream reset on a shared connection, empty/trailer/error/timeout/
+  HEAD/bodyless/upgrade responses, and both `Compression` middleware orders.
+- Document a bounded SSE deployment example and extend the soak harness with a
+  saturated streaming scope that verifies recovery after disconnect and during
+  graceful shutdown.
+
 ## [7.0.1] - 2026-12-28
 
 > **Upgrade note** — Correctness patch. Requests whose `Cookie` header is
@@ -1914,6 +1934,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[7.1.0]: https://github.com/desirable-rs/desirable/compare/v7.0.1...v7.1.0
 [7.0.1]: https://github.com/desirable-rs/desirable/compare/v7.0.0...v7.0.1
 [7.0.0]: https://github.com/desirable-rs/desirable/compare/v6.8.0...v7.0.0
 [6.8.0]: https://github.com/desirable-rs/desirable/compare/v6.7.0...v6.8.0
