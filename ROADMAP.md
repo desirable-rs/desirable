@@ -6,9 +6,30 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-25, against 7.0.0.
+Last updated 2026-12-28. Released baseline [7.0.0](docs/migration-7.md).
 
 ## Release plan
+
+### 7.x — Bound work without changing application defaults
+
+Ship the pending correctness fixes first. Then give applications a way to
+limit long-lived HTTP responses, reduce allocation costs for path policies
+and evaluate method-level metrics against a concrete dashboard query.
+
+| Target | Priority | User outcome | Decision |
+| --- | --- | --- | --- |
+| 7.0.1 | P0 | Keep sessions across split Cookie fields and stream gzip through empty or large chunks | Fixes on `main`, release verification pending |
+| 7.1 | P1 | Keep a concurrency slot while a download or SSE body is active | Proposed, opt-in |
+| 7.2 | P1 | Avoid repeated path splitting across policy rules | Proposed, baseline measured at 128 allocations for 128 rules |
+| 7.3 | P2 | Distinguish reads and writes on the same route in Prometheus | Conditional on a real query and bounded series count |
+
+These are planning targets. The [7.x design and acceptance criteria](docs/superpowers/specs/2026-12-28-desirable-v7.x-design.md)
+define what would justify each change. Fixes can ship independently.
+Use the next appropriate version for accepted work if a proposal is deferred.
+Keep the 7.0 public API, default feature set and existing wire formats usable
+throughout 7.x.
+
+### Released milestones through 7.0
 
 [5.1.0](https://github.com/desirable-rs/desirable/releases/tag/v5.1.0)
 passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50636018066).
@@ -313,7 +334,7 @@ remove compatibility layers that duplicate one behavior.
 | Explicit response status | `Response::json(status, payload)` + `json_ok(payload)`; remove `json_with_status`, `with_status(u16, ..)`, `status_u16`, `(u16, T)` responses; `ResponseBuilder::json` returns `Result` |
 | Router middleware | Remove registration-order `route_layer`; use `Router::scope(mw, \|r\| { ... })` |
 | Request surface | Rename JSON parsing to `Request::json()`; remove `body_json`/`body::<T>`; make `inner`/`params`/`remote_addr` private with accessors and `into_parts()` |
-| Sessions | `SessionHandle` becomes a lock-free facade; remove `get_str`/`remove_str`/`data`/`data_mut`; typed `SessionConfigError` |
+| Sessions | `SessionHandle` manages locking internally. Remove `get_str`/`remove_str`/`data`/`data_mut`. Report configuration errors through `SessionConfigError` |
 | Optional dependency errors | Wrap `multer` and `tungstenite` errors in framework types (`MultipartError`, `WebSocketError`) |
 | Error rendering | Default renderer uses `Error::public_message()`; replaceable global `set_error_handler` + `clear_error_handler()` |
 | Duplicate aliases | Remove `Server::run_graceful`, `ServeDir::spa_fallback`, `Sse::with_replay`; one `StructuredLogger` |
@@ -325,9 +346,9 @@ constants, move the static-file strong-ETag cache behind a bounded private
 cache, deduplicate test-client request verbs, update `docs/articles` as
 historical and fix the stale Redis deferred note.
 
-Follow-ups left out of 7.0: metrics method labels, static-file cache pattern
-grammar alignment, and an opaque `Body` representation. All breaking changes
-are detailed in `docs/migration-7.md`.
+The [7.x plan](#release-plan) evaluates method labels and keeps the static
+cache and middleware pattern languages distinct. Making the public `Body`
+variants private would require a major release.
 
 ### Later — demand-gated simplification
 
@@ -414,9 +435,9 @@ typed parameter access and middleware dispatch keep their behavior.
 
 ## Release gates and scope
 
-- Keep Rust 1.88 and edition 2024. Compare against the previous released tag.
-  Limit 5.0 breaking changes to the documented parameter migration. Require
-  additive APIs in subsequent 5.x releases.
+- Keep Rust 1.88 and edition 2024. Compare against the previous stable tag.
+  Require source-compatible APIs throughout 7.x and document behavior
+  corrections in the release's upgrade note.
 - Before implementation, write a milestone design in `docs/superpowers/specs/`
   covering public behavior, failure modes, compatibility and test cases.
   Add real-socket regressions and usage examples with each feature.
@@ -675,8 +696,8 @@ evidence.
   handler is the permanent API; `req.state::<T>()` / `req.param::<T>()` are
   how data reaches handlers.
 - **`Router::with` is router-wide** (3.8). It applies to every route and the
-  404/405 fallbacks regardless of registration order. Order-dependent scopes
-  are always explicit: `route_layer`, or a sub-router joined with `merge`.
+  404/405 fallbacks regardless of registration order. Use `Router::scope`
+  for selected registrations in 7.x. A merged child retains its middleware.
 - **Mounts: literal and `:param` segments, most-specific-first,
   parent-routes-first** (3.11). A path under a mount prefix that does not
   match a parent route for the method belongs to the nested app (including
@@ -691,7 +712,7 @@ evidence.
 ## Dependency policy (3.x and beyond)
 
 Default builds stay dependency-light. Optional features include
-`compression`, `websocket`, `tls`, `multipart` and `mime-guess`.
+`compression`, `websocket`, `tls`, `multipart`, `redis` and `mime-guess`.
 An ungated addition must already be in the dependency
 tree or be justified in the release's design doc, and every gated dependency
 must be a mature, widely-audited crate. Tooling that runs only in CI

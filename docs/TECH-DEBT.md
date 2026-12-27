@@ -36,8 +36,8 @@ the migration guide is [migration-7.md](migration-7.md).
 - `Router::with` remains router-wide. `Router::merge` / `Router::nest`
   precedence, state layering, error-renderer isolation and body/timeout/rate
   override propagation are settled behavior.
-- `Body` stays a public non-exhaustive enum (`Full`, `Streaming`); making it
-  opaque is additive and deferred.
+- `Body` stays a public non-exhaustive enum (`Full`, `Streaming`). Hiding
+  either variant would break downstream matches and requires a major release.
 - `Middleware` / `Endpoint` keep `dyn` dispatch; no extractors or macros.
 - `rate_limit_overrides`, `body_limit_overrides`, `timeout_overrides` all use
   the shared `PathRules` matcher; static-file cache patterns still use their
@@ -64,6 +64,10 @@ the migration guide is [migration-7.md](migration-7.md).
 - `cargo deny --all-features --offline check advisories` and doc ratchet.
 
 ## Deferred beyond 7.0
+
+The [7.x design](superpowers/specs/2026-12-28-desirable-v7.x-design.md)
+keeps the existing pattern languages separate and makes method metrics
+conditional on a concrete use case.
 
 - Metrics HTTP-method labels (low-cardinality optional label).
 - Unified static cache/route path-pattern grammar.
