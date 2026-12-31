@@ -5,7 +5,7 @@ version = "0.1.0"
 
 [dependencies]
 anyhow = "1"
-argon2 = "=0.5.3"
+argon2 = "=0.6.0"
 desirable = { path = "../../" }
 ipnet = "2"
 jsonwebtoken = { version = "=10.1.0", default-features = false, features = ["rust_crypto"] }
