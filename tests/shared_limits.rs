@@ -121,3 +121,53 @@ async fn store_errors_stop_dispatch_without_exposing_backend_details() {
   assert_eq!(res.status(), 503);
   assert_eq!(res.text(), "service unavailable");
 }
+
+#[tokio::test]
+async fn deep_policy_paths_keep_independent_limits_and_exact_store_keys() {
+  use desirable::{BodyLimit, Request, Timeout};
+
+  struct Store;
+  #[async_trait::async_trait]
+  impl RateLimitStore for Store {
+    async fn acquire(
+      &self,
+      key: &RateLimitKey,
+      policy: RateLimitPolicy,
+    ) -> AnyResult<RateLimitDecision> {
+      assert_eq!(policy.capacity, 7);
+      assert!(
+        matches!(key, RateLimitKey::Custom(k) if k == "route:/api//*rest/end:custom:account")
+      );
+      Ok(RateLimitDecision::Allow)
+    }
+  }
+
+  let mut router = Router::new();
+  router
+    .with(BodyLimit::new(1))
+    .with(Timeout::new(Duration::from_secs(30)))
+    .with(
+      RateLimit::per_second(1)
+        .key_by(|_| Some("account".into()))
+        .with_store(Arc::new(Store)),
+    )
+    .body_limit_for("/api/*", 4)
+    .timeout_for("/api/*/end", Duration::from_millis(20))
+    .rate_limit_for("/api/*/end", 2, 0.0)
+    .rate_limit_for("/api//*rest/end", 7, 0.0)
+    .post("/api/*path", |mut req: Request| async move {
+      if req.path().contains("/slow/") {
+        std::future::pending::<()>().await;
+      }
+      req.bytes().await
+    });
+  let client = TestClient::new(router);
+  let path = "/api/a/b/c/d/e/f/g/h/end";
+  assert_eq!(client.post(path, "1234").await.text(), "1234");
+  assert_eq!(client.post(path, "12345").await.status(), 413);
+  let slow = client.post("/api/a/b/c/d/e/f/g/slow/end", "");
+  let response = tokio::time::timeout(Duration::from_secs(2), slow)
+    .await
+    .expect("router timeout must override the 30-second default");
+  assert_eq!(response.status(), 408);
+}

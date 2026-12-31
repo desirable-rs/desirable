@@ -1,5 +1,6 @@
 //! Named path captures from routes and enclosing mounts.
 
+use std::cmp::Ordering;
 use std::ops::Index;
 use std::slice;
 use std::sync::Arc;
@@ -8,6 +9,26 @@ use std::sync::Arc;
 struct Entry {
   name: Arc<str>,
   value: String,
+}
+
+// Avoid a separate collection allocation for the common single capture.
+// Every representation exposes one sorted slice to readers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum Entries {
+  #[default]
+  Empty,
+  One(Entry),
+  Many(Vec<Entry>),
+}
+
+impl Entries {
+  fn as_slice(&self) -> &[Entry] {
+    match self {
+      Self::Empty => &[],
+      Self::One(entry) => slice::from_ref(entry),
+      Self::Many(entries) => entries,
+    }
+  }
 }
 
 /// Owned path parameters in ascending name order.
@@ -27,7 +48,7 @@ struct Entry {
 /// ```
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Params {
-  entries: Vec<Entry>,
+  entries: Entries,
 }
 
 impl Params {
@@ -51,28 +72,29 @@ impl Params {
   }
 
   fn insert_entry(&mut self, entry: Entry) {
-    match self
-      .entries
-      .binary_search_by(|probe| probe.name.as_ref().cmp(entry.name.as_ref()))
-    {
-      Ok(index) => self.entries[index] = entry,
-      Err(index) => {
-        if self.entries.is_empty() {
-          // Most routes have one or two captures. One small allocation avoids
-          // reallocating when the second value arrives.
-          self.entries.reserve_exact(2);
+    self.entries = match std::mem::take(&mut self.entries) {
+      Entries::Empty => Entries::One(entry),
+      Entries::One(first) => match first.name.cmp(&entry.name) {
+        Ordering::Equal => Entries::One(entry),
+        Ordering::Less => Entries::Many(vec![first, entry]),
+        Ordering::Greater => Entries::Many(vec![entry, first]),
+      },
+      Entries::Many(mut entries) => {
+        match entries.binary_search_by(|probe| probe.name.cmp(&entry.name)) {
+          Ok(index) => entries[index] = entry,
+          Err(index) => entries.insert(index, entry),
         }
-        self.entries.insert(index, entry);
+        Entries::Many(entries)
       }
-    }
+    };
   }
 
   fn get_entry(&self, name: &str) -> Option<&Entry> {
-    self
-      .entries
+    let entries = self.entries.as_slice();
+    entries
       .binary_search_by(|probe| probe.name.as_ref().cmp(name))
       .ok()
-      .map(|index| &self.entries[index])
+      .map(|index| &entries[index])
   }
 
   /// Returns the raw capture, or `None` if the name is absent.
@@ -84,18 +106,18 @@ impl Params {
   /// Returns the number of distinct names.
   #[must_use]
   pub fn len(&self) -> usize {
-    self.entries.len()
+    self.entries.as_slice().len()
   }
 
   /// Returns whether there are no named captures.
   #[must_use]
   pub fn is_empty(&self) -> bool {
-    self.entries.is_empty()
+    self.entries.as_slice().is_empty()
   }
 
   /// Borrows names and values in ascending name order.
   pub fn iter(&self) -> Iter<'_> {
-    Iter(self.entries.iter())
+    Iter(self.entries.as_slice().iter())
   }
 
   pub(crate) fn merge(&mut self, inner: Self) {
@@ -103,8 +125,14 @@ impl Params {
       *self = inner;
       return;
     }
-    for entry in inner.entries {
-      self.insert_entry(entry);
+    match inner.entries {
+      Entries::Empty => {}
+      Entries::One(entry) => self.insert_entry(entry),
+      Entries::Many(entries) => {
+        for entry in entries {
+          self.insert_entry(entry);
+        }
+      }
     }
   }
 }

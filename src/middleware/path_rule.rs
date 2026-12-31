@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 /// Route-shaped path patterns used for per-path middleware overrides.
 ///
 /// Syntax: literal segments match exactly, `:name` matches one non-empty
@@ -96,9 +98,31 @@ impl Pattern {
 
 #[derive(Clone, Debug)]
 struct Rule<T> {
-  source: String,
+  source: Arc<str>,
   pattern: Pattern,
   value: T,
+}
+
+/// Keep ordinary paths on the stack. When the inline slots fill, count
+/// only the remaining parts to reserve one exact-sized spill buffer.
+/// The borrowed slice cannot outlive the selection or cross a URI rewrite.
+pub(crate) fn with_segments<R>(path: &str, select: impl FnOnce(&[&str]) -> R) -> R {
+  let mut parts = path.split('/').filter(|part| !part.is_empty());
+  let mut inline = [""; 8];
+  for i in 0..inline.len() {
+    let Some(part) = parts.next() else {
+      return select(&inline[..i]);
+    };
+    inline[i] = part;
+  }
+  let Some(extra) = parts.next() else {
+    return select(&inline);
+  };
+  let mut segments = Vec::with_capacity(inline.len() + 1 + parts.clone().count());
+  segments.extend_from_slice(&inline);
+  segments.push(extra);
+  segments.extend(parts);
+  select(&segments)
 }
 
 /// Ordered per-path values. The most specific matching rule wins; ties go to
@@ -117,7 +141,7 @@ impl<T> Default for PathRules<T> {
 impl<T: Copy> PathRules<T> {
   pub(crate) fn insert(&mut self, pattern: &str, value: T) {
     self.rules.push(Rule {
-      source: pattern.to_string(),
+      source: Arc::from(pattern),
       pattern: Pattern::parse(pattern),
       value,
     });
@@ -158,15 +182,19 @@ impl<T: Copy> PathRules<T> {
     if self.rules.is_empty() {
       return None;
     }
-    // Split once per nonempty rule set, then match every candidate against
-    // the borrowed segments. Empty rule sets stay allocation-free, and the
-    // exact capacity keeps segmentation to a single allocation for any path.
-    let count = path.split('/').filter(|part| !part.is_empty()).count();
-    let mut segments = Vec::with_capacity(count);
-    segments.extend(path.split('/').filter(|part| !part.is_empty()));
+    with_segments(path, |parts| {
+      self
+        .select_segments(parts)
+        .map(|(source, value)| (source.as_ref(), value))
+    })
+  }
+
+  /// Return the original source so rate-limit overrides can share the
+  /// registered namespace without copying or normalizing it.
+  pub(crate) fn select_segments(&self, segments: &[&str]) -> Option<(&Arc<str>, T)> {
     let mut best: Option<((bool, usize), &Rule<T>)> = None;
     for rule in &self.rules {
-      if !rule.pattern.matches_segments(&segments) {
+      if !rule.pattern.matches_segments(segments) {
         continue;
       }
       let rank = rule.pattern.rank();
@@ -174,7 +202,7 @@ impl<T: Copy> PathRules<T> {
         best = Some((rank, rule));
       }
     }
-    best.map(|(_, rule)| (rule.source.as_str(), rule.value))
+    best.map(|(_, rule)| (&rule.source, rule.value))
   }
 }
 
@@ -311,6 +339,9 @@ mod tests {
       "/api/支付/其他/other",
       "/a/x/b/y",
       "/api/pay/notify/extra",
+      "/api/pay/1/2/3/4/5/notify",
+      "/api/pay/1//2/3/4/5/6/notify",
+      "/api/pay/1/2/3/4/5/6/7/8/9/10/支付/a%2Fb/notify",
     ];
     let mut rules = PathRules::default();
     for (index, source) in sources.iter().enumerate() {

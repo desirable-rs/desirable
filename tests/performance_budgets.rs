@@ -95,7 +95,7 @@ fn probes_and_misses_do_not_allocate() {
 }
 
 #[test]
-fn captures_share_one_small_collection_and_allocate_only_values() {
+fn single_captures_allocate_only_the_value() {
   let index = index();
   let (one, one_counts) = measure(|| {
     for _ in 0..1_000 {
@@ -105,8 +105,8 @@ fn captures_share_one_small_collection_and_allocate_only_values() {
   });
   assert_eq!(one, ());
   assert_eq!(
-    one_counts.calls, 2_000,
-    "one capture must allocate one small collection and one owned value"
+    one_counts.calls, 1_000,
+    "one capture must allocate only its owned value"
   );
 
   let (two, two_counts) = measure(|| {
@@ -119,7 +119,7 @@ fn captures_share_one_small_collection_and_allocate_only_values() {
   assert_eq!(two, ());
   assert_eq!(
     two_counts.calls, 3_000,
-    "two captures must reuse the collection and allocate two owned values"
+    "two captures must share one collection and allocate two owned values"
   );
 
   let (wildcard, wildcard_counts) = measure(|| {
@@ -129,7 +129,7 @@ fn captures_share_one_small_collection_and_allocate_only_values() {
     }
   });
   assert_eq!(wildcard, ());
-  assert_eq!(wildcard_counts.calls, 2_000);
+  assert_eq!(wildcard_counts.calls, 1_000);
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn params_content_equality_does_not_depend_on_name_storage() {
 }
 
 #[test]
-fn path_policy_selection_splits_once_regardless_of_candidate_count() {
+fn path_policy_selection_uses_at_most_one_allocation_regardless_of_candidate_count() {
   let empty = policy::PathRules::<usize>::default();
   let (found, empty_counts) = measure(|| {
     for _ in 0..1_000 {
@@ -179,6 +179,8 @@ fn path_policy_selection_splits_once_regardless_of_candidate_count() {
     ("miss", "/api/miss/42", "/api/0/:id"),
     ("late", "/late/x/y/end", "/late/*/end"),
     ("backtrack", "/a/x/z/b/y/w/c", "/a/*/b/*/c"),
+    ("inline", "/a/1/2/3/4/5/6/end", "/a/*/end"),
+    ("spill", "/a/1/2/3/4/5/6/7/end", "/a/*/end"),
   ] {
     let mut counts_by_rule_count = Vec::new();
     for n in [1usize, 16, 128] {
@@ -206,8 +208,9 @@ fn path_policy_selection_splits_once_regardless_of_candidate_count() {
       });
       assert_eq!(selected, ());
       assert_eq!(
-        counts.calls, 1_000,
-        "{label} with {n} rules must split once per selection"
+        counts.calls,
+        if label == "spill" { 1_000 } else { 0 },
+        "{label} with {n} rules exceeded its segmentation budget"
       );
       counts_by_rule_count.push((counts.calls, counts.bytes));
     }

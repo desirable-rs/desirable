@@ -1,6 +1,9 @@
-use crate::Response;
+use std::borrow::Cow;
 use std::sync::Arc;
+
 use thiserror::Error;
+
+use crate::{FieldError, Response};
 
 pub(crate) type ErrorRenderer = Arc<dyn Fn(Error) -> Response + Send + Sync>;
 
@@ -25,6 +28,14 @@ pub(crate) struct RequestErrorRenderer(pub(crate) ErrorRenderer);
 pub(crate) struct RejectionRenderer(Option<ErrorRenderer>);
 
 impl RejectionRenderer {
+  /// Render a guard rejection before handing the response to outer middleware.
+  pub(crate) fn reject(req: &crate::Request, err: Error) -> Response {
+    match req.extensions().get::<RequestErrorRenderer>() {
+      Some(local) => (local.0)(err),
+      None => render_error(err),
+    }
+  }
+
   pub(crate) fn capture(req: &crate::Request) -> Self {
     Self(
       req
@@ -226,6 +237,17 @@ pub enum Error {
   /// Request media type not supported by the endpoint (HTTP 415)
   #[error("unsupported media type")]
   UnsupportedMediaType,
+  /// A parsed field failed an application rule (HTTP 422).
+  #[error("invalid field {field}: {message}")]
+  Validation {
+    /// Application-defined field name, available to custom renderers.
+    field: &'static str,
+    /// Client-facing explanation without the rejected input.
+    message: &'static str,
+  },
+  /// One or more fields failed [`crate::Validation`] rules (HTTP 422).
+  #[error("validation failed")]
+  InvalidFields(Vec<FieldError>),
   /// Malformed `multipart/form-data` request (feature `multipart`)
   #[cfg(feature = "multipart")]
   #[error("multipart error {0:?}")]
@@ -233,6 +255,30 @@ pub enum Error {
 }
 
 impl Error {
+  /// Creates a 422 validation error. Use a stable field name and a message
+  /// suitable for clients. The default renderer returns the message verbatim.
+  #[must_use]
+  pub fn validation(field: &'static str, message: &'static str) -> Self {
+    Self::Validation { field, message }
+  }
+
+  /// Field details for a custom error renderer, in rule order.
+  ///
+  /// [`Self::validation`] produces one entry with code `invalid`. Batch
+  /// failures borrow the original entries. Other errors return an empty slice.
+  #[must_use]
+  pub fn validation_errors(&self) -> Cow<'_, [FieldError]> {
+    match self {
+      Self::Validation { field, message } => Cow::Owned(vec![FieldError {
+        field,
+        code: "invalid",
+        message,
+      }]),
+      Self::InvalidFields(errors) => Cow::Borrowed(errors),
+      _ => Cow::Borrowed(&[]),
+    }
+  }
+
   /// Creates an error that renders with `status` and `message`.
   ///
   /// Use it with `?` for domain errors that deserve a specific HTTP status:
@@ -284,6 +330,7 @@ impl Error {
       Error::Spawn(crate::SpawnError::Draining) => StatusCode::SERVICE_UNAVAILABLE,
       Error::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
       Error::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+      Error::Validation { .. } | Error::InvalidFields(_) => StatusCode::UNPROCESSABLE_ENTITY,
       #[cfg(feature = "multipart")]
       Error::Multipart(err) => multipart_error_status(err),
       Self::Status { status, .. } => *status,
@@ -293,7 +340,7 @@ impl Error {
 
   /// Returns a borrowed message for a custom error response.
   ///
-  /// Explicit 4xx messages from [`Self::with_status`] are returned verbatim.
+  /// Explicit 4xx messages from [`Self::with_status`] and [`Self::validation`] are returned verbatim.
   /// Only put client-appropriate text in those messages. Framework-generated
   /// client errors use short descriptions without parser details. Every 5xx
   /// returns `internal server error`. Other statuses return `request failed`.
@@ -311,6 +358,8 @@ impl Error {
   pub fn public_message(&self) -> &str {
     match self {
       Self::Status { status, message } if status.is_client_error() => message,
+      Self::Validation { message, .. } => message,
+      Self::InvalidFields(_) => "validation failed",
       Self::BodyTooLarge => "request body too large",
       Self::UnsupportedMediaType => "unsupported media type",
       #[cfg(feature = "multipart")]

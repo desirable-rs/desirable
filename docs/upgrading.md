@@ -12,6 +12,33 @@ Desirable follows semantic versioning for its public Rust API.
 The Rust minimum supported version is declared in `Cargo.toml` and tested in
 CI. Raising it is called out in the release notes.
 
+## Unreleased validation and routing
+
+Existing JSON, form and query parsers keep their behavior. Opt in to
+`Validate` and the `validated_*` helpers to apply application rules after
+decoding. `Error::validation` produces 422. Install `RequireContentType`
+only on routes that should reject absent or incompatible media types with
+415. Review custom renderers that match `Error::InvalidParam`. Its `name`
+now contains the path parameter name, correcting an earlier substitution
+of the rejected value. The default 400 response is unchanged.
+
+Use `Validation` for multiple field failures. The default 422 body for
+this form is `validation failed`. Call `err.validation_errors()` for a
+serializable list of field names, codes and public messages. Missing
+required Serde fields still fail during decoding. Apply `#[serde(default)]`
+to fields where a missing value should reach the rules.
+
+`Router::methods` registers selected methods with one handler. Existing
+registrations, match precedence and HEAD handling keep their behavior.
+A single named parameter now lives inline in `Params`, increasing its
+size while saving a collection allocation.
+
+If you install observers only through `Router::scope`, check dashboards
+that use `<unknown>` or the original error status. Scoped metrics now use
+the matched template and the final rendered status, including recovered
+panics. Scoped `TraceContext` echoes valid parents on those responses
+unless the response already has a `traceparent` header.
+
 ## Before changing the version
 
 1. Read the changelog entries between the deployed version and the target.

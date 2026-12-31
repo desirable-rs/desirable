@@ -103,25 +103,15 @@ impl Service<HyperRequest> for Svc {
   type Future = Pin<Box<dyn Future<Output = Result<Self::Response>> + Send>>;
 
   fn call(&self, req: HyperRequest) -> Self::Future {
-    let router = self.router.clone();
-    let remote_addr = self.remote_addr.clone();
-    let trusted = self.trusted_proxies.clone();
-    let tasks = self.tasks.clone();
-    let body_limit = self.body_limit;
-    let lifecycle = Arc::clone(&self.lifecycle);
-    let res = async move {
-      dispatch(
-        req,
-        remote_addr,
-        trusted,
-        tasks,
-        body_limit,
-        lifecycle,
-        router,
-      )
-      .await
-    };
-    Box::pin(res)
+    Box::pin(dispatch(
+      req,
+      self.remote_addr.clone(),
+      Arc::clone(&self.trusted_proxies),
+      self.tasks.clone(),
+      self.body_limit,
+      Arc::clone(&self.lifecycle),
+      Arc::clone(&self.router),
+    ))
   }
 }
 
@@ -264,10 +254,12 @@ async fn dispatch(
       span.clone().unwrap_or_else(tracing::Span::none),
     )
   });
+  // Pin the whole instrumented future so its drop also runs in the span.
+  // Panic containment only needs a borrow of the dispatch state.
   let fut = router.dispatch(req, remote_addr);
   let outcome = match span.clone() {
-    Some(span) => catch_panic(fut.instrument(span)).await,
-    None => catch_panic(fut).await,
+    Some(span) => catch_panic(std::pin::pin!(fut.instrument(span))).await,
+    None => catch_panic(std::pin::pin!(fut)).await,
   };
   let (mut response, panic) = match outcome {
     Ok(Ok(resp)) => (resp, None),
@@ -312,7 +304,7 @@ async fn dispatch(
 /// allocation, no extra task. Shared with nested routers, which catch at
 /// their own boundary so the child's error renderer applies.
 pub(crate) async fn catch_panic<F: Future>(
-  fut: F,
+  fut: Pin<&mut F>,
 ) -> std::result::Result<F::Output, Box<dyn Any + Send>> {
   #[cfg(panic = "abort")]
   {
@@ -322,8 +314,7 @@ pub(crate) async fn catch_panic<F: Future>(
   }
   #[cfg(panic = "unwind")]
   {
-    // Pinned into this async function's own state, so it stays put across polls.
-    let mut fut = std::pin::pin!(fut);
+    let mut fut = fut;
     std::future::poll_fn(move |cx| {
       // The chain borrows the router and its middleware, hence `AssertUnwindSafe`.
       let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx)));

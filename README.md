@@ -141,6 +141,20 @@ can also affect a tie. Identical dynamic shapes behave differently. Registering 
 `/u/:key` selects the second handler. Prefer distinct path shapes or add an
 exact route for the intersection when both handlers have different semantics.
 
+**Selected methods** (unreleased) — share one handler and its scoped
+middleware across a subset of HTTP methods, including extension methods.
+Repeated methods within a call register once. An empty list adds no routes.
+
+```rust
+use desirable::{Request, Router, http::Method};
+
+let mut app = Router::new();
+app.methods([Method::PUT, Method::PATCH], "/items/:id", |req: Request| async move {
+    format!("{} {}", req.method(), req.params()["id"])
+});
+# assert_eq!(app.routes().count(), 2);
+```
+
 **Route diagnostics** — call `app.route_conflicts()` in a test or at
 startup. Each record names the method, the winning and shadowed templates,
 and their zero-based positions in `app.routes()`. For identical static paths
@@ -846,6 +860,86 @@ authority. `req.bearer_token()` and `req.basic_auth()` parse the
 `req.query_required::<T>()` rejects a missing query with `400 Bad Request`.
 `req.bytes().await?` reads the raw request body (honoring `BodyLimit`).
 
+**Request validation** (unreleased) — implement `Validate` once and reuse
+the rules across inputs. Each helper decodes once and returns the original
+typed value on success. Use `Validation` to report multiple fields at once.
+
+```rust
+use desirable::{Request, RequireContentType, Response, Result, Router, Validate, Validation};
+
+#[derive(serde::Deserialize)]
+struct Booking {
+    #[serde(default)]
+    name: String,
+    start: u32,
+    end: u32,
+}
+
+impl Validate for Booking {
+    fn validate(&self) -> Result<()> {
+        Validation::new()
+            .required("name", &self.name)
+            .length("name", &self.name, 2..=40)
+            .range("start", self.start, 0..24)
+            .range("end", self.end, 1..=24)
+            .check("end", self.end > self.start, "after_start", "end must follow start")
+            .finish()
+    }
+}
+
+async fn book(mut req: Request) -> Result {
+    let booking: Booking = req.validated_json().await?;
+    Ok(format!("duration={}", booking.end - booking.start).into())
+}
+
+# #[tokio::main]
+# async fn main() {
+let mut app = Router::new().error_handler(|err| {
+    Response::json(err.status(), serde_json::json!({
+        "message": err.public_message(),
+        "errors": err.validation_errors(),
+    }))
+});
+app.scope(RequireContentType::json(), |api| {
+    api.post("/bookings", book);
+});
+# let client = desirable::test::TestClient::new(app);
+# let headers = [("content-type", "application/json")];
+# let res = client.request_with("POST", "/bookings", &headers, Some(r#"{"name":"東京","start":3,"end":6}"#.into())).await;
+# assert_eq!(res.text(), "duration=3");
+# let res = client.request_with("POST", "/bookings", &headers, Some(r#"{"start":6,"end":3}"#.into())).await;
+# assert_eq!(res.status(), 422);
+# let body = res.json::<serde_json::Value>();
+# assert_eq!(body["errors"][0]["code"], "required");
+# assert_eq!(body["errors"][1]["code"], "after_start");
+# }
+```
+
+The example returns 422 with one error per invalid field in rule order.
+`required` rejects blank strings. `length` counts Unicode scalar values.
+`#[serde(default)]` lets a missing name reach the rule as an empty string.
+Missing required Serde fields and malformed inputs still return 400.
+Body limits still return 413.
+
+The default response for a failed batch is `validation failed`. To stop at
+one failure, return `Err(Error::validation("end", "end must follow start"))`.
+Its public message is returned verbatim. Both forms expose `field`, `code`
+and `message` to custom renderers. Keep rejected values out of messages.
+
+Use `req.validated_form::<Booking>().await?` or
+`req.validated_query::<Booking>()?` for other inputs.
+`req.validated_optional_query::<Booking>()?` returns `None` if the query
+is absent. For path types implementing `FromStr` and `Validate`, use
+`req.validated_param::<Id>("id")?`.
+
+`RequireContentType::json()` accepts `application/json` and application
+subtypes such as `application/problem+json`. Use `RequireContentType::form()`
+for URL-encoded bodies. Both reject missing, repeated or unsupported types
+with 415. Without these layers, parsers retain their permissive behavior.
+For custom path, query or header checks, `guard(|req| ...)` takes a
+synchronous check returning `desirable::Result<()>`. Use `Router::scope`
+to keep the check off unrelated routes and fallbacks.
+
 **Error responses** — the default renderer keeps client error messages
 and hides 5xx details. Oversized bodies return 413. The server catches handler
 and middleware panics, logs the panic and keeps the connection usable.
@@ -1200,6 +1294,11 @@ labels plus `<overflow>`. Duration ends when the response is ready, before
 streaming or upgraded IO. Route totals include cancellations and can lag
 aggregate arrivals until the request finishes.
 
+You can also install `Metrics`, structured logging or `TraceContext`
+through `app.scope(...)`. Scoped observers see the matched template
+and the final rendered status for requests that enter their scope.
+Unrelated routes and router fallbacks stay outside the scope.
+
 `TraceContext` accepts a single valid version-00 `traceparent`, records
 `trace_id` and `parent_span_id` on the request span and echoes the parent
 unless the response already provides one. This supports correlation only.
@@ -1370,12 +1469,13 @@ The default build has 24 direct runtime dependencies. Six more are optional.
 Static paths use an exact-match map. Startup-owned route and type-state maps
 use a fixed-state fast hasher because request data is never inserted into
 them. Desirable compiles dynamic paths into a per-method segment trie. It
-tracks competing matches iteratively and only copies parameters for the
-winner. Method probes skip capture collection.
+follows a single path until a token has competing matches, then tracks
+alternatives iteratively. Only the winner copies parameters. Method
+probes skip capture collection.
 `Request::params()` borrows `desirable::Params`. Nested routes move captured
 strings into the request, with inner values taking precedence. Route and mount
-parameter names are shared, while a compact two-entry allocation keeps the
-common parameter collection small.
+parameter names are shared. The first parameter is stored inline, with
+a sorted vector allocated when a second distinct name is captured.
 Nested routers inspect candidate prefixes without collecting segments and
 materialize captures only for the winning mount.
 
@@ -1392,7 +1492,10 @@ misses, late hits and wildcard backtracking) and per-path body-limit dispatch.
 Use `cargo bench --bench allocations` for matcher-only and in-memory service
 allocation counts. `tests/performance_budgets.rs` enforces machine-independent
 allocation budgets for probes, misses, captures, wildcard matching and path
-policy selection (one path split per selection regardless of rule count).
+policy selection. Router-level body limits, timeouts and rate limits share
+one set of borrowed path segments per dispatch. Up to eight nonempty segments
+fit on the stack. Longer paths use one allocation for segmentation. Each
+nested router checks its own current URI.
 
 Use `cargo bench --bench routing_load` for mixed HTTP/1.1 traffic on 1, 8
 and 32 persistent connections. The benchmark checks client-specific captures,

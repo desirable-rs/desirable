@@ -240,3 +240,47 @@ async fn shared_prefix_order_and_greedy_captures_survive_dispatch() {
   assert_eq!(server.get("/assets/no-extension").await.status(), 404);
   server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn selected_methods_share_scope_and_preserve_explicit_registrations() {
+  use desirable::{SecurityHeaders, http::Method};
+
+  let mut app = Router::new().prefix("/api");
+  let extension = Method::from_bytes(b"REPORT").unwrap();
+  app.methods([], "/empty", |_| async { "unused" });
+  app.scope(SecurityHeaders::new().nosniff(), |api| {
+    api.methods(
+      [Method::PUT, Method::GET, extension, Method::PUT],
+      "/items/:id",
+      |req: Request| async move { format!("{} {}", req.method(), req.params()["id"]) },
+    );
+  });
+  assert_eq!(
+    app
+      .routes()
+      .map(|(m, p)| (m.as_str(), p))
+      .collect::<Vec<_>>(),
+    ["PUT", "GET", "REPORT"].map(|m| (m, "/api/items/:id".to_owned()))
+  );
+  assert!(app.route_conflicts().is_empty());
+  let server = TestServer::spawn(app).await;
+  for method in ["GET", "PUT", "REPORT"] {
+    let res = server.request(method, "/api/items/42/", None).await;
+    assert_eq!(res.header_str("x-content-type-options"), Some("nosniff"));
+    assert_eq!(res.text(), format!("{method} 42"));
+  }
+  let head = server.request("HEAD", "/api/items/42", None).await;
+  assert_eq!(head.status(), 200);
+  assert!(head.bytes().is_empty());
+  let res = server.post("/api/items/42", "").await;
+  assert_eq!(res.status(), 405);
+  assert_eq!(res.header_str("allow"), Some("GET, PUT, REPORT"));
+  assert_eq!(res.header_str("x-content-type-options"), None);
+  assert_eq!(server.get("/api/empty").await.status(), 404);
+  server.shutdown().await.unwrap();
+
+  let mut app = Router::new();
+  app.get("/", |_| async { "original" });
+  app.methods([Method::GET, Method::PUT], "/", |_| async { "another" });
+  assert_eq!(app.route_conflicts().len(), 1);
+}

@@ -1,7 +1,8 @@
-use crate::IntoResponse;
-use crate::{Request, Result};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+
+use crate::{IntoResponse, Request, Result};
 
 /// Trait for HTTP request handlers.
 ///
@@ -94,7 +95,7 @@ pub struct Next<'a> {
   pub middlewares: &'a [Arc<dyn Middleware>],
 }
 
-impl Next<'_> {
+impl<'a> Next<'a> {
   /// Executes the middleware chain, calling each middleware in sequence.
   ///
   /// # Arguments
@@ -110,13 +111,19 @@ impl Next<'_> {
   /// - If middleware remain: calls the first middleware with `self` as the next handler
   /// - If no middleware remain: calls the final endpoint directly
   /// - If a middleware returns an error, execution stops and error is returned
-  pub async fn run(mut self, req: Request) -> Result {
+  pub async fn run(self, req: Request) -> Result {
+    self.start(req).await
+  }
+
+  // Router dispatch is already lazy. Forward the boxed async-trait future
+  // directly there, avoiding another request-sized async state.
+  pub(crate) fn start(mut self, req: Request) -> Pin<Box<dyn Future<Output = Result> + Send + 'a>> {
     if let Some((cur, next)) = self.middlewares.split_first() {
       self.middlewares = next;
       // Errors propagate to the caller (the router applies its error handler).
-      cur.handle(req, self).await
+      cur.handle(req, self)
     } else {
-      self.endpoint.call(req).await
+      self.endpoint.call(req)
     }
   }
 }

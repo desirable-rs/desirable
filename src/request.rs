@@ -568,7 +568,7 @@ impl Request {
     <T as std::str::FromStr>::Err: std::error::Error,
   {
     match self.params.find(param) {
-      Some(param) => param
+      Some(value) => value
         .parse()
         .map_err(|e| invalid_param(param, std::any::type_name::<T>(), e)),
       None => Err(missing_param(param)),

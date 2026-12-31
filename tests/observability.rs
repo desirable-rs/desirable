@@ -208,3 +208,63 @@ async fn merged_scoped_mount_keeps_its_template_for_both_observers() {
     assert_eq!(rows[0].completed, 1);
   }
 }
+
+#[tokio::test]
+async fn scoped_observers_see_the_template_and_rendered_status_without_global_layers() {
+  use desirable::{Error, TraceContext, test::TestClient};
+
+  const PARENT: &str = "00-0123456789abcdef0123456789abcdef-1234567890abcdef-01";
+  for merge in [false, true] {
+    let metrics = Metrics::new().with_route_metrics();
+    let mut app = Router::new();
+    app.scope(metrics.clone(), |api| {
+      api.scope(TraceContext, |routes| {
+        routes.get("/items/:id", |_| async {
+          Err::<(), _>(Error::validation("id", "invalid id"))
+        });
+      });
+    });
+    if merge {
+      let mut root = Router::new();
+      root.merge(app);
+      app = root;
+    }
+    app.set_error_handler(|_| Response::status_text(StatusCode::SERVICE_UNAVAILABLE, "offline"));
+    app.get("/health", |_| async { "ok" });
+    let client = TestClient::new(app);
+    let headers = [("traceparent", PARENT)];
+    let res = client
+      .request_with("GET", "/items/42", &headers, None)
+      .await;
+    assert_eq!(res.status(), 503);
+    let rows = metrics.route_snapshots();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].route, "/items/:id");
+    assert_eq!(rows[0].responses, [0, 0, 0, 0, 1]);
+    assert_eq!(res.header_str("traceparent"), Some(PARENT));
+    for path in ["/health", "/missing"] {
+      let res = client.request_with("GET", path, &headers, None).await;
+      assert_eq!(res.header_str("traceparent"), None);
+    }
+    assert_eq!(metrics.snapshot().requests, 1);
+    assert_eq!(metrics.snapshot().in_flight, 0);
+  }
+}
+
+#[tokio::test]
+async fn scoped_metrics_finish_after_a_panic() {
+  use desirable::test::TestClient;
+
+  let metrics = Metrics::new().with_route_metrics();
+  let mut app = Router::new();
+  async fn fail(_: desirable::Request) -> &'static str {
+    panic!("scoped failure");
+  }
+  app.scope(metrics.clone(), |api| {
+    api.get("/fail", fail);
+  });
+  assert_eq!(TestClient::new(app).get("/fail").await.status(), 500);
+  assert_eq!(metrics.snapshot().in_flight, 0);
+  assert_eq!(metrics.snapshot().server_errors, 1);
+  assert_eq!(metrics.route_snapshots()[0].route, "/fail");
+}

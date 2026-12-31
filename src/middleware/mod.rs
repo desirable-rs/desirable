@@ -4,6 +4,7 @@ pub(crate) mod completion;
 pub mod compression;
 pub mod concurrency_limit;
 pub mod csrf;
+mod guard;
 pub mod logger;
 pub mod metrics;
 pub(crate) mod path_rule;
@@ -21,6 +22,7 @@ pub use body_limit::BodyLimit;
 pub use compression::{Compression, CompressionBuilder, ConfiguredCompression};
 pub use concurrency_limit::ConcurrencyLimit;
 pub use csrf::Csrf;
+pub use guard::{RequireContentType, guard};
 pub use logger::{AccessResponse, Logger, StructuredLogger};
 pub use metrics::{Metrics, MetricsSnapshot, ROUTE_BOUNDS_US, RouteSnapshot};
 pub use rate_limit::{

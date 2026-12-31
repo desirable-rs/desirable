@@ -333,15 +333,12 @@ impl RateLimit {
     self.local.take(RateLimitKey::Ip(*ip), policy) == RateLimitDecision::Allow
   }
 
-  fn policy_for(&self, req: &Request) -> (RateLimitPolicy, Option<Arc<str>>) {
+  fn policy_for<'a>(&'a self, req: &'a Request) -> (RateLimitPolicy, Option<&'a str>) {
     if let Some(override_policy) = req.extensions().get::<RateLimitPolicyOverride>() {
-      return (
-        override_policy.policy,
-        Some(Arc::clone(&override_policy.pattern)),
-      );
+      return (override_policy.policy, Some(&override_policy.pattern));
     }
     if let Some((pattern, policy)) = self.overrides.select_with_source(req.path()) {
-      return (policy, Some(Arc::from(pattern)));
+      return (policy, Some(pattern));
     }
     (self.policy, None)
   }
@@ -350,12 +347,11 @@ impl RateLimit {
 /// Encodes the original identity under a path-override namespace so a
 /// different policy on the same client never shares another policy's bucket.
 fn scope_key(namespace: &str, key: RateLimitKey) -> RateLimitKey {
-  let identity = match key {
-    RateLimitKey::Ip(ip) => format!("ip:{ip}"),
-    RateLimitKey::Custom(value) => format!("custom:{value}"),
-    RateLimitKey::Anonymous => "anonymous".to_owned(),
-  };
-  RateLimitKey::Custom(format!("route:{namespace}:{identity}"))
+  RateLimitKey::Custom(match key {
+    RateLimitKey::Ip(ip) => format!("route:{namespace}:ip:{ip}"),
+    RateLimitKey::Custom(value) => format!("route:{namespace}:custom:{value}"),
+    RateLimitKey::Anonymous => format!("route:{namespace}:anonymous"),
+  })
 }
 
 #[async_trait::async_trait]
@@ -368,7 +364,7 @@ impl Middleware for RateLimit {
     let Some(mut key) = self.select(&req) else {
       return next.run(req).await;
     };
-    if let Some(namespace) = &namespace {
+    if let Some(namespace) = namespace {
       key = scope_key(namespace, key);
     }
     let decision = if let Some(store) = &self.store {
@@ -437,6 +433,20 @@ impl Middleware for RateLimit {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn scoped_keys_preserve_the_exact_namespace_and_identity() {
+    for (key, suffix) in [
+      (RateLimitKey::Ip("::1".parse().unwrap()), "ip:::1"),
+      (RateLimitKey::Custom("a:b".into()), "custom:a:b"),
+      (RateLimitKey::Anonymous, "anonymous"),
+    ] {
+      let RateLimitKey::Custom(key) = scope_key("/items//:id/*", key) else {
+        panic!("expected a namespaced key")
+      };
+      assert_eq!(key, format!("route:/items//:id/*:{suffix}"));
+    }
+  }
 
   #[test]
   fn test_token_bucket_enforces_capacity() {

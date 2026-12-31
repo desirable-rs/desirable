@@ -122,6 +122,18 @@ impl<'a> Media<'a> {
   }
 }
 
+/// Parse one concrete Content-Type with the same parameter and quoting
+/// rules as a server offer. Reject ambiguous repeated fields.
+pub(crate) fn content_type(headers: &HeaderMap) -> Option<(&str, &str)> {
+  let mut fields = headers.get_all(header::CONTENT_TYPE).iter();
+  let field = fields.next()?;
+  if fields.next().is_some() {
+    return None;
+  }
+  let media = Media::parse(field.to_str().ok()?, false)?;
+  Some((media.kind, media.subtype))
+}
+
 pub(crate) fn preferred<'a>(headers: &HeaderMap, offers: &[&'a str]) -> Option<&'a str> {
   if offers.is_empty() {
     return None;

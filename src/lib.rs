@@ -58,6 +58,7 @@ pub mod test;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod types;
+pub mod validation;
 #[cfg(feature = "websocket")]
 pub mod websocket;
 
@@ -73,8 +74,9 @@ pub use kernel::{DynEndpoint, Endpoint, Middleware, Next};
 pub use middleware::{
   AccessResponse, BodyLimit, ConcurrencyLimit, Csrf, Logger, MemoryRateLimitStore, Metrics,
   MetricsSnapshot, ROUTE_BOUNDS_US, RateLimit, RateLimitDecision, RateLimitKey, RateLimitPolicy,
-  RateLimitStore, RequestId, RequestIdValue, RouteSnapshot, SecurityHeaders, SessionHandle,
-  SessionLayer, StoreErrorPolicy, StructuredLogger, Timeout, TraceContext, TraceMetadata,
+  RateLimitStore, RequestId, RequestIdValue, RequireContentType, RouteSnapshot, SecurityHeaders,
+  SessionHandle, SessionLayer, StoreErrorPolicy, StructuredLogger, Timeout, TraceContext,
+  TraceMetadata, guard,
 };
 #[cfg(feature = "compression")]
 pub use middleware::{Compression, CompressionBuilder, ConfiguredCompression};
@@ -101,6 +103,7 @@ pub use websocket::{
 };
 
 pub use types::{AnyResult, HyperRequest, HyperResponse, Result};
+pub use validation::{FieldError, Validate, Validation};
 
 #[cfg(feature = "multipart")]
 pub use multipart::{MultipartError, MultipartField};

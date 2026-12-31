@@ -86,7 +86,16 @@ enum Edge {
   Tail,
 }
 
-// Unambiguous routes need one active state and frequently one capture.
+impl Node {
+  fn edges(&self, token: &str) -> [(Option<usize>, Edge); 3] {
+    [
+      (self.literals.get(token), Edge::Literal),
+      (self.param.filter(|_| token != "/"), Edge::Param),
+      (self.tail, Edge::Tail),
+    ]
+  }
+}
+
 // Keep the first item inline and reuse spill storage across input tokens.
 #[derive(Clone, Default)]
 struct InlineFirst<T> {
@@ -150,6 +159,20 @@ type CaptureSpans = InlineTwo<Range<usize>>;
 struct State {
   node: usize,
   spans: CaptureSpans,
+}
+
+impl State {
+  fn advance<const CAPTURE: bool>(&mut self, id: usize, kind: Edge, span: Range<usize>) {
+    if CAPTURE && kind != Edge::Literal {
+      if self.node == id {
+        let last = self.spans.last_mut();
+        last.expect("capture continuation has an open span").end = span.end;
+      } else {
+        self.spans.push(span);
+      }
+    }
+    self.node = id;
+  }
 }
 
 impl<T> Index<T> {
@@ -222,8 +245,34 @@ impl<T> Index<T> {
   fn walk<const CAPTURE: bool>(&self, path: &str) -> Option<(&Route<T>, CaptureSpans)> {
     let body = path.strip_prefix('/').unwrap_or(path);
     let mut start = path.len() - body.len();
+    let mut state = State::default();
+    for token in tokens(body) {
+      let end = start + token.len();
+      let (id, kind) = match self.nodes[state.node].edges(token) {
+        [(None, _), (None, _), (None, _)] => return None,
+        [(Some(id), kind), (None, _), (None, _)]
+        | [(None, _), (Some(id), kind), (None, _)]
+        | [(None, _), (None, _), (Some(id), kind)] => (id, kind),
+        // Repeat this token with the ordered search so every possible
+        // suffix competes, retaining captures from the common prefix.
+        _ => return self.walk_branched::<CAPTURE>(path, start, state),
+      };
+      state.advance::<CAPTURE>(id, kind, start..end);
+      start = end;
+    }
+    let id = self.nodes[state.node].accept?;
+    Some((&self.routes[id], state.spans))
+  }
+
+  fn walk_branched<const CAPTURE: bool>(
+    &self,
+    path: &str,
+    mut start: usize,
+    initial: State,
+  ) -> Option<(&Route<T>, CaptureSpans)> {
+    let body = &path[start..];
     let mut active = InlineFirst::default();
-    active.push(State::default());
+    active.push(initial);
     let mut next = InlineFirst::<State>::default();
     let mut seen = FastSet::default();
     for token in tokens(body) {
@@ -231,12 +280,7 @@ impl<T> Index<T> {
       let width = 1 + active.rest.len();
       seen.clear();
       for state in active.drain() {
-        let node = &self.nodes[state.node];
-        let mut edges = [
-          (node.literals.get(token), Edge::Literal),
-          (node.param.filter(|_| token != "/"), Edge::Param),
-          (node.tail, Edge::Tail),
-        ];
+        let mut edges = self.nodes[state.node].edges(token);
         edges.sort_unstable_by_key(|e| e.0.unwrap_or(usize::MAX));
         let mut edges = edges
           .into_iter()
@@ -257,23 +301,16 @@ impl<T> Index<T> {
               continue;
             }
           }
-          let mut ranges = if edges.peek().is_some() {
-            spans.clone()
-          } else {
-            std::mem::take(&mut spans)
-          };
-          if CAPTURE && kind != Edge::Literal {
-            if state.node == id {
-              let last = ranges.last_mut();
-              last.expect("capture continuation has an open span").end = end;
+          let mut child = State {
+            node: state.node,
+            spans: if edges.peek().is_some() {
+              spans.clone()
             } else {
-              ranges.push(start..end);
-            }
-          }
-          next.push(State {
-            node: id,
-            spans: ranges,
-          });
+              std::mem::take(&mut spans)
+            },
+          };
+          child.advance::<CAPTURE>(id, kind, start..end);
+          next.push(child);
         }
       }
       next.first.as_ref()?;
@@ -321,6 +358,22 @@ mod tests {
     assert_eq!(params.find("name"), Some("東京.🙂"));
     assert_eq!(params.find("ext"), Some("写真"));
     assert!(!index.contains("/商品/東京."));
+  }
+
+  #[test]
+  fn branching_preserves_captures_before_the_split() {
+    let mut index = Index::default();
+    index.add("/:org/docs/:stem.:ext", "file");
+    index.add("/:org/docs/*tail", "fallback");
+    let path = "/東京/docs/新.版.pdf";
+    let (handler, params) = index.recognize(path).unwrap();
+    assert_eq!(*handler, "file");
+    assert_eq!(params.find("org"), Some("東京"));
+    assert_eq!(params.find("stem"), Some("新.版"));
+    assert_eq!(params.find("ext"), Some("pdf"));
+    assert!(index.contains(path));
+    let (_, params) = index.recognize("/東京/docs/新/版").unwrap();
+    assert_eq!(params.find("tail"), Some("新/版"));
   }
 
   #[test]

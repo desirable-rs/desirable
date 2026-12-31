@@ -17,6 +17,10 @@ mod params;
 #[path = "../src/router/pattern.rs"]
 mod pattern;
 
+#[allow(dead_code, unused_imports)]
+#[path = "../src/middleware/path_rule.rs"]
+mod policy;
+
 use index::Index;
 pub use params::Params;
 
@@ -147,12 +151,32 @@ async fn main() {
     black_box(index.recognize(black_box("/files/a/b/c")));
   });
 
+  let mut rules = policy::PathRules::default();
+  rules.insert("/teams/:team/*/items/:id", 1);
+  for (name, path) in [
+    ("policy/short", "/teams/acme/items/42"),
+    ("policy/deep", "/teams/acme/a/b/c/d/e/f/g/h/items/42"),
+  ] {
+    measure_sync(name, 20_000, || {
+      black_box(rules.select(black_box(path)));
+    });
+  }
+
   let mut plain = desirable::Router::new();
   plain.get("/hello", |_| async { "hello" });
   plain.get("/items/:id", |_| async { "item" });
   let plain = desirable::test::TestClient::new(plain);
   measure_service(&plain, "service/plain", "/hello", 200).await;
   measure_service(&plain, "service/parameter", "/items/42", 200).await;
+
+  let mut policies = desirable::Router::new();
+  policies
+    .body_limit_for("/items/:id", 1024)
+    .timeout_for("/items/:id", Duration::from_secs(2))
+    .rate_limit_for("/items/:id", 500, 1.0)
+    .get("/items/:id", |_| async { "item" });
+  let policies = desirable::test::TestClient::new(policies);
+  measure_service(&policies, "service/overrides", "/items/42", 200).await;
 
   let mut aggregate = desirable::Router::new();
   aggregate.with(desirable::Metrics::new());

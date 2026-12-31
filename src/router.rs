@@ -104,7 +104,9 @@ pub struct Router {
   /// Canonical route registry used by [`Router::merge`] to re-register a
   /// child router's endpoints wrapped in its middleware scope.
   entries: Vec<RouteEntry>,
-  merged_layers: bool,
+  // Set at registration for scoped, merged or nested middleware. The
+  // temporary scope stack has already been restored by dispatch time.
+  has_endpoint_layers: bool,
   /// Sub-applications mounted with [`Router::nest`]. Consulted after this
   /// router's own routes fail to match the request method; the longest
   /// matching literal prefix wins.
@@ -245,8 +247,9 @@ struct NestedEndpoint {
 impl Endpoint for NestedEndpoint {
   async fn call(&self, mut req: Request) -> Result {
     strip_mount_prefix(&mut req, &self.pattern)?;
-    let remote_addr = req.remote_addr().map(|addr| Arc::new(*addr));
-    let outcome = crate::server::catch_panic(self.router.dispatch(req, remote_addr)).await;
+    let remote_addr = req.remote_addr_mut().take();
+    let fut = self.router.dispatch(req, remote_addr);
+    let outcome = crate::server::catch_panic(std::pin::pin!(fut)).await;
     match outcome {
       Ok(Ok(response)) => Ok(response),
       Ok(Err(err)) => Ok(self.router.render_error(err)),
@@ -318,7 +321,7 @@ impl Endpoint for ScopedEndpoint {
       endpoint: &*self.endpoint,
       middlewares: &self.middlewares,
     }
-    .run(req)
+    .start(req)
     .await
   }
 }
@@ -343,25 +346,22 @@ async fn default_handler(_req: Request) -> impl IntoResponse {
 }
 
 async fn default_method_not_allowed_handler(req: Request) -> Response {
-  let allow = req
-    .extensions()
-    .get::<AllowedMethods>()
-    .map(|a| {
-      a.0
-        .iter()
-        .map(|m| m.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
-    })
-    .unwrap_or_default();
-  let mut response = Response::builder()
-    .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
-    .text("method not allowed")
-    .expect("static 405 response cannot fail to build");
-  if !allow.is_empty() {
+  let mut response =
+    Response::status_text(hyper::StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+  if let Some(AllowedMethods(methods)) = req.extensions().get::<AllowedMethods>()
+    && let Some((first, rest)) = methods.split_first()
+  {
+    let size = first.as_str().len() + rest.iter().map(|m| 2 + m.as_str().len()).sum::<usize>();
+    let mut allow = String::with_capacity(size);
+    allow.push_str(first.as_str());
+    for method in rest {
+      allow.push_str(", ");
+      allow.push_str(method.as_str());
+    }
     response.set_header(
       hyper::header::ALLOW,
-      hyper::header::HeaderValue::from_str(&allow).expect("method names are valid header values"),
+      hyper::header::HeaderValue::from_maybe_shared(bytes::Bytes::from(allow))
+        .expect("method names are valid header values"),
     );
   }
   response
@@ -421,7 +421,7 @@ impl Router {
       routes: FastMap::default(),
       static_routes: FastMap::default(),
       entries: Vec::new(),
-      merged_layers: false,
+      has_endpoint_layers: false,
       nested: Vec::new(),
       not_found_handler: Box::new(default_handler),
       method_not_allowed_handler: Box::new(default_method_not_allowed_handler),
@@ -664,8 +664,7 @@ impl Router {
   /// ```
   pub fn at(&mut self, method: hyper::Method, route: &str, dest: impl Endpoint) -> &mut Self {
     let path = self.route_path(route);
-    let endpoint: Arc<DynEndpoint> = Arc::from(Box::new(dest) as Box<DynEndpoint>);
-    let endpoint = self.wrap_scope_layer(endpoint);
+    let endpoint = self.wrap_scope_layer(Arc::new(dest));
     self.add_entry(RouteEntry {
       method,
       path,
@@ -729,20 +728,52 @@ impl Router {
   /// # }
   /// ```
   pub fn any(&mut self, route: &str, dest: impl Endpoint) -> &mut Self {
+    self.methods(
+      [
+        hyper::Method::GET,
+        hyper::Method::POST,
+        hyper::Method::PUT,
+        hyper::Method::PATCH,
+        hyper::Method::DELETE,
+        hyper::Method::HEAD,
+        hyper::Method::OPTIONS,
+        hyper::Method::TRACE,
+        hyper::Method::CONNECT,
+      ],
+      route,
+      dest,
+    )
+  }
+
+  /// Share one handler and its scoped middleware across selected HTTP methods.
+  ///
+  /// Accepts extension methods. An empty list registers nothing. Repeated
+  /// methods within this call are ignored after their first occurrence.
+  /// Separate calls follow the same conflict rules as [`Self::at`].
+  ///
+  /// ```
+  /// use desirable::{Router, http::Method};
+  ///
+  /// let mut app = Router::new();
+  /// app.methods([Method::PUT, Method::PATCH], "/items/:id", |_| async { "updated" });
+  /// assert_eq!(app.routes().count(), 2);
+  /// ```
+  pub fn methods(
+    &mut self,
+    methods: impl IntoIterator<Item = hyper::Method>,
+    route: &str,
+    dest: impl Endpoint,
+  ) -> &mut Self {
     let path = self.route_path(route);
-    let endpoint: Arc<DynEndpoint> = Arc::from(Box::new(dest) as Box<DynEndpoint>);
-    let endpoint = self.wrap_scope_layer(endpoint);
-    for method in [
-      hyper::Method::GET,
-      hyper::Method::POST,
-      hyper::Method::PUT,
-      hyper::Method::PATCH,
-      hyper::Method::DELETE,
-      hyper::Method::HEAD,
-      hyper::Method::OPTIONS,
-      hyper::Method::TRACE,
-      hyper::Method::CONNECT,
-    ] {
+    let endpoint = self.wrap_scope_layer(Arc::new(dest));
+    let first = self.entries.len();
+    for method in methods {
+      if self.entries[first..]
+        .iter()
+        .any(|entry| entry.method == method)
+      {
+        continue;
+      }
       self.add_entry(RouteEntry {
         method,
         path: path.clone(),
@@ -754,10 +785,11 @@ impl Router {
 
   /// Wraps an endpoint in the explicit registration-order middleware chain
   /// installed by [`Router::scope`], if any.
-  fn wrap_scope_layer(&self, endpoint: Arc<DynEndpoint>) -> Arc<DynEndpoint> {
+  fn wrap_scope_layer(&mut self, endpoint: Arc<DynEndpoint>) -> Arc<DynEndpoint> {
     if self.scope_middlewares_arc.is_empty() {
       endpoint
     } else {
+      self.has_endpoint_layers = true;
       Arc::new(ScopedEndpoint {
         endpoint,
         middlewares: Arc::clone(&self.scope_middlewares_arc),
@@ -1159,6 +1191,7 @@ impl Router {
     self
       .rate_limit_overrides
       .extend(&router.rate_limit_overrides.with_prefix(&template));
+    self.has_endpoint_layers |= router.may_observe();
     let router = Arc::new(router);
     let endpoint: Arc<DynEndpoint> = Arc::new(NestedEndpoint {
       pattern: pattern.clone(),
@@ -1362,7 +1395,9 @@ impl Router {
   ///
   /// The middleware is installed for the duration of `configure` and restored
   /// afterwards, so the scope is explicit in the call site. Routes registered
-  /// before or after the call are not wrapped; fallbacks are never wrapped.
+  /// before or after the call are not wrapped. Fallbacks are never wrapped.
+  /// Scoped [`crate::Metrics`] and [`crate::TraceContext`] participate in
+  /// request completion even when no router-wide middleware is installed.
   ///
   /// # Example
   ///
@@ -1496,7 +1531,7 @@ impl Router {
   ///
   /// * `target` - The router whose routes to merge
   pub fn merge(&mut self, target: Router) -> &mut Self {
-    self.merged_layers |= target.may_observe();
+    self.has_endpoint_layers |= target.may_observe();
     // The target's state types fill in what this router does not define;
     // this router's value wins on a type conflict.
     if !target.states.is_empty() {
@@ -1567,10 +1602,6 @@ impl Router {
   ///
   /// The response from the matched handler or an error
   pub async fn dispatch(&self, mut req: Request, remote_addr: Option<Arc<SocketAddr>>) -> Result {
-    // Parameters already on the request (an outer mount's `:param` captures)
-    // stay; this router's route or mount parameters are added on top.
-    let mut params = std::mem::take(req.params_mut());
-
     // Explicit HEAD routes are consulted before falling back to GET.
     let is_head = *req.method() == hyper::Method::HEAD;
 
@@ -1594,7 +1625,7 @@ impl Router {
     let mut template = None;
     let mut fallback_label = None;
     let endpoint: &DynEndpoint = if let Some((handler, matched_params)) = matched {
-      params.merge(matched_params);
+      req.params_mut().merge(matched_params);
       template = Some(&handler.template);
       &*handler.endpoint
     } else if let Some((nested, mount_params)) = self.lookup_mount(req.uri().path()) {
@@ -1602,7 +1633,7 @@ impl Router {
       // prefix belongs to the nested application. Mount `:param` captures
       // join the request's params; a child route param of the same name
       // overrides them later.
-      params.merge(mount_params);
+      req.params_mut().merge(mount_params);
       template = Some(&nested.template);
       &*nested.endpoint
     } else {
@@ -1641,36 +1672,8 @@ impl Router {
       }
     }
 
-    *req.params_mut() = params;
     *req.remote_addr_mut() = remote_addr;
-    // Per-path limit overrides are chosen once the route is known and before
-    // any middleware runs, so outer middleware observes the same value.
-    if !self.body_limit_overrides.is_empty()
-      && let Some(max_bytes) = self.body_limit_overrides.select(req.uri().path())
-    {
-      req
-        .extensions_mut()
-        .insert(crate::middleware::body_limit::BodyLimitOverride(max_bytes));
-    }
-    if !self.timeout_overrides.is_empty()
-      && let Some(duration) = self.timeout_overrides.select(req.uri().path())
-    {
-      req
-        .extensions_mut()
-        .insert(crate::middleware::timeout::TimeoutOverride(duration));
-    }
-    if !self.rate_limit_overrides.is_empty()
-      && let Some((pattern, policy)) = self
-        .rate_limit_overrides
-        .select_with_source(req.uri().path())
-    {
-      req
-        .extensions_mut()
-        .insert(crate::middleware::rate_limit::RateLimitPolicyOverride {
-          policy,
-          pattern: Arc::from(pattern),
-        });
-    }
+    self.apply_overrides(&mut req);
     // Typed state: one layer per router, chained to any outer layer already
     // on the request so a nested or merged handler sees the parent's state
     // types too (inner layers win for the same type).
@@ -1715,7 +1718,7 @@ impl Router {
       endpoint,
       middlewares: &self.middlewares,
     }
-    .run(req)
+    .start(req)
     .await;
 
     if let Some(boundary) = local {
@@ -1730,11 +1733,44 @@ impl Router {
     response
   }
 
+  // All three selections observe the same URI before any middleware runs.
+  // Keep the borrowed segments local so a child router starts from its own path.
+  fn apply_overrides(&self, req: &mut Request) {
+    if self.body_limit_overrides.is_empty()
+      && self.timeout_overrides.is_empty()
+      && self.rate_limit_overrides.is_empty()
+    {
+      return;
+    }
+    let (body, timeout, rate) = crate::middleware::path_rule::with_segments(req.path(), |parts| {
+      (
+        self.body_limit_overrides.select_segments(parts),
+        self.timeout_overrides.select_segments(parts),
+        self.rate_limit_overrides.select_segments(parts),
+      )
+    });
+    if let Some((_, max_bytes)) = body {
+      req
+        .extensions_mut()
+        .insert(crate::middleware::body_limit::BodyLimitOverride(max_bytes));
+    }
+    if let Some((_, duration)) = timeout {
+      req
+        .extensions_mut()
+        .insert(crate::middleware::timeout::TimeoutOverride(duration));
+    }
+    if let Some((pattern, policy)) = rate {
+      req
+        .extensions_mut()
+        .insert(crate::middleware::rate_limit::RateLimitPolicyOverride {
+          policy,
+          pattern: Arc::clone(pattern),
+        });
+    }
+  }
+
   pub(crate) fn may_observe(&self) -> bool {
-    self.merged_layers
-      || !self.middlewares.is_empty()
-      || !self.scope_middlewares.is_empty()
-      || !self.nested.is_empty()
+    self.has_endpoint_layers || !self.middlewares.is_empty()
   }
 
   /// The nested mount whose pattern matches `path`, with the parameters its
@@ -1826,6 +1862,25 @@ mod tests {
     assert!(router.prefix.is_none());
     assert!(router.middlewares.is_empty());
     assert!(router.routes.is_empty());
+  }
+
+  #[test]
+  fn observation_follows_registered_layers_through_mounts_and_merges() {
+    let mut app = Router::new();
+    app.nest_with("/plain", |child| {
+      child.get("/", |_| async { "ok" });
+    });
+    app.scope(crate::Metrics::new(), |_| {});
+    assert!(!app.may_observe());
+
+    let mut leaf = Router::new();
+    leaf.scope(crate::Metrics::new(), |routes| {
+      routes.get("/", |_| async { "ok" });
+    });
+    let mut child = Router::new();
+    child.merge(leaf);
+    app.nest("/observed", child);
+    assert!(app.may_observe());
   }
 
   #[test]

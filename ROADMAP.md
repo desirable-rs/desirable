@@ -6,22 +6,23 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2026-12-28. Released baseline [7.2.0](CHANGELOG.md#720---2026-12-28).
+Last updated 2027-01-01. Released baseline [7.2.0](CHANGELOG.md#720---2026-12-28).
 
 ## Release plan
 
 ### 7.x — Bound work without changing application defaults
 
-Ship the pending correctness fixes first. Then give applications a way to
-limit long-lived HTTP responses, reduce allocation costs for path policies
-and evaluate method-level metrics against a concrete dashboard query.
+The next [validation and routing milestone](docs/superpowers/specs/2027-01-01-desirable-v7.3-design.md)
+lets applications reuse rules across request formats and reject unsupported
+media types before the handler runs. Existing parsers keep their defaults.
 
 | Target | Priority | User outcome | Decision |
 | --- | --- | --- | --- |
 | 7.0.1 | P0 | Keep sessions across split Cookie fields and stream gzip through empty or large chunks | Released |
 | 7.1.0 | P1 | Keep a concurrency slot while a download or SSE body is active | Released |
 | 7.2.0 | P1 | Avoid repeated path splitting across policy rules | Released; path split once per rule selection |
-| 7.3 | P2 | Distinguish reads and writes on the same route in Prometheus | Deferred — no concrete dashboard query; entry criterion unmet |
+| 7.3 | P1 | Report field errors, share handlers across methods and speed up route matching | Candidate |
+| Later | P2 | Distinguish reads and writes on the same route in Prometheus | Deferred pending a concrete dashboard query |
 
 These are planning targets. The [7.x design and acceptance criteria](docs/superpowers/specs/2026-12-28-desirable-v7.x-design.md)
 define what would justify each change. Fixes can ship independently.
@@ -29,7 +30,7 @@ Use the next appropriate version for accepted work if a proposal is deferred.
 Keep the 7.0 public API, default feature set and existing wire formats usable
 throughout 7.x.
 
-### Released milestones through 7.0
+### Milestone details
 
 [5.1.0](https://github.com/desirable-rs/desirable/releases/tag/v5.1.0)
 passed [CI](https://github.com/desirable-rs/desirable/actions/runs/50636018066).
@@ -390,7 +391,25 @@ variants private would require a major release.
 - Extend allocation budgets and `middleware_overhead` timings for path-policy
   selection and per-path body-limit dispatch.
 
-### 7.3 — Deferred
+### 7.3 — Validation, guards and routing
+
+**Unreleased candidate** · [Design and acceptance criteria](docs/superpowers/specs/2027-01-01-desirable-v7.3-design.md)
+
+- Share `Validate` rules across JSON, forms, queries and typed path captures.
+  Collect ordered field errors with `Validation`. Preserve 400 and 413
+  responses and expose rule failures as 422.
+- Register a shared endpoint with `Router::methods`. Match unambiguous paths
+  directly and store the first named parameter inline.
+- Apply `RequireContentType` or a custom `guard` to selected routes without
+  consuming a body. Use the active error renderer for rejections.
+- Record final status and template for scoped observers, including merged
+  routes. Skip completion bookkeeping for trees without middleware.
+- Reduce dispatch future sizes and reuse borrowed path segments across
+  body-limit, timeout and rate-limit overrides on each router.
+- Correct `InvalidParam.name` for path parsing failures while retaining
+  the default error text.
+
+### Later — Method-level metrics
 
 Method-level metrics remain deferred: no concrete dashboard query in the 7.x
 review justified the extra opt-in series (up to 6,150 additional series per
