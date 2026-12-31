@@ -141,7 +141,7 @@ can also affect a tie. Identical dynamic shapes behave differently. Registering 
 `/u/:key` selects the second handler. Prefer distinct path shapes or add an
 exact route for the intersection when both handlers have different semantics.
 
-**Selected methods** (unreleased) — share one handler and its scoped
+**Selected methods** — share one handler and its scoped
 middleware across a subset of HTTP methods, including extension methods.
 Repeated methods within a call register once. An empty list adds no routes.
 
@@ -860,7 +860,7 @@ authority. `req.bearer_token()` and `req.basic_auth()` parse the
 `req.query_required::<T>()` rejects a missing query with `400 Bad Request`.
 `req.bytes().await?` reads the raw request body (honoring `BodyLimit`).
 
-**Request validation** (unreleased) — implement `Validate` once and reuse
+**Request validation** — implement `Validate` once and reuse
 the rules across inputs. Each helper decodes once and returns the original
 typed value on success. Use `Validation` to report multiple fields at once.
 

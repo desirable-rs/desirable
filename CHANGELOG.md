@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [7.3.0] - 2027-01-01
+
+> **Upgrade note** — Additive validation, guard and routing release. Existing
+> JSON, form and query parsers stay permissive and `Router::with` scoping is
+> unchanged. `Error::InvalidParam.name` now contains the path parameter name
+> on parse failure instead of the rejected value; the default 400 body is
+> unchanged. Scoped `Metrics` and `TraceContext` now report the matched route
+> template and final rendered status, including recovered panics. `Params`
+> stores one named parameter inline, so its value size increases slightly.
+> New validation, content-type, guard and `Router::methods` APIs are opt-in.
+
+- Add `Validate`, `Validation`, `FieldError`, `Error::validation`,
+  `Error::validation_errors`, 422 `Error::Validation`/`Error::InvalidFields`
+  and request helpers `validated_json`, `validated_form`, `validated_query`,
+  `validated_optional_query` and `validated_param`. Parsing errors stay 400,
+  body limits 413, and successful checks allocate no error storage.
+- Add `RequireContentType::json()` / `RequireContentType::form()` for 415
+  media-type checks and `guard(check)` for synchronous request checks that
+  render through the active error renderer without consuming the body.
+- Add `Router::methods` to share one endpoint across selected methods,
+  including extension methods, with duplicate and conflict handling.
+- Improve routing and dispatch: direct unambiguous trie transitions,
+  resumable ambiguous search, inline first named parameter, inline path
+  segmentation for up to eight segments shared by router-level limit, timeout
+  and rate-limit overrides, single-buffer 405 `Allow`, smaller dispatch
+  futures, and completion tracking for scoped observers on merged and nested
+  routes.
+- Fix `InvalidParam.name` on path parameter parse failure and update patch
+  dependencies (`async-compression` 0.4.58, `async-trait` 0.1.95,
+  `hyper-util` 0.1.23, `redis` 1.8.6, `serde_json` 1.0.158, `thiserror`
+  2.0.28, `tokio` 1.55.1).
+
 ## [7.2.0] - 2026-12-28
 
 > **Upgrade note** — Additive performance release. Path-policy matching keeps
@@ -1951,6 +1983,7 @@ one dead constructor.
 [3.8.0]: https://github.com/desirable-rs/desirable/compare/v3.7.0...v3.8.0
 [3.9.0]: https://github.com/desirable-rs/desirable/compare/v3.8.0...v3.9.0
 [3.10.0]: https://github.com/desirable-rs/desirable/compare/v3.9.0...v3.10.0
+[7.3.0]: https://github.com/desirable-rs/desirable/compare/v7.2.0...v7.3.0
 [7.2.0]: https://github.com/desirable-rs/desirable/compare/v7.1.0...v7.2.0
 [7.1.0]: https://github.com/desirable-rs/desirable/compare/v7.0.1...v7.1.0
 [7.0.1]: https://github.com/desirable-rs/desirable/compare/v7.0.0...v7.0.1

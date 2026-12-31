@@ -12,7 +12,7 @@ Desirable follows semantic versioning for its public Rust API.
 The Rust minimum supported version is declared in `Cargo.toml` and tested in
 CI. Raising it is called out in the release notes.
 
-## Unreleased validation and routing
+## Upgrade behavior in 7.3
 
 Existing JSON, form and query parsers keep their behavior. Opt in to
 `Validate` and the `validated_*` helpers to apply application rules after

@@ -6,22 +6,23 @@ deliberately deferred, and the reasoning behind each decision. Anything marked
 positioning — not an oversight. Each deferred item is worth its own design
 round when a real need arrives.
 
-Last updated 2027-01-01. Released baseline [7.2.0](CHANGELOG.md#720---2026-12-28).
+Last updated 2027-01-01. Released baseline [7.3.0](CHANGELOG.md#730---2027-01-01).
 
 ## Release plan
 
 ### 7.x — Bound work without changing application defaults
 
-The next [validation and routing milestone](docs/superpowers/specs/2027-01-01-desirable-v7.3-design.md)
-lets applications reuse rules across request formats and reject unsupported
-media types before the handler runs. Existing parsers keep their defaults.
+The [validation and routing milestone](docs/superpowers/specs/2027-01-01-desirable-v7.3-design.md)
+shipped in 7.3.0: applications can reuse rules across request formats and
+reject unsupported media types before the handler runs. Existing parsers keep
+their defaults.
 
 | Target | Priority | User outcome | Decision |
 | --- | --- | --- | --- |
 | 7.0.1 | P0 | Keep sessions across split Cookie fields and stream gzip through empty or large chunks | Released |
 | 7.1.0 | P1 | Keep a concurrency slot while a download or SSE body is active | Released |
 | 7.2.0 | P1 | Avoid repeated path splitting across policy rules | Released; path split once per rule selection |
-| 7.3 | P1 | Report field errors, share handlers across methods and speed up route matching | Candidate |
+| 7.3.0 | P1 | Report field errors, share handlers across methods and speed up route matching | Released |
 | Later | P2 | Distinguish reads and writes on the same route in Prometheus | Deferred pending a concrete dashboard query |
 
 These are planning targets. The [7.x design and acceptance criteria](docs/superpowers/specs/2026-12-28-desirable-v7.x-design.md)
@@ -391,9 +392,9 @@ variants private would require a major release.
 - Extend allocation budgets and `middleware_overhead` timings for path-policy
   selection and per-path body-limit dispatch.
 
-### 7.3 — Validation, guards and routing
+### 7.3.0 — Validation, guards and routing
 
-**Unreleased candidate** · [Design and acceptance criteria](docs/superpowers/specs/2027-01-01-desirable-v7.3-design.md)
+**Released 2027-01-01** · [Design and acceptance criteria](docs/superpowers/specs/2027-01-01-desirable-v7.3-design.md)
 
 - Share `Validate` rules across JSON, forms, queries and typed path captures.
   Collect ordered field errors with `Validation`. Preserve 400 and 413
@@ -584,6 +585,7 @@ typed parameter access and middleware dispatch keep their behavior.
 | 7.0.1 | Split cookie and gzip streaming correctness | Ordered split-Cookie reading and bounded streaming gzip, with socket regressions and middle-wildcard documentation |
 | 7.1.0 | Streaming body concurrency slots | Opt-in streaming-body permits in `ConcurrencyLimit`, socket lifetime coverage, bounded SSE documentation and soak recovery verification |
 | 7.2.0 | Single-split path policy matching | One path split per rule selection, allocation budgets, timing benchmarks and compatibility tests |
+| 7.3.0 | Validation, guards and routing | Reusable `Validate`/`Validation` 422 helpers, content-type and custom guards, `Router::methods`, matcher/parameter/dispatch optimizations and scoped observer fixes |
 
 ## Historical baseline at 3.11
 

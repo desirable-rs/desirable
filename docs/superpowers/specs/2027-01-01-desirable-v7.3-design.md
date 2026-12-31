@@ -1,4 +1,4 @@
-# Desirable 7.3 candidate — Validation, guards and routing
+# Desirable 7.3 — Validation, guards and routing
 
 An application should be able to reuse a rule across JSON, form and query
 handlers without reading a body twice. The current [authentication
