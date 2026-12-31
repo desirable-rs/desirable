@@ -8,7 +8,7 @@ anyhow = "1"
 argon2 = "=0.5.3"
 desirable = { path = "../../" }
 ipnet = "2"
-jsonwebtoken = { version = "=10.1.0", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 redis = { version = "=0.32.7", default-features = false, features = ["connection-manager", "script", "tokio-comp"] }
 serde = { version = "1", features = ["derive"] }
