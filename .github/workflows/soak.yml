@@ -17,7 +17,7 @@ jobs:
       run: cargo run --release --manifest-path tools/soak/Cargo.toml -- --duration 1200 --warmup 60 --connections 32 --websockets 16 --output soak-summary.json
     - name: Upload soak report
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: soak-long-summary
         path: soak-summary.json
